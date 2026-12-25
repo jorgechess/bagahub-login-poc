@@ -18,6 +18,8 @@ export const PORTAS = {
   a: { api: 55321, web: 3101 },
   b: { api: 56321, web: 3102 },
   falso: 3200,
+  /** Porteiro: a única porta que o endereço público temporário alcança (src/prova/porteiro.ts). */
+  porteiro: 3300,
 } as const;
 
 /** Domínio dos endereços internos. Não recebe correio. */
@@ -32,8 +34,11 @@ export const PROVEDOR_GOOGLE_FALSO = "keycloak";
 
 export const urlApi = (p: Papel) => `http://127.0.0.1:${PORTAS[p].api}`;
 export const urlWeb = (p: Papel) => `http://127.0.0.1:${PORTAS[p].web}`;
-/** Emissor do Hub como os contêineres dos sistemas o enxergam (degrau "a" do teste 0.2). */
-export const EMISSOR_HUB = `http://${HOST_INTERNO}:${PORTAS.hub.api}/auth/v1`;
+/**
+ * Emissor do Hub sem endereço público. O provedor OIDC próprio do Supabase recusa este valor (exige HTTPS
+ * público); ele fica como valor inicial do config.toml e é trocado pelo endereço temporário antes de o Hub subir.
+ */
+export const EMISSOR_LOCAL = `http://${HOST_INTERNO}:${PORTAS.hub.api}/auth/v1`;
 export const URL_FALSO = `http://${HOST_INTERNO}:${PORTAS.falso}`;
 export const retornoDoSistema = (s: Sistema) => `${urlApi(s)}/auth/v1/callback`;
 
@@ -55,12 +60,24 @@ export interface Segredos {
   senhaDono: string;
 }
 
+export type Chaves = Record<Papel, { anon: string; servico: string; db: string }>;
+
 export interface Ambiente {
   /** `db` é o endereço do Postgres local, lido de "supabase status" (usado só para conferir o banco nos testes). */
-  chaves: Record<Papel, { anon: string; servico: string; db: string }>;
+  chaves: Chaves;
   clientes: Record<Sistema, { id: string; segredo: string }>;
   provedor: Record<Sistema, { ok: boolean; status: number; mensagem: string }>;
   versoesAuth: Record<Papel, string>;
+  /** Emissor com que o Hub subiu e que foi cadastrado nos sistemas. */
+  emissor: string;
+}
+
+/** Endereço público temporário do Hub, gravado por "npm run tunel" antes de o Hub subir. */
+export interface Emissor {
+  /** Ex.: https://nome-sorteado.trycloudflare.com */
+  tunel: string;
+  /** O emissor do Hub: `<tunel>/auth/v1`, sem barra no fim. */
+  emissor: string;
 }
 
 function ler<T>(nome: string): T {
@@ -71,3 +88,10 @@ function ler<T>(nome: string): T {
 
 export const lerSegredos = () => ler<Segredos>("segredos.json");
 export const lerAmbiente = () => ler<Ambiente>("ambiente.json");
+export const lerChaves = () => ler<Chaves>("chaves.json");
+
+/** O endereço público do Hub, se o túnel foi aberto; senão null (e o provedor próprio será recusado). */
+export function lerEmissor(): Emissor | null {
+  const caminho = join(PASTA_SEGREDOS, "emissor.json");
+  return existsSync(caminho) ? (JSON.parse(readFileSync(caminho, "utf8")) as Emissor) : null;
+}

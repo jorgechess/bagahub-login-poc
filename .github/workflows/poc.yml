@@ -2,6 +2,11 @@
 # Roda só quando alguém pede (workflow_dispatch). Um trabalho só: as três instâncias precisam se enxergar.
 # Este repositório é público: os registros e o artefato desta execução são visíveis a qualquer pessoa.
 # Por isso a saída do "supabase start" é descartada e os registros passam por uma limpeza antes de sair.
+#
+# O provedor OIDC próprio do Supabase só aceita emissor HTTPS público. Durante a execução, o Hub fictício
+# ganha um endereço temporário (túnel rápido da Cloudflare, sem conta). Esse endereço alcança só o
+# "porteiro" (src/prova/porteiro.ts), que deixa passar cinco rotas do Auth do Hub e fecha todo o resto.
+# O endereço deixa de existir quando o trabalho termina.
 name: Prova do login central
 
 on:
@@ -22,6 +27,8 @@ jobs:
     timeout-minutes: 70
     env:
       POC_TESTE: "1"
+      CLOUDFLARED_VERSAO: "2026.12.2"
+      CLOUDFLARED_SHA256: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +55,6 @@ jobs:
           mkdir -p resultados
           {
             echo "## CLI"; supabase --version
-            echo "## supabase start --help"; supabase start --help || true
             echo "## Máquina"; nproc; free -m
             echo "## Docker"; docker version --format '{{.Server.Version}}'
           } | tee resultados/ambiente.txt
@@ -58,6 +64,41 @@ jobs:
 
       - name: Gerar os segredos desta execução
         run: npm run segredos
+
+      # Fonte oficial (página de versões do projeto no GitHub), versão fixa e soma conferida.
+      # Se a soma não bater, o trabalho para aqui.
+      - name: Baixar o cloudflared
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSAO}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum --check --strict -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          "$RUNNER_TEMP/cloudflared" --version | tee -a resultados/ambiente.txt
+
+      # A ordem importa: o endereço só existe depois que o túnel abre, e o Hub precisa dele ANTES de subir
+      # (é o emissor que ele publica). O túnel aponta para o porteiro, não para o Supabase.
+      # Até três tentativas de abrir o túnel; sem endereço, o trabalho para aqui.
+      - name: Abrir o endereço temporário do Hub (porteiro + túnel)
+        run: |
+          nohup npm run porteiro --silent > resultados/porteiro.log 2>&1 &
+          for i in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:3300/" && break || sleep 1; done
+          for tentativa in 1 2 3; do
+            : > "$RUNNER_TEMP/tunel.log"
+            nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:3300 > "$RUNNER_TEMP/tunel.log" 2>&1 &
+            echo $! > "$RUNNER_TEMP/tunel.pid"
+            for i in $(seq 1 30); do
+              if npm run tunel --silent -- "$RUNNER_TEMP/tunel.log" > "$RUNNER_TEMP/tunel.saida" 2>&1; then
+                cat "$RUNNER_TEMP/tunel.saida" | tee -a resultados/ambiente.txt
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Tentativa $tentativa: o túnel não informou o endereço em 60 s."
+            kill "$(cat "$RUNNER_TEMP/tunel.pid")" 2>/dev/null || true
+            sleep 5
+          done
+          echo "O túnel não abriu em três tentativas. Últimas linhas do registro:"
+          tail -n 30 "$RUNNER_TEMP/tunel.log"
+          exit 1
 
       - name: Subir o Hub
         id: hub
@@ -81,24 +122,14 @@ jobs:
           supabase start --workdir sistema-b > /dev/null
           { echo "## Depois do Sistema B"; free -m; docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'; } | tee -a resultados/ambiente.txt
 
-      - name: Os contêineres enxergam a máquina?
-        continue-on-error: true
-        run: |
-          for c in $(docker ps --format '{{.Names}}' | grep -i auth); do
-            echo "## $c"
-            docker inspect --format '{{.Config.Image}}' "$c"
-            docker exec "$c" getent hosts host.docker.internal || echo "NAO RESOLVE host.docker.internal"
-          done | tee -a resultados/ambiente.txt
-
-      # Clientes OAuth, sistemas e a tentativa de cadastrar o provedor próprio (teste 0.2a).
-      # Se falhar, a prova roda assim mesmo e marca "não respondido" no que depender disso.
-      - name: Preparar
+      # Checagem curta, antes da prova longa: o endereço público responde a descoberta e as chaves, fecha o
+      # resto, e o Auth dos dois sistemas aceita o Hub como provedor. A mensagem de erro sai inteira.
+      # Se algo falhar, o trabalho PARA AQUI: a prova longa só repetiria o que já se sabe.
+      - name: Preparar e checar o provedor (para cedo se for recusado)
         id: preparar
-        continue-on-error: true
         run: npm run preparar
 
       - name: Subir as páginas e o provedor falso
-        continue-on-error: true
         run: |
           PAPEL=hub nohup npm run web > resultados/web-hub.log 2>&1 &
           PAPEL=a   nohup npm run web > resultados/web-a.log 2>&1 &
@@ -110,16 +141,22 @@ jobs:
           curl -fsS "http://127.0.0.1:3200/saude"
 
       # Único passo que decide o resultado. Termina com erro se alguma pergunta ficou em "não" ou
-      # "não respondido" (inclusive por ambiente que não subiu).
+      # "não respondido".
       - name: Rodar a prova
-        if: always()
         run: npm run prova
+
+      - name: Fechar o endereço temporário
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/tunel.pid" ]; then kill "$(cat "$RUNNER_TEMP/tunel.pid")" 2>/dev/null || true; fi
+          pkill -f cloudflared || true
 
       - name: Guardar os registros do Auth
         if: always()
         run: |
+          mkdir -p resultados
           for c in $(docker ps -a --format '{{.Names}}' | grep -i auth); do
-            docker logs --tail 400 "$c" > "resultados/$c.log" 2>&1 || true
+            docker logs --tail 600 "$c" > "resultados/$c.log" 2>&1 || true
           done
 
       # Os registros podem trazer chave ou token. Sem esta limpeza, nada é publicado.

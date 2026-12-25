@@ -3,10 +3,20 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { RAIZ } from "../../src/config.ts";
+import { PORTAS, RAIZ } from "../../src/config.ts";
 
-const yml = readFileSync(join(RAIZ, ".github", "workflows", "poc.yml"), "utf8");
+const yml = readFileSync(join(RAIZ, ".github", "workflows", "poc.yml"), "utf8").replace(/\r\n/g, "\n");
 const passos = yml.split(/\n {6}- /).slice(1);
+const posicao = (trecho: string) => {
+  const i = yml.indexOf(trecho);
+  if (i < 0) throw new Error(`o roteiro não tem "${trecho}"`);
+  return i;
+};
+const passoCom = (trecho: string) => {
+  const p = passos.find((x) => x.includes(trecho));
+  if (!p) throw new Error(`nenhum passo tem "${trecho}"`);
+  return p;
+};
 
 describe("roteiro do GitHub Actions", () => {
   it("nenhum passo repete uma chave nem um nome", () => {
@@ -19,8 +29,9 @@ describe("roteiro do GitHub Actions", () => {
     }
     expect(new Set(nomes).size).toBe(nomes.length);
   });
-  it("só dispara à mão e não usa segredo do GitHub", () => {
+  it("só dispara à mão, só lê o repositório e não usa segredo do GitHub", () => {
     expect(yml).toMatch(/^on:\n {2}workflow_dispatch:\n/m);
+    expect(yml).toMatch(/^permissions:\n {2}contents: read\n/m);
     expect(yml).not.toMatch(/secrets\./);
     expect(yml).not.toMatch(/\bpush:|\bpull_request:|\bschedule:/);
   });
@@ -29,14 +40,42 @@ describe("roteiro do GitHub Actions", () => {
     expect(inicios.length).toBe(3);
     for (const l of inicios) expect(l).toContain("> /dev/null");
   });
-  it("os resultados só são publicados depois da limpeza de chaves, e a prova roda mesmo se o preparo falhar", () => {
-    expect(yml.indexOf("npm run limpar-registros")).toBeLessThan(yml.indexOf("actions/upload-artifact"));
-    expect(yml).toContain("steps.limpeza.outcome == 'success'");
-    const prova = passos.find((p) => p.includes("run: npm run prova"))!;
-    expect(prova).toContain("if: always()");
-    expect(prova).not.toContain("continue-on-error");
-  });
-  it("a CLI está fixada", () => {
+  it("a CLI do Supabase está fixada", () => {
     expect(yml).toMatch(/supabase\/setup-cli@v1\n\s+with:\n\s+version: 3\.8\.0/);
+  });
+  it("o cloudflared vem da página oficial, com versão fixa e soma conferida antes de rodar", () => {
+    expect(yml).toMatch(/CLOUDFLARED_VERSAO: "\d{4}\.\d+\.\d+"/);
+    expect(yml).toMatch(/CLOUDFLARED_SHA256: "[0-9a-f]{64}"/);
+    const baixar = passoCom("Baixar o cloudflared");
+    expect(baixar).toContain("https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSAO}/cloudflared-linux-amd64");
+    expect(baixar.indexOf("sha256sum --check --strict")).toBeGreaterThan(baixar.indexOf("curl "));
+    expect(baixar.indexOf("chmod +x")).toBeGreaterThan(baixar.indexOf("sha256sum"));
+  });
+  it("o túnel aponta para o porteiro, nunca para o Supabase, e abre antes de o Hub subir", () => {
+    const urls = yml.match(/tunnel .*--url (\S+)/g) ?? [];
+    expect(urls.length).toBe(1);
+    expect(urls[0]).toContain(`--url http://127.0.0.1:${PORTAS.porteiro}`);
+    expect(yml).not.toMatch(/--url http:\/\/\S+:(54321|55321|56321|54322|55322|56322)/);
+    expect(posicao("npm run porteiro")).toBeLessThan(posicao("cloudflared\" tunnel"));
+    expect(posicao("npm run tunel")).toBeLessThan(posicao("supabase start --workdir hub"));
+  });
+  it("a checagem do provedor para o trabalho cedo: sem 'continue-on-error', e a prova só roda se ela passar", () => {
+    const preparar = passoCom("run: npm run preparar");
+    expect(preparar).not.toContain("continue-on-error");
+    const prova = passoCom("run: npm run prova");
+    expect(prova).not.toContain("continue-on-error");
+    expect(prova).not.toMatch(/^\s*if:/m); // sem "if": só roda se tudo antes passou
+    expect(posicao("npm run preparar")).toBeLessThan(posicao("npm run prova"));
+  });
+  it("o endereço temporário é fechado e os resultados só são publicados depois da limpeza de chaves", () => {
+    const fechar = passoCom("Fechar o endereço temporário");
+    expect(fechar).toContain("if: always()");
+    expect(posicao("npm run limpar-registros")).toBeLessThan(posicao("actions/upload-artifact"));
+    expect(yml).toContain("steps.limpeza.outcome == 'success'");
+    expect(passoCom("Derrubar tudo")).toContain("if: always()");
+  });
+  it("o registro cru do cloudflared não vai para a pasta publicada", () => {
+    expect(yml).not.toMatch(/resultados\/tunel/);
+    expect(yml).toContain('"$RUNNER_TEMP/tunel.log"');
   });
 });

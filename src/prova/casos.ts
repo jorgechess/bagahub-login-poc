@@ -95,7 +95,8 @@ export const GRUPOS: Grupo[] = [
           "alguma instância não respondeu, ou o Hub não aceitou o token que ele mesmo emitiu",
         ),
       );
-      reg("0.2a", veredito(m.provedorOk, m.amb.provedor, "o Auth dos sistemas recusou o Hub local como emissor (ver mensagem); é o esperado, porque o provedor próprio exige emissor HTTPS público"));
+      // O Hub continua local; o que os sistemas recebem como emissor é o endereço HTTPS temporário dele.
+      reg("0.2a", veredito(m.provedorOk, { emissor: m.amb.emissor, ...m.amb.provedor }, "o Auth dos sistemas recusou o Hub como emissor (ver a mensagem na evidência)"));
     },
   },
 

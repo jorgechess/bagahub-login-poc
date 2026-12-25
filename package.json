@@ -9,6 +9,8 @@
     "tipos": "tsc --noEmit",
     "teste": "vitest run",
     "segredos": "tsx src/prova/gerar-segredos.ts",
+    "porteiro": "tsx src/prova/porteiro.ts",
+    "tunel": "tsx src/prova/tunel.ts",
     "preparar": "tsx src/prova/preparar.ts",
     "web": "tsx src/web/servidor.ts",
     "falso": "tsx src/falso/servidor.ts",
