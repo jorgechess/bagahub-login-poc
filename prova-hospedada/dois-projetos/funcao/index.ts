@@ -63,6 +63,12 @@ export const MSG = {
 // "passou" e "falhou" pedem prova do motivo, porque "falhou" fica para sempre no resumo.
 /** O gancho do SISTEMA recusou: 403 e a mensagem dele. */
 const ganchoRecusou = (r: { status: number; texto: string }, ...mensagens: string[]) => r.status === 403 && mensagens.some((m) => r.texto.includes(m));
+/**
+ * O Auth não tem mais a sessão: 400 com um destes códigos. O Auth v2.200.0 (internal/tokens/service.go) manda
+ * {"code":400,"error_code":"refresh_token_not_found","msg":"Invalid Refresh Token: Refresh Token Not Found"}; na
+ * versão nova da API dele (internal/api/errors.go) o código vem em "code".
+ */
+const sessaoSumiu = (r: Resp) => r.status === 400 && ["refresh_token_not_found", "session_not_found"].includes(r.corpo?.error_code ?? r.corpo?.code);
 /** O gancho do HUB recusou por falta de acesso: 4xx de recusa (429 não é) e a mensagem dele. */
 const hubNegou = (t: Livre) => t.status >= 400 && t.status < 500 && t.status !== 429 && String(t.resposta).includes(MSG.semAcesso);
 
@@ -653,6 +659,18 @@ class Roteiro {
     await this.anotar("correcao", "e1.correcao_de_ligacao_errada", !saiu || (lig?.acesso && !leCerta && baseCerta === 1) ? "falhou" : leCerta && depois.tabelaSemTrava === 1 ? "passou" : "erro", { oEnganoValia: lia, depoisDaCorrecao: depois, ligouELeuAContaCerta: leCerta, tabelaSemTravaNaCerta: baseCerta, recusa: lig?.recusa ?? antigo.texto.slice(0, antigo.ok ? 0 : 200) });
   }
 
+  /** O que o sistema guardou da conta. Nunca para a etapa: o que não deu para ler vai escrito, e não vale como prova. */
+  private async oQueOBancoMostra(conta: string): Promise<{ contaInativa: boolean | string; sessoesNoRegistro: number | string }> {
+    const ler = (tabela: string, coluna: string) =>
+      this.p.ler(tabela, `select=${coluna}&user_id=eq.${conta}`).then((r) => (r.status === 200 && Array.isArray(r.corpo) ? (r.corpo as Livre[]) : `não li (${r.status}): ${r.texto}`), (e) => `não li: ${erroDe(e)}`);
+    const estado = await ler("hub_estado", "ativo");
+    const sessoes = await ler("hub_sessao", "metodo");
+    return {
+      contaInativa: typeof estado === "string" ? estado : estado.length === 1 ? estado[0].ativo === false : `esperava 1 linha e vieram ${estado.length}`,
+      sessoesNoRegistro: typeof sessoes === "string" ? sessoes : sessoes.length,
+    };
+  }
+
   private async retirada(): Promise<void> {
     const ana = await this.pessoa("ana_prova");
     const s = await this.sessaoRenovada("sessao_ana");
@@ -666,7 +684,16 @@ class Roteiro {
     const le = (await this.linhas("registros", s.acesso)).length;
     const semTrava = (await this.linhas("linha_de_base", s.acesso)).length;
     const renova = await this.token("refresh_token", { refresh_token: s.renovacao });
-    await this.anotar("retirada", "f1.retirada_chega", le > 0 || renova.ok ? "falhou" : entregues >= 1 && semTrava === 1 && ganchoRecusou(renova, MSG.encerrada) ? "passou" : "erro", { avisosEntregues: entregues, segundos, registrosLidos: le, tabelaSemTrava: semTrava, renovacao: renova.status, respostaDaRenovacao: renova.ok ? "(renovou)" : renova.texto });
+    // A retirada apaga a sessão no Auth, e o token de renovação vai junto: o Auth responde 400 sem chamar o gancho.
+    // Esse 400 sozinho não diz por que a sessão sumiu; quem diz é o banco do sistema. Se o banco não conseguiu
+    // apagar a sessão, ela ainda existe, e quem recusa é o gancho, com a mensagem dele.
+    const banco = await this.oQueOBancoMostra(ana.conta.id);
+    const recusa = ganchoRecusou(renova, MSG.encerrada)
+      ? "o gancho recusou (a sessão ainda existe no Auth)"
+      : sessaoSumiu(renova) && banco.contaInativa === true && banco.sessoesNoRegistro === 0
+        ? "a sessão foi apagada (o Auth não a tem mais, e o banco mostra a retirada)"
+        : null;
+    await this.anotar("retirada", "f1.retirada_chega", le > 0 || renova.ok ? "falhou" : entregues >= 1 && semTrava === 1 && recusa ? "passou" : "erro", { avisosEntregues: entregues, segundos, registrosLidos: le, tabelaSemTrava: semTrava, renovacao: renova.status, respostaDaRenovacao: renova.ok ? "(renovou)" : renova.texto, recusaProvada: recusa ?? "nenhuma", oBancoMostra: banco });
     // f2: e não entra de novo, porque o gancho do Hub nega, com o motivo dele. É só isso que decide o item.
     // O consentimento devia ter sido revogado junto; se não foi, a entrada segue barrada, mas o time precisa saber.
     const de_novo = await this.entrar(noHub);
@@ -687,8 +714,8 @@ class Roteiro {
   /** O que veio na última pergunta de vida ao Hub. Vai para o resultado: "não respondeu" pode ter muitas caras. */
   private ultimaDoHub = "";
   private async hubResponde(): Promise<boolean> {
+    const seg = await this.seg(); // fora do try: um tropeço do próprio sistema não pode contar como sumiço do Hub
     try {
-      const seg = await this.seg();
       const r = await this.p.pedir(`${this.hub}/rest/v1/rpc/ping_sistema`, { method: "POST", headers: Projeto.cab(seg.publicaDoHub), body: JSON.stringify({ p_sistema: "a", p_chave: seg.chaveDoSistema }), signal: AbortSignal.timeout(5000) });
       this.ultimaDoHub = `${r.status}: ${r.texto.slice(0, 120)}`;
       return r.ok && r.corpo === true;

@@ -59,6 +59,7 @@ async function ensaiar(m: Mudancas = {}) {
   return { ...tudo, porEtapa, linhas: Object.fromEntries(r.rows.map((l) => [l.item, l.estado])), repeticoes: Object.fromEntries(r.rows.map((l) => [l.item, l.repeticao])), texto: JSON.stringify(r.rows, null, 1) };
 }
 const naoPassou = (l: Record<string, string>) => Object.entries(l).filter(([, e]) => e !== "passou").map(([i, e]) => `${i}=${e}`);
+const vistoDe = async (s: SistemaDeMentira, item: string) => (await s.db.query<{ visto: Record<string, unknown> }>("select visto from prova_resultado where item = $1 order by id desc limit 1", [item])).rows[0]!.visto;
 const T = 60_000;
 
 describe("o ensaio inteiro com dois projetos", () => {
@@ -67,6 +68,22 @@ describe("o ensaio inteiro com dois projetos", () => {
     expect(naoPassou(linhas), texto).toEqual([]);
     expect(Object.keys(linhas).length, texto).toBe(TODOS);
     expect(Math.max(...Object.values(porEtapa)), JSON.stringify(porEtapa)).toBeLessThan(20); // o limite é 30 por minuto
+  }, T);
+  it("f1, caminho a: o Auth fiel não acha a sessão apagada (400), o banco mostra a retirada, e os 18 passam", async () => {
+    const { linhas, texto, sistema } = await ensaiar();
+    const f1 = await vistoDe(sistema, "f1.retirada_chega");
+    expect(f1.renovacao, texto).toBe(400);
+    expect(f1.respostaDaRenovacao).toContain("Invalid Refresh Token: Refresh Token Not Found");
+    expect(f1.recusaProvada).toMatch(/^a sessão foi apagada/);
+    expect(f1.oBancoMostra).toEqual({ contaInativa: true, sessoesNoRegistro: 0 });
+    expect(Object.values(linhas), texto).toEqual(Array(TODOS).fill("passou"));
+  }, T);
+  it("f1, caminho b: o banco não consegue apagar a sessão no Auth; o gancho recusa (403), e os 18 passam", async () => {
+    const { linhas, texto, sistema } = await ensaiar({ antesDe: { retirada: ({ sistema: s }) => s.db.exec("create function sem_permissao() returns trigger language plpgsql as $$ begin raise exception 'sem permissão'; end $$; create trigger sem_permissao before delete on auth.sessions for each row execute function sem_permissao()") } });
+    const f1 = await vistoDe(sistema, "f1.retirada_chega");
+    expect(f1.renovacao, texto).toBe(403);
+    expect(f1.recusaProvada).toMatch(/^o gancho recusou/);
+    expect(Object.values(linhas), texto).toEqual(Array(TODOS).fill("passou"));
   }, T);
   it("cada etapa pode ser repetida", async () => {
     const duas = Object.fromEntries((["preparar", "sumiu", "reserva"] as Etapa[]).map((e) => [e, (_: unknown, rodar: (x: Etapa) => Promise<void>) => rodar(e)]));
@@ -142,6 +159,28 @@ describe("tropeço do serviço é 'erro', nunca 'passou' nem 'falhou'", () => {
     expect(linhas["f1.retirada_chega"], texto).toBe("erro");
     expect(texto).toContain(msg);
   }, T);
+  const lista = (linhas: unknown[]) => new Response(JSON.stringify(linhas));
+  const semProva: [string, (u: URL, i: RequestInit) => Response | null][] = [
+    ["a conta segue ativa", (u) => (u.pathname.endsWith("/hub_estado") ? lista([{ ativo: true }]) : null)],
+    ["o sistema não tem linha da conta", (u) => (u.pathname.endsWith("/hub_estado") ? lista([]) : null)],
+    ["o estado da conta não foi lido (503)", (u) => (u.pathname.endsWith("/hub_estado") ? resp(503) : null)],
+    ["o registro das sessões não foi lido (503)", (u) => (u.pathname.endsWith("/hub_sessao") ? resp(503) : null)],
+  ];
+  it.each(semProva)("f1: 400 de sessão que não existe, sem a prova no banco: %s", async (_nome, tropeco) => {
+    const { linhas, texto, sistema } = await ensaiar({ antesDe: { retirada: ({ rede }) => void (rede.tropeco = tropeco), sumiu: ({ rede }) => void (rede.tropeco = null) } });
+    expect((await vistoDe(sistema, "f1.retirada_chega")).renovacao, texto).toBe(400);
+    expect(linhas["f1.retirada_chega"], texto).toBe("erro");
+  }, T);
+  it("f1: 400, com a sessão ainda no registro do sistema: 'erro'", async () => {
+    const { linhas, texto, sistema } = await ensaiar({ antesDe: { retirada: ({ sistema: s }) => troca(s.db, "public.encerrar_sessoes", "delete from hub_sessao where user_id = p_user;", "") } });
+    expect(await vistoDe(sistema, "f1.retirada_chega"), texto).toMatchObject({ renovacao: 400, oBancoMostra: { contaInativa: true, sessoesNoRegistro: 2 } }); // as duas entradas dela, b1 e b2
+    expect(linhas["f1.retirada_chega"]).toBe("erro");
+  }, T);
+  it("f1: com a prova no banco, mas um 400 de outro motivo: 'erro'", async () => {
+    let renovacoes = 0;
+    const { linhas, texto } = await ensaiar({ antesDe: { retirada: ({ rede }) => void (rede.tropeco = (u, i) => (pede(u, i, "refresh_token") && ++renovacoes === 2 ? new Response(JSON.stringify({ code: 400, error_code: "validation_failed", msg: "Refresh token is not valid" }), { status: 400 }) : null)) } });
+    expect(linhas["f1.retirada_chega"], texto).toBe("erro");
+  }, T);
   it.each([429, 503, 400])("g2 e g3: o login pela reserva responde %i; repetida a etapa, os dois passam e o motivo fica à vista", async (status) => {
     const { linhas, texto, repeticoes } = await ensaiar({ antesDe: { reserva: async ({ rede, sistema }, rodar) => {
       rede.tropeco = (u, i) => (pede(u, i, "password") ? resp(status, "motivo do tropeço") : null);
@@ -200,20 +239,39 @@ describe("tropeço do serviço é 'erro', nunca 'passou' nem 'falhou'", () => {
     expect(texto).toContain("nem foi perguntado");
     expect(Object.values(linhas), texto).not.toContain("falhou");
   }, T);
-  it("um tropeço em qualquer chamada, de qualquer etapa, nunca vira 'falhou'", async () => {
+  it("um tropeço em qualquer chamada, de qualquer etapa, nunca vira 'falhou', nem 'passou' no item que a fez", async () => {
     // Um ambiente só. Para cada etapa e cada chamada dela: tudo de novo até ali, e um 503 naquela chamada.
+    // O item que fez a chamada é o primeiro anotado depois dela.
     let falhas: unknown[] = [];
     let varridas = 0;
+    const passaram = new Set<string>();
     const varrer = async ({ rede, sistema }: { rede: Rede; sistema: SistemaDeMentira }, rodar: (e: Etapa) => Promise<void>, etapas: Etapa[], antes: (e: Etapa) => Etapa[]) => {
       for (const e of etapas) {
         for (let n = 1; ; n++) {
           for (const a of antes(e)) await rodar(a);
           let vez = 0;
-          rede.tropeco = (u) => (u.pathname.endsWith("/prova_resultado") || u.pathname.endsWith("/prova_controle") || ++vez !== n ? null : resp(n % 2 ? 503 : 429));
+          let anotados = 0;
+          let tropecou: { chamada: string; antes: number } | null = null;
+          const ultimo = (await sistema.db.query<{ id: number }>("select coalesce(max(id), 0)::int as id from prova_resultado")).rows[0]!.id;
+          rede.tropeco = (u, i) => {
+            if (u.pathname.endsWith("/prova_controle")) return null;
+            if (u.pathname.endsWith("/prova_resultado")) {
+              anotados++;
+              return null;
+            }
+            if (++vez !== n) return null;
+            const gesto = u.pathname.endsWith("/comando") ? ` ${(JSON.parse(String(i.body)) as { acao: string }[]).map((g) => g.acao).join("+")}` : "";
+            tropecou = { chamada: `${i.method ?? "GET"} ${u.origin === HUB ? "hub" : "sistema"}${u.pathname.replace(/[0-9a-f-]{36}/g, "*")}${gesto}`, antes: anotados };
+            return resp(n % 2 ? 503 : 429);
+          };
           await rodar(e);
           rede.tropeco = null;
           if (vez < n) break;
           varridas++;
+          const { chamada, antes: quantos } = tropecou as unknown as { chamada: string; antes: number };
+          const novos = (await sistema.db.query<{ item: string; estado: string; atencao: boolean }>("select item, estado, coalesce(visto ? 'ATENCAO', false) as atencao from prova_resultado where id > $1 order by id", [ultimo])).rows;
+          const item = novos[quantos];
+          if (item?.estado === "passou") passaram.add(`${item.item} <- ${chamada}${item.atencao ? " (com ATENCAO)" : ""}`);
         }
       }
       falhas = falhas.concat((await sistema.db.query("select item, visto from prova_resultado where estado = 'falhou'")).rows);
@@ -229,13 +287,32 @@ describe("tropeço do serviço é 'erro', nunca 'passou' nem 'falhou'", () => {
       reserva: (m, rodar) => varrer(m, rodar, ["reserva"], () => []),
     } });
     expect(falhas).toEqual([]);
+    // Os únicos "passou" com tropeço no caminho, um por um. Qualquer outro que apareça aqui é indevido.
+    expect([...passaram].sort()).toEqual([
+      // A troca feita pelo Auth do sistema tropeçou: ele diz a mesma frase para todo motivo, então o item não a usa
+      // como prova. Quem prova é a segunda troca, em que o Hub respondeu "Sem acesso a este sistema".
+      "d2.sem_acesso <- POST hub/auth/v1/oauth/token",
+      // A pergunta sobre a revogação do consentimento não decide o f2, e o tropeço dela aparece como ATENCAO.
+      "f2.nao_entra_de_novo <- GET hub/rest/v1/prova_memoria (com ATENCAO)",
+      "f2.nao_entra_de_novo <- GET sistema/rest/v1/prova_memoria (com ATENCAO)",
+      "f2.nao_entra_de_novo <- POST hub/auth/v1/oauth/token",
+      "f2.nao_entra_de_novo <- POST hub/functions/v1/prova/comando revogacao_funciona (com ATENCAO)",
+      "f2.nao_entra_de_novo <- POST hub/rest/v1/rpc/revogar_consentimento (com ATENCAO)",
+      // O Hub já foi apagado: um 503 no lugar dele é só outra cara de "não respondeu".
+      "g1.reserva_mantem_quem_esta_dentro <- POST hub/rest/v1/rpc/ping_sistema",
+      "g2.ativa_entra_pela_reserva <- POST hub/rest/v1/rpc/ping_sistema",
+    ]);
     expect(varridas).toBeGreaterThan(100);
   }, 600_000);
 });
 
 describe("proteção desligada é 'falhou'", () => {
   it("f1: a sessão de quem perdeu o acesso renova", async () => {
-    const { linhas, texto } = await ensaiar({ mexer: ({ sistema }) => troca(sistema.db, "public.gancho_token", "if metodo = 'token_refresh' then", "if metodo = 'token_refresh' then return com_marca;") });
+    // Para renovar, a sessão tem de sobrar no Auth e o gancho tem de deixar: são duas proteções, e caem as duas.
+    const { linhas, texto } = await ensaiar({ antesDe: { retirada: async ({ sistema }) => {
+      await troca(sistema.db, "public.gancho_token", "if metodo = 'token_refresh' then", "if metodo = 'token_refresh' then return com_marca;");
+      await troca(sistema.db, "public.encerrar_sessoes", "delete from auth.sessions where user_id = p_user;", "null;");
+    } } });
     expect(linhas["f1.retirada_chega"], texto).toBe("falhou");
   }, T);
   it("g2: o gancho recusa a pessoa ativa; ou ela entra e a trava não a deixa ler", async () => {

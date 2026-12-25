@@ -149,8 +149,11 @@ export class SupabaseDeMentira {
       return u.rows[0] ? this.emitir(u.rows[0].id, "password", randomUUID(), "password") : resposta(400, { msg: "Invalid login credentials" });
     }
     if (rota === "/token" && q.get("grant_type") === "refresh_token") {
+      // No Auth, auth.refresh_tokens cai junto com auth.sessions (on delete cascade): sem a sessão, o token não é
+      // achado e o gancho nem é chamado. Status, código e texto de internal/tokens/service.go, v2.200.0.
       const s = this.renovacoes.get(String(corpo.refresh_token));
-      return s ? this.emitir(s.usuario, "token_refresh", s.sessao, s.metodo) : resposta(400, { msg: "Refresh Token Not Found" });
+      const existe = s && (await this.db.query("select 1 from auth.sessions where id = $1", [s.sessao])).rows.length === 1;
+      return existe ? this.emitir(s.usuario, "token_refresh", s.sessao, s.metodo) : resposta(400, { code: 400, error_code: "refresh_token_not_found", msg: "Invalid Refresh Token: Refresh Token Not Found" });
     }
     if (rota === "/token" && q.get("grant_type") === "pkce") {
       const f = this.fluxos.get(String(corpo.auth_code));
