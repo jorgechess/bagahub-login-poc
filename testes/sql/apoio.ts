@@ -1,6 +1,7 @@
 // Banco de teste em memória (PGlite) com um esqueleto do que o Supabase traz pronto.
 // PGlite NÃO é o Supabase: isto prova a lógica do SQL da prova, não o comportamento do Auth.
 import { PGlite } from "@electric-sql/pglite";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RAIZ } from "../../src/config.ts";
@@ -29,6 +30,11 @@ create table auth.sessions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null,
   oauth_client_id uuid
+);
+create table auth.flow_state (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid,
+  auth_code text
 );
 create table auth.oauth_consents (
   id uuid primary key default gen_random_uuid(),
@@ -86,15 +92,28 @@ export async function como<T>(
   return { linhas, erro };
 }
 
-export const evento = (userId: string, extra: Record<string, unknown> = {}) =>
-  JSON.stringify({ user_id: userId, claims: { sub: userId, role: "authenticated" }, ...extra });
+/** Um pedido ao gancho como o Auth faz: com o número da sessão e os métodos pelos quais ela nasceu (amr). */
+export const evento = (userId: string, extra: Record<string, unknown> = {}) => {
+  const metodo = typeof extra.authentication_method === "string" ? extra.authentication_method : "";
+  const amr = [{ method: metodo === "token_refresh" ? "password" : metodo, timestamp: 1 }];
+  return JSON.stringify({ user_id: userId, claims: { sub: userId, role: "authenticated", session_id: randomUUID(), amr }, ...extra });
+};
 
-/** `marca`: a pessoa do Hub que o gancho do sistema escreveu no token (declaração hub_sub), ou null. */
-export async function gancho(db: PGlite, ev: string): Promise<{ deixou: boolean; mensagem: string | null; marca: string | null }> {
-  const r = await db.query<{ g: { claims?: { hub_sub?: string }; error?: { message: string } } }>(
+export interface Decisao {
+  deixou: boolean;
+  mensagem: string | null;
+  /** A pessoa do Hub que o gancho do sistema escreveu no token (declaração hub_sub), ou null. */
+  marca: string | null;
+  /** As declarações do token que sairia: é com elas que a trava do banco decide. */
+  claims: Record<string, unknown> | null;
+}
+
+export async function gancho(db: PGlite, ev: string): Promise<Decisao> {
+  const r = await db.query<{ g: { claims?: Record<string, unknown>; error?: { message: string } } }>(
     "select public.gancho_token($1::jsonb) as g",
     [ev],
   );
   const g = r.rows[0]!.g;
-  return { deixou: g.claims !== undefined && g.error === undefined, mensagem: g.error?.message ?? null, marca: g.claims?.hub_sub ?? null };
+  const deixou = g.claims !== undefined && g.error === undefined;
+  return { deixou, mensagem: g.error?.message ?? null, marca: (g.claims?.hub_sub as string | undefined) ?? null, claims: deixou ? g.claims! : null };
 }

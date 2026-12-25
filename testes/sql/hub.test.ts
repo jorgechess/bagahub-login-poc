@@ -136,6 +136,29 @@ describe("Portas do Hub para os sistemas", () => {
     const r = await como<{ e: Record<string, unknown> }>(db, "anon", {}, "select public.estado_da_pessoa('a', $1, $2) as e", [CHAVE_A, ana]);
     expect(r.erro).toBeNull();
     expect(r.linhas[0]!.e).toMatchObject({ existe: true, ativo: true, papel: "jogador", conta_ref: `conta-${ana}`, estado_da_ligacao: "confirmada" });
+    expect(Number(r.linhas[0]!.e.versao)).toBeGreaterThan(0); // o número da ligação vai junto
+  });
+  it("o número da ligação cresce a cada mudança, e a ligação de quem recebe a conta depois é sempre maior", async () => {
+    // direto na tabela: o que se confere aqui é o gatilho que numera, não a porta dos sistemas
+    const versaoDe = async (quem: string) =>
+      (await db.query<{ versao: string }>("select versao from contas_ligadas where pessoa_id = $1 and sistema_id = 'b'", [quem])).rows.map((l) => Number(l.versao))[0] ?? null;
+    const um = await novoUsuario(db, "versao_um@contas.interno.test");
+    const dois = await novoUsuario(db, "versao_dois@contas.interno.test");
+    await db.query("insert into pessoas (id, nick) values ($1,'versao_um'), ($2,'versao_dois')", [um, dois]);
+    expect(await versaoDe(um)).toBeNull(); // sem ligação, sem número
+    await db.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por) values ($1,'b','conta-v','confirmada',$2)", [um, dono]);
+    const v1 = (await versaoDe(um))!;
+    await db.query("update contas_ligadas set ligado_em = now() where pessoa_id = $1 and sistema_id = 'b'", [um]);
+    const v2 = (await versaoDe(um))!;
+    expect(v2).toBeGreaterThan(v1);
+    // ninguém escolhe o número: o que vier escrito é trocado
+    await db.query("update contas_ligadas set versao = 1 where pessoa_id = $1 and sistema_id = 'b'", [um]);
+    const v3 = (await versaoDe(um))!;
+    expect(v3).toBeGreaterThan(v2);
+    // o time tira a conta de uma pessoa e dá a outra
+    await db.query("delete from contas_ligadas where pessoa_id = $1 and sistema_id = 'b'", [um]);
+    await db.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por, versao) values ($1,'b','conta-v','confirmada',$2, 0)", [dois, dono]);
+    expect((await versaoDe(dois))!).toBeGreaterThan(v3);
   });
   it("sem acesso, inativa ou desconhecida: ativo falso", async () => {
     const q = "select public.estado_da_pessoa('a', $1, $2) as e";

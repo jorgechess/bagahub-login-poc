@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PGlite } from "@electric-sql/pglite";
@@ -53,10 +54,29 @@ const identidadesDe = async (user: string) =>
 const sessoesDe = async (user: string) => (await db.query("select 1 from auth.sessions where user_id = $1", [user])).rows.length;
 const abrirSessao = (user: string) => db.query("insert into auth.sessions (user_id) values ($1)", [user]);
 
-/** Lê os registros com um token da conta `user`. `marca`: a pessoa do Hub escrita no token pelo gancho. */
-const ler = (user: string, marca: string | null) =>
-  como<{ texto: string }>(db, "authenticated", marca ? { sub: user, hub_sub: marca } : { sub: user }, "select texto from registros");
+/**
+ * As declarações de um token da conta `user`. `marca`: a pessoa do Hub escrita no token. Com marca, a
+ * sessão do token é registrada direto na tabela (como o gancho faria ao vê-la nascer pelo Hub): estes
+ * testes olham as outras condições da trava. O nascimento e o fim das sessões estão em sessoes.test.ts.
+ */
+async function tokenDe(user: string, marca: string | null): Promise<Record<string, unknown>> {
+  const sessao = randomUUID();
+  if (!marca) return { sub: user, session_id: sessao };
+  await db.query("insert into hub_sessao (session_id, user_id, hub_sub, metodo) values ($1,$2,$3,'hub')", [sessao, user, marca]);
+  return { sub: user, hub_sub: marca, session_id: sessao };
+}
+/** Lê os registros com um token da conta `user`. */
+const ler = async (user: string, marca: string | null) => como<{ texto: string }>(db, "authenticated", await tokenDe(user, marca), "select texto from registros");
 const g = (user: string, metodo: string) => gancho(db, evento(user, { authentication_method: metodo }));
+/** Uma sessão que nasce por `metodo` e depois renova: o mesmo número de sessão nas duas chamadas. */
+const pedido = (user: string, metodo: string, sessao: string, nasceuPor: string) =>
+  JSON.stringify({ user_id: user, authentication_method: metodo, claims: { sub: user, role: "authenticated", session_id: sessao, amr: [{ method: nasceuPor, timestamp: 1 }] } });
+async function nasceERenova(user: string, metodo: string) {
+  const sessao = randomUUID();
+  const nasceu = await gancho(db, pedido(user, metodo, sessao, metodo));
+  return { nasceu, renovar: () => gancho(db, pedido(user, "token_refresh", sessao, metodo)) };
+}
+const expirarQuarentena = () => db.query("update hub_quarentena set ate = now() - interval '1 second'");
 const faxina = async () =>
   (await db.query<{ r: { ok: boolean; removidas: { conta: string; hub_sub: string }[]; erro?: string } }>("select public.limpar_identidades_estranhas() as r")).rows[0]!.r;
 
@@ -72,7 +92,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await db.exec("alter table auth.identities disable trigger user");
-  await semTrava("delete from hub_estado; delete from hub_ligacao_pendente; delete from auth.identities; delete from auth.sessions");
+  await semTrava("delete from hub_estado; delete from hub_ligacao_pendente; delete from auth.identities; delete from auth.sessions; delete from auth.flow_state; delete from hub_sessao; delete from hub_quarentena");
   await db.exec("alter table auth.identities enable trigger user");
   await reserva(false);
 });
@@ -326,9 +346,11 @@ describe("gancho do token do sistema", () => {
     expect((await g(caio, "token_refresh")).deixou).toBe(false);
     await estado(caio, SUB_CAIO, true, "entrada");
     await identidade(caio, SUB_CAIO);
-    expect(await g(caio, "token_refresh")).toMatchObject({ deixou: true, marca: SUB_CAIO });
+    const s = await nasceERenova(caio, "oauth");
+    expect(await s.renovar()).toMatchObject({ deixou: true, marca: SUB_CAIO });
+    expect((await g(caio, "token_refresh")).deixou).toBe(false); // sessão que não nasceu com a marca não a ganha depois
     await estado(caio, SUB_CAIO, false, "aviso");
-    expect((await g(caio, "token_refresh")).deixou).toBe(false);
+    expect((await s.renovar()).deixou).toBe(false);
   });
   it("login antigo com a reserva desligada: negado, mesmo para quem está ativo", async () => {
     await estado(caio, SUB_CAIO, true, "entrada");
@@ -444,30 +466,34 @@ describe("a sequência do desligar · a pessoa errada desliga a própria identid
     // controle positivo: o dono, com o token dele, lê
     expect((await ler(caio, SUB_CAIO)).linhas).toEqual([{ texto: "registro do caio" }]);
   });
-  it("desligar uma identidade do Hub encerra as sessões da conta (com o gatilho)", async () => {
+  it("com o gatilho, desligar a identidade errada pelo próprio Auth suspende a entrada pelo Hub na conta", async () => {
     await cenario();
-    expect(await sessoesDe(caio)).toBe(1);
     await db.query("delete from auth.identities where user_id = $1 and provider_id = $2", [caio, SUB_OUTRA]);
-    expect(await sessoesDe(caio)).toBe(0);
+    const entrada = await g(caio, "oauth"); // um código que ela tivesse guardado
+    expect(entrada.deixou).toBe(false);
+    expect(entrada.mensagem).toMatch(/suspensa/);
+    expect(await sessoesDe(caio)).toBe(1); // a sessão que o dono tinha não cai: a identidade que saiu era a errada
   });
-  it("sem o gatilho, a faxina tira a identidade errada e encerra as sessões da conta", async () => {
+  it("sem o gatilho, a faxina tira a identidade errada, suspende a entrada e a certa fica", async () => {
     await cenario();
     const f = await faxina();
     expect(f.ok).toBe(true);
     expect(f.removidas).toEqual([{ conta: caio, hub_sub: SUB_OUTRA }]);
     expect(await identidadesDe(caio)).toEqual([SUB_CAIO]);
-    expect(await sessoesDe(caio)).toBe(0);
     expect((await faxina()).removidas).toEqual([]); // a identidade certa fica
+    expect((await g(caio, "oauth")).deixou).toBe(false); // suspensa: um código guardado não vale
+    await expirarQuarentena();
     expect(await g(caio, "oauth")).toMatchObject({ deixou: true, marca: SUB_CAIO }); // o dono volta a entrar
   });
   it("quem desliga a identidade CERTA da própria conta fica sem renovar e sem ler (antes: renovava)", async () => {
     await estado(caio, SUB_CAIO, true, "entrada");
     await identidade(caio, SUB_CAIO);
-    expect((await g(caio, "token_refresh")).deixou).toBe(true); // controle
+    const s = await nasceERenova(caio, "oauth");
+    expect((await s.renovar()).deixou).toBe(true); // controle
     await db.exec("alter table auth.identities disable trigger user"); // mundo sem o gatilho: o Auth deixa desligar
     await db.query("delete from auth.identities where user_id = $1", [caio]);
     await db.exec("alter table auth.identities enable trigger user");
-    expect((await g(caio, "token_refresh")).deixou).toBe(false);
+    expect((await s.renovar()).deixou).toBe(false);
     expect((await g(caio, "password")).deixou).toBe(false);
     expect((await ler(caio, SUB_CAIO)).linhas).toEqual([]);
   });
@@ -483,6 +509,8 @@ describe("furo 2 · identidade errada numa conta com a primeira ligação penden
     expect(f.removidas).toEqual([{ conta: bia, hub_sub: SUB_TERCEIRA }]);
     expect((await g(bia, "password")).deixou).toBe(true); // a exceção voltou: a pessoa certa recomeça
     await identidade(bia, SUB_OUTRA);
+    expect((await g(bia, "oauth")).deixou).toBe(false); // entrada suspensa enquanto um código guardado pudesse valer
+    await expirarQuarentena();
     expect(await g(bia, "oauth")).toMatchObject({ deixou: true, marca: SUB_OUTRA });
   });
   it("a faxina não toca na identidade certa, nem na de conta com a ligação pendente", async () => {
@@ -498,7 +526,7 @@ describe("furo 2 · identidade errada numa conta com a primeira ligação penden
   });
 });
 
-describe("o gatilho em auth.identities (cinto extra: a segurança acima não depende dele)", () => {
+describe("o gatilho em auth.identities", () => {
   it("o banco registra se conseguiu instalar o gatilho", async () => {
     const r = await db.query<{ instalado: boolean; detalhe: string | null }>("select instalado, detalhe from hub_instalacao where item = 'gatilho_identidades'");
     expect(r.rows).toEqual([{ instalado: true, detalhe: null }]);
@@ -542,7 +570,7 @@ describe("o gatilho em auth.identities (cinto extra: a segurança acima não dep
 
 describe("os caminhos que não podem quebrar", () => {
   const valido = async (user: string, marca: string | null) =>
-    (await como<{ v: boolean }>(db, "authenticated", marca ? { sub: user, hub_sub: marca } : { sub: user }, "select public.acesso_valido() as v")).linhas[0]!.v;
+    (await como<{ v: boolean }>(db, "authenticated", await tokenDe(user, marca), "select public.acesso_valido() as v")).linhas[0]!.v;
 
   it("primeira ligação: barrada, entra pela exceção sem ler, liga, entra pelo Hub e lê; o login antigo acaba", async () => {
     await gravar(bia, SUB_OUTRA, true, "aviso", true);
@@ -572,11 +600,13 @@ describe("os caminhos que não podem quebrar", () => {
     await identidade(caio, SUB_CAIO);
     expect(await gravar(caio, SUB_CAIO, false, "aviso", true)).toBe("gravado");
     expect((await ler(caio, SUB_CAIO)).linhas).toEqual([]);
-    expect(await g(caio, "oauth")).toMatchObject({ deixou: true, marca: SUB_CAIO });
-    expect((await g(caio, "token_refresh")).deixou).toBe(false);
+    const s = await nasceERenova(caio, "oauth");
+    expect(s.nasceu).toMatchObject({ deixou: true, marca: SUB_CAIO });
+    expect((await s.renovar()).deixou).toBe(false);
+    expect((await como(db, "authenticated", s.nasceu.claims!, "select texto from registros")).linhas).toEqual([]);
     expect(await gravar(caio, SUB_CAIO, true, "entrada", true)).toBe("gravado");
-    expect((await ler(caio, SUB_CAIO)).linhas).toEqual([{ texto: "registro do caio" }]);
-    expect((await g(caio, "token_refresh")).deixou).toBe(true);
+    expect((await como(db, "authenticated", s.nasceu.claims!, "select texto from registros")).linhas).toEqual([{ texto: "registro do caio" }]);
+    expect((await s.renovar()).deixou).toBe(true);
   });
   it("reserva: quem estava ativo e ligado entra pelo login antigo e lê com a conferência velha", async () => {
     await estado(caio, SUB_CAIO, true, "consulta", 3600);
@@ -597,7 +627,10 @@ describe("os caminhos que não podem quebrar", () => {
   });
 });
 
-describe("o mundo sem o gatilho em auth.identities · a segurança continua no gancho e na trava", () => {
+// Sem o gatilho, o que segura é o gancho, a trava, o registro das sessões e a suspensão depois da faxina.
+// O caminho que fica aberto nesse mundo (alguém com sessão na conta desliga a identidade errada direto na
+// API do Auth, antes da faxina) está descrito no README; o último caso abaixo o mostra.
+describe("o mundo sem o gatilho em auth.identities", () => {
   beforeAll(() => db.exec("alter table auth.identities disable trigger user"));
   afterAll(() => db.exec("alter table auth.identities enable trigger user"));
   // o beforeEach de cima religa o gatilho; aqui ele é desligado de novo antes de cada caso
@@ -621,6 +654,16 @@ describe("o mundo sem o gatilho em auth.identities · a segurança continua no g
     expect((await g(bia, "password")).deixou).toBe(false);
     expect((await faxina()).removidas).toEqual([{ conta: bia, hub_sub: SUB_TERCEIRA }]);
     expect((await g(bia, "password")).deixou).toBe(true);
+  });
+  it("o que fica ABERTO sem o gatilho: a identidade errada sai pelo próprio Auth e o código guardado vale", async () => {
+    await estado(caio, SUB_CAIO, true, "entrada");
+    await identidade(caio, SUB_CAIO);
+    await identidade(caio, SUB_OUTRA); // a errada nasceu e guardou um código
+    // alguém com sessão na conta chama o "desligar" do Auth: o banco do sistema não fica sabendo
+    await db.query("delete from auth.identities where user_id = $1 and provider_id = $2", [caio, SUB_OUTRA]);
+    const troca = await g(caio, "oauth");
+    expect(troca.deixou).toBe(true); // é o furo que resta; com o gatilho, o mesmo passo suspende a entrada (caso acima)
+    expect((await db.query("select 1 from hub_quarentena where user_id = $1", [caio])).rows.length).toBe(0);
   });
 });
 

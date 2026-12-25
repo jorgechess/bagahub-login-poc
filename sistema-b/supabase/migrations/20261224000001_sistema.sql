@@ -40,7 +40,33 @@ create table public.hub_estado (
   nivel        text,
   conferido_em timestamptz not null,
   origem       text not null check (origem in ('entrada','aviso','consulta','local')),
+  -- Número da ligação no Hub (cresce a cada mudança lá). Diz qual de duas respostas é a mais nova.
+  versao       bigint,
   check (hub_sub is not null or (origem = 'local' and not ativo))
+);
+
+-- As sessões que o banco viu NASCER com a pessoa certa na conta. É a lista de quem pode ler e renovar.
+-- Quem escreve é o gancho do token, na emissão. "Encerrar uma sessão" é apagar a linha daqui: vale na
+-- hora, para o token que já existe e para a renovação, sem depender de mexer nas tabelas do Auth.
+--   'hub'     nasceu pela entrada do Hub
+--   'reserva' nasceu pelo login antigo com a reserva ligada; só vale enquanto a reserva estiver ligada
+-- A sessão da exceção da primeira ligação NÃO entra aqui, e por isso nunca lê nem ganha a marca depois.
+create table public.hub_sessao (
+  session_id uuid primary key,
+  user_id    uuid not null references auth.users (id) on delete cascade,
+  hub_sub    uuid not null,
+  metodo     text not null check (metodo in ('hub','reserva')),
+  criada_em  timestamptz not null default now()
+);
+create index hub_sessao_da_conta on public.hub_sessao (user_id);
+
+-- Conta com a entrada pelo Hub suspensa por um tempo. Nasce quando uma identidade do Hub sai da conta:
+-- um código de entrada pedido ANTES da saída continua valendo no Auth por até 5 minutos, e trocado depois
+-- cairia numa conta que já parece em ordem.
+create table public.hub_quarentena (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  ate     timestamptz not null,
+  motivo  text
 );
 
 create table public.hub_reserva (
@@ -95,6 +121,11 @@ language sql stable security definer set search_path = public as $$
       and e.ativo
       and e.hub_sub is not null
       and (auth.jwt() ->> 'hub_sub') = e.hub_sub::text
+      -- a SESSÃO do token nasceu com essa pessoa na conta e não foi encerrada
+      and exists (select 1 from hub_sessao h
+                  where h.session_id::text = (auth.jwt() ->> 'session_id')
+                    and h.user_id = e.user_id and h.hub_sub = e.hub_sub
+                    and (h.metodo = 'hub' or reserva_ligada()))
       and (e.conferido_em > now() - interval '240 seconds' or reserva_ligada())
       and exists (select 1 from auth.identities i where i.user_id = e.user_id
                   and i.provider = 'custom:hub' and i.provider_id = e.hub_sub::text)
@@ -110,6 +141,8 @@ alter table public.hub_estado           enable row level security;
 alter table public.hub_reserva          enable row level security;
 alter table public.hub_ligacao_pendente enable row level security;
 alter table public.hub_instalacao       enable row level security;
+alter table public.hub_sessao           enable row level security;
+alter table public.hub_quarentena       enable row level security;
 
 create policy perfis_ler on public.perfis for select to authenticated using (id = auth.uid());
 create policy perfis_trava on public.perfis as restrictive for all to authenticated using (public.acesso_valido());
@@ -117,7 +150,8 @@ create policy registros_ler on public.registros for select to authenticated usin
 create policy registros_trava on public.registros as restrictive for all to authenticated using (public.acesso_valido());
 create policy linha_de_base_ler on public.linha_de_base for select to authenticated using (dono = auth.uid());
 create policy hub_estado_ler on public.hub_estado for select to authenticated using (user_id = auth.uid());
--- hub_reserva, hub_ligacao_pendente e hub_instalacao: sem política. Só o servidor.
+-- hub_reserva, hub_ligacao_pendente, hub_instalacao, hub_sessao e hub_quarentena: sem política. Só o
+-- servidor e as funções do banco.
 
 revoke all on all tables in schema public from anon, authenticated;
 revoke all on all sequences in schema public from anon, authenticated;
@@ -132,18 +166,48 @@ grant all on all sequences in schema public to service_role;
 -- Só sai token com a marca da pessoa (hub_sub) quando a conta tem UMA identidade do Hub e ela é exatamente
 -- a que o time confirmou. A única sessão sem marca é a da exceção da primeira ligação, que não lê nada.
 -- O gancho não enxerga qual identidade abriu a sessão; por isso exige que só exista a certa na conta.
+--
+-- A marca nasce COM a sessão e nunca é dada depois. O gancho registra em hub_sessao a sessão que nasce
+-- pela entrada do Hub (ou pelo login antigo na reserva) e, na renovação, só devolve a marca à mesma sessão.
+-- A sessão da exceção da primeira ligação não é registrada: quando a conta liga, ela para de renovar.
+-- O número da sessão (session_id) vem do Auth nas declarações do pedido; sem ele, o gancho nega.
 
 create function public.nega(mensagem text) returns jsonb
 language sql immutable as $$
   select jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', mensagem));
 $$;
 
+-- Registra a sessão que nasce. Falso se o número já é de outra conta, pessoa ou tipo (nunca reaproveita).
+create function public.registrar_sessao(p_sessao uuid, p_user uuid, p_sub uuid, p_metodo text) returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_sessao is null or p_sub is null then return false; end if;
+  insert into hub_sessao (session_id, user_id, hub_sub, metodo) values (p_sessao, p_user, p_sub, p_metodo)
+    on conflict (session_id) do nothing;
+  return exists (select 1 from hub_sessao where session_id = p_sessao and user_id = p_user
+                 and hub_sub = p_sub and metodo = p_metodo);
+end $$;
+
+-- Os métodos pelos quais a sessão nasceu, como o Auth manda ao gancho (amr: lista de textos ou de objetos
+-- com "method"). Verdadeiro só se a lista existe, não está vazia e todo método é do login antigo.
+create function public.nasceu_pelo_login_antigo(amr jsonb) returns boolean
+language sql immutable as $$
+  select coalesce(jsonb_typeof(amr) = 'array' and jsonb_array_length(amr) > 0
+    and not exists (
+      select 1 from jsonb_array_elements(amr) a
+      where coalesce(case when jsonb_typeof(a) = 'object' then a ->> 'method' else a #>> '{}' end, '')
+            not in ('password', 'otp', 'magiclink')
+    ), false);
+$$;
+
 create function public.gancho_token(event jsonb) returns jsonb
-language plpgsql stable security definer set search_path = public as $$
+language plpgsql security definer set search_path = public as $$
 declare
   uid       uuid := (event ->> 'user_id')::uuid;
   metodo    text := coalesce(event ->> 'authentication_method', '');
   e         hub_estado%rowtype;
+  s         hub_sessao%rowtype;
+  sid       uuid;
   tem       boolean;
   pendente  boolean;
   esperado  uuid;
@@ -152,6 +216,12 @@ declare
   sem_marca jsonb;
   com_marca jsonb;
 begin
+  begin
+    sid := nullif(event -> 'claims' ->> 'session_id', '')::uuid;
+  exception when others then
+    sid := null;
+  end;
+
   select * into e from hub_estado where user_id = uid;
   tem := found;
 
@@ -174,7 +244,15 @@ begin
   -- confere a CONTA. Vale também para quem o Hub tinha retirado: é o que permite devolver o acesso, e a
   -- trava do banco segue fechada até o estado voltar.
   if metodo = 'oauth' then
-    if confere then return com_marca; end if;
+    -- Uma identidade do Hub saiu desta conta há pouco: um código de entrada pedido antes disso ainda pode
+    -- estar valendo no Auth. Até ele vencer, ninguém entra pelo Hub nesta conta.
+    if exists (select 1 from hub_quarentena where user_id = uid and ate > now()) then
+      return nega('Entrada suspensa por alguns minutos nesta conta. Tente de novo em instantes.');
+    end if;
+    if confere then
+      if registrar_sessao(sid, uid, esperado, 'hub') then return com_marca; end if;
+      return nega('Sessão sem identificação: entrada negada.');
+    end if;
     if esperado is null then
       return nega('Conta ainda não confirmada pelo time para este sistema.');
     end if;
@@ -185,18 +263,30 @@ begin
     if tem and not e.ativo then
       return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
     end if;
-    if tem and confere then return com_marca; end if;
-    -- Sessão da exceção da primeira ligação, enquanto a conta ainda não tem identidade do Hub.
-    if pendente and n_ident = 0 then return sem_marca; end if;
+    select * into s from hub_sessao where session_id = sid and user_id = uid;
+    if found then
+      -- Sessão que nasceu com a marca: só continua se a conta segue em ordem, para a mesma pessoa.
+      if tem and confere and s.hub_sub = esperado and (s.metodo = 'hub' or reserva_ligada()) then
+        return com_marca;
+      end if;
+      return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
+    end if;
+    -- Sessão que nasceu sem a marca (exceção da primeira ligação): renova sem a marca só enquanto a
+    -- conta ainda não tem identidade do Hub. Ligou, acabou: quem quiser ler entra pelo Hub.
+    -- Só vale para sessão que o Auth diz ter nascido pelo login antigo (amr). Sessão que nasceu pelo Hub
+    -- e perdeu o registro (a conta mudou de pessoa, por exemplo) não continua como sessão da exceção.
+    if pendente and n_ident = 0 and nasceu_pelo_login_antigo(event -> 'claims' -> 'amr') then return sem_marca; end if;
     return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
   end if;
 
   if metodo in ('password', 'magiclink', 'otp') then
     -- Exceção da primeira ligação: o time já confirmou a conta e ela ainda não tem a identidade do Hub.
-    -- A sessão só serve para ligar a conta ao Hub: sem a marca e sem a identidade, a trava não entrega dado.
+    -- A sessão só serve para ligar a conta ao Hub: sem a marca e sem registro, a trava não entrega dado.
     if pendente and n_ident = 0 and (not tem or e.ativo) then return sem_marca; end if;
     -- Reserva: só com a reserva ligada e só para quem estava ativo e com a identidade certa.
-    if tem and e.ativo and confere and reserva_ligada() then return com_marca; end if;
+    if tem and e.ativo and confere and reserva_ligada() and registrar_sessao(sid, uid, esperado, 'reserva') then
+      return com_marca;
+    end if;
     return nega('Entre pelo Hub.');
   end if;
 
@@ -226,13 +316,82 @@ create trigger travar_email before update of email on auth.users
 
 -- 6. Funções do servidor do sistema ----------------------------------------------------------------------
 
+-- Encerrar as sessões de uma conta. O que vale é apagar o registro em hub_sessao: a trava e a renovação
+-- param na hora. Apagar em auth.sessions é o complemento (derruba também a sessão que não lê nada); se o
+-- banco não deixar, devolve falso e o efeito principal fica.
 create function public.encerrar_sessoes(p_user uuid) returns boolean
 language plpgsql security definer set search_path = public as $$
 begin
-  delete from auth.sessions where user_id = p_user;
+  delete from hub_sessao where user_id = p_user;
+  begin
+    delete from auth.sessions where user_id = p_user;
+  exception when others then
+    return false;
+  end;
   return true;
-exception when others then
-  return false;
+end $$;
+
+-- A sessão aberta na reserva vale só enquanto a reserva estiver ligada. Quando ela desliga (o Hub voltou,
+-- ou o time desligou), essas sessões são encerradas e a pessoa entra de novo pelo Hub. Se a reserva só
+-- vence, sem ninguém desligar, a trava e o gancho já recusam por conta própria.
+create function public.reserva_mudou() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if not (new.ligado and new.expira_em > now()) then
+    begin
+      delete from auth.sessions where id in (select session_id from hub_sessao where metodo = 'reserva');
+    exception when others then
+      null;
+    end;
+    delete from hub_sessao where metodo = 'reserva';
+  end if;
+  return null;
+end $$;
+
+create trigger reserva_mudou after update on public.hub_reserva
+  for each row execute function public.reserva_mudou();
+
+-- 6.0 Quando uma identidade do Hub sai de uma conta ------------------------------------------------------
+-- Apaga os códigos de entrada pendentes da conta e suspende a entrada pelo Hub nela por um tempo.
+-- Se o banco conseguiu apagar os códigos, a suspensão é curta (cobre só a troca que já estava em curso).
+-- Se não conseguiu, dura mais que a vida do código no Auth (5 minutos). A suspensão fica em tabela
+-- nossa: não depende de permissão nas tabelas do Auth.
+-- p_era_a_certa: a identidade que saiu era a confirmada (o time trocou a conta, ou a pessoa desligou):
+-- as sessões da conta são encerradas. Identidade errada que sai não derruba a sessão do dono.
+create function public.saida_de_identidade(p_user uuid, p_era_a_certa boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  apagou boolean := true;
+begin
+  begin
+    delete from auth.flow_state where user_id = p_user;
+  exception when others then
+    apagou := false;
+  end;
+  insert into hub_quarentena (user_id, ate, motivo)
+    values (p_user, now() + case when apagou then interval '90 seconds' else interval '15 minutes' end,
+            case when apagou then 'identidade saiu; códigos apagados' else 'identidade saiu; códigos NÃO apagados' end)
+    on conflict (user_id) do update
+      set ate = greatest(hub_quarentena.ate, excluded.ate), motivo = excluded.motivo;
+  if p_era_a_certa then
+    perform encerrar_sessoes(p_user);
+  end if;
+end $$;
+
+-- O único caminho por onde o sistema tira uma identidade do Hub de uma conta.
+create function public.tirar_identidade(p_user uuid, p_sub text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  certa boolean := coalesce(p_sub = hub_sub_esperado(p_user)::text, false);
+  n     int;
+begin
+  perform set_config('hub.liberando', '1', true);
+  delete from auth.identities where user_id = p_user and provider = 'custom:hub' and provider_id = p_sub;
+  get diagnostics n = row_count;
+  perform set_config('hub.liberando', '', true);
+  if n = 0 then return false; end if;
+  perform saida_de_identidade(p_user, certa);
+  return true;
 end $$;
 
 -- 6a. A trava da retirada local, NO BANCO --------------------------------------------------------------
@@ -302,11 +461,15 @@ end $$;
 -- Substitui o "ler, decidir e gravar por cima" no servidor. Devolve:
 --   'gravado'        estado gravado (e a pendência da primeira ligação acertada)
 --   'retirada_local' a conta tem retirada local: nada mudou
---   'outra_pessoa'   a conta já pertence a outra pessoa do Hub: nada mudou
+--   'outra_pessoa'   a conta pertence a outra pessoa do Hub e esta resposta não prova uma troca: nada mudou
+--   'antigo'         resposta mais velha que a já gravada para a mesma pessoa: nada mudou
 -- Ao gravar, limpa o estado, a pendência e a identidade que aquele hub_sub tinha em OUTRA conta (troca de
 -- conta feita pelo time), sem apagar retirada local.
+-- p_versao: o número da ligação no Hub, que cresce a cada mudança lá. É o que permite ao time tirar a
+-- conta de uma pessoa e dar a outra sem que uma resposta atrasada desfaça a troca.
 create function public.gravar_estado_do_hub(
-  p_user uuid, p_sub uuid, p_ativo boolean, p_papel text, p_nivel text, p_origem text, p_confirmada boolean
+  p_user uuid, p_sub uuid, p_ativo boolean, p_papel text, p_nivel text, p_origem text, p_confirmada boolean,
+  p_versao bigint default null
 ) returns text
 language plpgsql security definer set search_path = public as $$
 declare
@@ -323,7 +486,19 @@ begin
     return 'retirada_local';
   end if;
   if found and atual.hub_sub is not null and atual.hub_sub <> p_sub then
-    return 'outra_pessoa';
+    -- A conta era de outra pessoa. Só troca se o Hub diz que a ligação desta está confirmada E é mais
+    -- nova que a última que o sistema viu para a conta. Sem número, ou com número igual ou menor, não troca.
+    if not (p_confirmada and p_versao is not null and p_versao > coalesce(atual.versao, 0)) then
+      return 'outra_pessoa';
+    end if;
+    -- Troca: a pessoa anterior sai inteira (identidade, sessões, códigos pendentes, pendência).
+    if not tirar_identidade(p_user, atual.hub_sub::text) then
+      perform encerrar_sessoes(p_user);
+    end if;
+    delete from hub_ligacao_pendente where user_id = p_user;
+  elsif found and atual.hub_sub = p_sub and p_versao is not null and atual.versao is not null
+        and p_versao < atual.versao then
+    return 'antigo';
   end if;
 
   for ant in select * from hub_estado where hub_sub = p_sub and user_id <> p_user for update loop
@@ -339,16 +514,17 @@ begin
   -- isto a conta certa não conseguiria ligar.
   for outra in select distinct i.user_id from auth.identities i
                where i.provider = 'custom:hub' and i.provider_id = p_sub::text and i.user_id <> p_user loop
-    delete from auth.identities where user_id = outra and provider = 'custom:hub' and provider_id = p_sub::text;
+    perform tirar_identidade(outra, p_sub::text);
     perform encerrar_sessoes(outra);
   end loop;
 
   -- Se uma retirada local entrou entre a leitura acima e esta gravação, o gatilho recusa e tudo é desfeito.
-  insert into hub_estado (user_id, hub_sub, ativo, papel, nivel, conferido_em, origem)
-    values (p_user, p_sub, p_ativo, p_papel, p_nivel, now(), p_origem)
+  insert into hub_estado (user_id, hub_sub, ativo, papel, nivel, conferido_em, origem, versao)
+    values (p_user, p_sub, p_ativo, p_papel, p_nivel, now(), p_origem, p_versao)
     on conflict (user_id) do update
       set hub_sub = excluded.hub_sub, ativo = excluded.ativo, papel = excluded.papel, nivel = excluded.nivel,
-          conferido_em = excluded.conferido_em, origem = excluded.origem;
+          conferido_em = excluded.conferido_em, origem = excluded.origem,
+          versao = coalesce(excluded.versao, hub_estado.versao);
 
   if not p_ativo then
     perform encerrar_sessoes(p_user);
@@ -360,6 +536,18 @@ begin
       on conflict (user_id) do update set hub_sub = excluded.hub_sub, criado_em = now();
   else
     delete from hub_ligacao_pendente where user_id = p_user;
+  end if;
+
+  -- A ligação se completou (entrada conferida, com a identidade na conta): as sessões que não nasceram
+  -- com a marca saem, inclusive a da exceção da primeira ligação. Elas já não leem nem renovam; isto
+  -- só as tira do Auth, quando o banco deixa.
+  if p_origem = 'entrada' then
+    begin
+      delete from auth.sessions s
+        where s.user_id = p_user and not exists (select 1 from hub_sessao h where h.session_id = s.id);
+    exception when others then
+      null;
+    end;
   end if;
   return 'gravado';
 end $$;
@@ -381,11 +569,12 @@ begin
   return n;
 end $$;
 
+-- Para o servidor do sistema (conferência da página): tira uma identidade do Hub de uma conta, com tudo
+-- o que acompanha a saída (códigos pendentes, suspensão e, se era a certa, sessões).
 create function public.remover_identidade_hub(p_user uuid, p_sub text) returns boolean
 language plpgsql security definer set search_path = public as $$
 begin
-  delete from auth.identities where user_id = p_user and provider = 'custom:hub' and provider_id = p_sub;
-  return true;
+  return tirar_identidade(p_user, p_sub);
 exception when others then
   return false;
 end $$;
@@ -414,9 +603,11 @@ $$;
 -- 7. A guarda das identidades do Hub --------------------------------------------------------------------
 -- Uma conta só pode ter a identidade do Hub que o time confirmou para ela (hub_sub_esperado).
 
--- 7a. A faxina: tira toda identidade do Hub que não é a esperada e encerra as sessões da conta.
--- O servidor do sistema chama a cada volta do vigia e quando uma entrada é recusada. Não é o que protege
--- os dados (isso é o gancho e a trava); é o que devolve a conta ao dono quando uma identidade errada nasceu.
+-- 7a. A faxina: tira toda identidade do Hub que não é a esperada para a conta.
+-- O servidor do sistema chama a cada volta do vigia e quando uma entrada é recusada. É o que devolve a
+-- conta ao dono quando uma identidade errada nasceu. Cada saída apaga os códigos pendentes da conta e
+-- suspende a entrada pelo Hub nela por um tempo (6.0): sem isso, um código pedido pela pessoa errada e
+-- guardado valeria depois da faxina. A sessão que o dono já tinha continua valendo.
 create function public.limpar_identidades_estranhas() returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
@@ -429,9 +620,9 @@ begin
       and i.provider_id is distinct from hub_sub_esperado(i.user_id)::text
     order by i.user_id, i.provider_id
   loop
-    delete from auth.identities where id = r.id;
-    delete from auth.sessions where user_id = r.user_id;
-    feitas := feitas || jsonb_build_object('conta', r.user_id, 'hub_sub', r.provider_id);
+    if tirar_identidade(r.user_id, r.provider_id) then
+      feitas := feitas || jsonb_build_object('conta', r.user_id, 'hub_sub', r.provider_id);
+    end if;
   end loop;
   return jsonb_build_object('ok', true, 'removidas', feitas);
 exception when others then
@@ -439,9 +630,12 @@ exception when others then
 end $$;
 
 -- 7b. O gatilho: a identidade errada nem nasce, a pessoa não desliga sozinha a identidade certa, e toda
--- identidade do Hub que sai ou muda encerra as sessões da conta.
--- É um cinto a mais. Se o banco não deixar criar gatilho em auth.identities, a migração segue, o registro
--- fica em hub_instalacao e a segurança continua no gancho e na trava.
+-- identidade do Hub que sai ou muda passa pelo tratamento da saída (6.0), mesmo quando quem a tira é o
+-- próprio Auth, a pedido de quem tem sessão na conta.
+-- Se o banco não deixar criar gatilho em auth.identities, a migração segue e o registro fica em
+-- hub_instalacao. SEM o gatilho sobra um caminho aberto, descrito no README: alguém com sessão válida na
+-- conta desliga, direto na API do Auth, uma identidade errada, e quem a ligou guardou um código. Nesse
+-- caso a saída não passa pelo banco do sistema e a suspensão não nasce.
 create function public.vigiar_identidades() returns trigger
 language plpgsql security definer set search_path = public as $$
 declare
@@ -469,8 +663,9 @@ create function public.identidade_mudou() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   if old.provider = 'custom:hub'
-     and (tg_op = 'DELETE' or new.provider_id is distinct from old.provider_id or new.user_id is distinct from old.user_id) then
-    delete from auth.sessions where user_id = old.user_id;
+     and (tg_op = 'DELETE' or new.provider_id is distinct from old.provider_id or new.user_id is distinct from old.user_id)
+     and exists (select 1 from auth.users where id = old.user_id) then   -- conta apagada: nada a guardar
+    perform saida_de_identidade(old.user_id, coalesce(old.provider_id = hub_sub_esperado(old.user_id)::text, false));
   end if;
   return null;
 end $$;
@@ -497,4 +692,4 @@ grant execute on function public.encerrar_sessoes(uuid), public.remover_identida
   public.identidades_hub(uuid), public.existe_conta(text, text, uuid), public.retirar_local(uuid),
   public.limpar_identidades_estranhas(),
   public.liberar_retirada_local(uuid), public.limpar_hub_sub(uuid),
-  public.gravar_estado_do_hub(uuid, uuid, boolean, text, text, text, boolean) to service_role;
+  public.gravar_estado_do_hub(uuid, uuid, boolean, text, text, text, boolean, bigint) to service_role;

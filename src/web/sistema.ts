@@ -38,6 +38,8 @@ interface EstadoNoHub {
   nivel?: string | null;
   conta_ref?: string | null;
   estado_da_ligacao?: string | null;
+  /** Número da ligação no Hub; cresce a cada mudança lá. */
+  versao?: number | null;
   nick?: string | null;
   email_interno?: string | null;
 }
@@ -96,11 +98,18 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
   /**
    * Faxina: manda o banco tirar toda identidade do Hub que não é a que o time confirmou para a conta.
-   * Não é o que protege os dados (o gancho do token e a trava do banco fazem isso sem o servidor): é o que
-   * devolve a conta ao dono quando uma identidade errada nasceu por fora da página. Falha não derruba nada;
-   * fica registrada e a próxima volta tenta de novo.
+   * É o que devolve a conta ao dono quando uma identidade errada nasceu por fora da página. Cada identidade
+   * que sai leva junto, no banco, os códigos de entrada pendentes da conta e uma suspensão da entrada pelo
+   * Hub nela (um código guardado não pode valer depois). Falha não derruba nada; fica registrada e a
+   * próxima volta tenta de novo.
    */
-  async function faxina(): Promise<void> {
+  let ultimaFaxinaPedidaDeFora = 0;
+  /** `deFora`: disparada por um pedido de qualquer navegador (entrada recusada). No máximo uma a cada 10 s. */
+  async function faxina(deFora = false): Promise<void> {
+    if (deFora) {
+      if (Date.now() - ultimaFaxinaPedidaDeFora < 10_000) return;
+      ultimaFaxinaPedidaDeFora = Date.now();
+    }
     try {
       const r = await banco.rpc<{ ok: boolean; removidas?: { conta: string; hub_sub: string }[]; erro?: string }>("limpar_identidades_estranhas", {});
       if (!r.ok || !r.corpo || r.corpo.ok !== true) {
@@ -152,8 +161,12 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       p_nivel: e.nivel ?? null,
       p_origem: origem,
       p_confirmada: e.estado_da_ligacao === "confirmada",
+      p_versao: e.versao ?? null,
     });
     if (!g.ok || typeof g.corpo !== "string") return { hubRespondeu: true, erro: `estado não gravado (${g.status})` };
+    // A conta está com outra pessoa do Hub e esta resposta não provou uma troca mais nova. Não é "entregue":
+    // o aviso volta para a fila (a próxima tentativa lê o Hub de novo) e aparece para o time.
+    if (g.corpo === "outra_pessoa") return { hubRespondeu: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
     return { hubRespondeu: true, resultado: g.corpo };
   }
 
@@ -180,9 +193,11 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
     if (erradas.length > 0) {
       for (const i of erradas) {
-        const r = await auth.desligar(tokens.access_token, i.identity_id ?? i.id);
-        if (!r.ok) await banco.rpc("remover_identidade_hub", { p_user: userId, p_sub: subDe(i) });
-        desfeitas.push({ conta: userId, hub_sub: subDe(i), quando: new Date().toISOString() });
+        // Sempre pelo banco, nunca pelo "desligar" do Auth: a saída de uma identidade precisa apagar os
+        // códigos de entrada pendentes da conta e suspender a entrada por um tempo, na mesma transação.
+        const r = await banco.rpc<boolean>("remover_identidade_hub", { p_user: userId, p_sub: subDe(i) });
+        if (r.ok && r.corpo === true) desfeitas.push({ conta: userId, hub_sub: subDe(i), quando: new Date().toISOString() });
+        else console.error(`[sistema ${cfg.sistema}] não consegui tirar a identidade que não confere da conta ${userId} (${r.status})`);
       }
       await auth.sair(tokens.access_token);
       await banco.rpc("encerrar_sessoes", { p_user: userId });
@@ -200,6 +215,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       p_nivel: e.nivel ?? null,
       p_origem: "entrada",
       p_confirmada: true,
+      p_versao: e.versao ?? null,
     });
     if (!g.ok || g.corpo !== "gravado") {
       await auth.sair(tokens.access_token);
@@ -296,16 +312,15 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const codigoDoErro = c.url.searchParams.get("error_code");
     if (!codigo || !c.sessao.verificador) {
       // O Auth recusou antes de dar o código (por exemplo, o banco não aceitou a identidade). Mostra o
-      // motivo que ele deu, com o código do erro, e passa a faxina.
-      if (!codigo) await faxina();
+      // motivo que ele deu, com o código do erro. Não dispara a faxina: sem código não nasceu nada.
       return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}${codigoDoErro ? ` [${texto(codigoDoErro)}]` : ""}</p>`);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
     if (!r.ok) {
       // O gancho do token recusou (ou o código não valia). Se a recusa foi por identidade errada na conta,
-      // ela sai agora, sem esperar a volta do vigia.
-      await faxina();
+      // ela sai agora, sem esperar a volta do vigia. Com limite de frequência: esta rota é aberta.
+      await faxina(true);
       return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
     }
     // O token do Hub que veio junto permite ler a conta da pessoa no Hub (GET /user), com as identidades

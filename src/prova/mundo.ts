@@ -401,6 +401,51 @@ export class Mundo {
     return this.fecharTentativa(s, v, volta, pkce.verificador);
   }
 
+  /**
+   * O mesmo login direto, mas SEM trocar o código: quem faz fica com ele guardado. O Auth do sistema já
+   * prendeu o código a uma conta, e ele vale por alguns minutos. `chegou`: a volta do Auth do sistema aconteceu.
+   */
+  async codigoDiretoNoAuth(nav: Navegador, s: Sistema): Promise<{ codigo: string | null; verificador: string; chegou: boolean; recusa: string }> {
+    const pkce = novoPkce();
+    const volta = `${urlWeb(s)}/auth/retorno`;
+    const v = await nav.ir(this.sis[s].auth.urlProvedor(PROVEDOR_HUB, volta, pkce.desafio), { pararEm: (d) => d.startsWith(volta) });
+    const destino = v.destino ? new URL(v.destino) : null;
+    const codigo = destino?.searchParams.get("code") ?? null;
+    const recusa = destino && !codigo ? `${destino.searchParams.get("error_code") ?? destino.searchParams.get("error") ?? ""}: ${destino.searchParams.get("error_description") ?? ""}` : "";
+    return { codigo, verificador: pkce.verificador, chegou: destino !== null, recusa };
+  }
+
+  /** Troca, mais tarde, um código que ficou guardado. É aqui que o gancho do token do sistema decide. */
+  async trocarCodigoGuardado(s: Sistema, codigo: string, verificador: string): Promise<TentativaDireta> {
+    const t = await this.sis[s].auth.trocarCodigo(codigo, verificador);
+    return {
+      acesso: t.ok ? t.corpo.access_token : null,
+      renovacao: t.ok ? (t.corpo.refresh_token ?? null) : null,
+      veioCodigo: true,
+      status: t.status,
+      corpo: t.ok ? "" : JSON.stringify(t.corpo).slice(0, 300),
+      fim: `${urlWeb(s)}/auth/retorno`,
+    };
+  }
+
+  /** Segundos que faltam da suspensão de entrada pelo Hub numa conta (0 = não há). */
+  suspensaoRestanteS(s: Sistema, conta: string): number {
+    const l = this.sql(s, `select ceil(extract(epoch from ate - now())) from public.hub_quarentena where user_id = ${Mundo.uuid(conta)} and ate > now()`)[0];
+    return l ? Number(l[0]) : 0;
+  }
+  /**
+   * Espera a suspensão de uma conta acabar. Se ela for longa (o banco não conseguiu apagar os códigos
+   * pendentes e suspendeu por 15 minutos), não espera: é um fato a relatar, e o caso para com erro.
+   */
+  async esperarSuspensao(s: Sistema, conta: string, tetoS = 150): Promise<number> {
+    const falta = this.suspensaoRestanteS(s, conta);
+    if (falta > tetoS) throw new Error(`a entrada pelo Hub na conta está suspensa por ${falta} s: o banco do sistema ${s} não conseguiu apagar os códigos pendentes`);
+    if (falta > 0) await dormir(falta + 2);
+    return falta;
+  }
+  /** A pessoa do Hub que o sistema espera para a conta (o que ele ficou sabendo pelo aviso). */
+  esperadoNoSistema = (s: Sistema, conta: string) => this.sql(s, `select coalesce(public.hub_sub_esperado(${Mundo.uuid(conta)})::text, '')`)[0]?.[0] ?? "";
+
   /** O mesmo para ligar uma identidade: com um token do sistema em mãos, pede a ligação direto ao Auth. */
   async ligarDiretoNoAuth(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<TentativaDireta> {
     const pkce = novoPkce();

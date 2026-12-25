@@ -325,6 +325,19 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, 200, { ok: true });
   });
 
+  // Apaga uma ligação: a conta do sistema deixa de ser daquela pessoa. É o primeiro passo para o time dar
+  // a mesma conta a outra pessoa (uma conta só cabe a uma pessoa por vez). O sistema é avisado pelo gatilho.
+  app.post("/equipe/ligacoes/apagar", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const r = await banco.apagar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
+    if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não apagada", detalhe: r.corpo });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_apagada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    void entregarAvisos();
+    json(c.res, 200, { ok: true });
+  });
+
   app.post("/equipe/acessos", async (c) => {
     const quem = await exigirEquipe(c);
     if (!quem) return;

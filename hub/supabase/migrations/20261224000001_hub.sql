@@ -45,10 +45,26 @@ create table public.contas_ligadas (
   confirmado_por uuid not null references public.pessoas (id),
   confirmado_em  timestamptz not null default now(),
   ligado_em      timestamptz,
+  -- Número que cresce a cada linha criada ou mudada, em toda a tabela. O sistema guarda o último que viu
+  -- para cada conta: é o que deixa o time tirar uma conta de uma pessoa e dar a outra sem que uma
+  -- resposta atrasada sobre a pessoa anterior desfaça a troca.
+  versao         bigint not null default 0,
   primary key (pessoa_id, sistema_id),
   unique (sistema_id, conta_ref),
   check (estado = 'a_criar' or conta_ref is not null)
 );
+
+create sequence public.contas_ligadas_versao;
+
+create function public.numerar_ligacao() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  new.versao := nextval('public.contas_ligadas_versao');
+  return new;
+end $$;
+
+create trigger numerar_ligacao before insert or update on public.contas_ligadas
+  for each row execute function public.numerar_ligacao();
 
 create table public.enderecos_autorizados (
   email      text primary key check (email = lower(email)),
@@ -318,6 +334,7 @@ begin
     'nivel', a.nivel,
     'conta_ref', c.conta_ref,
     'estado_da_ligacao', c.estado,
+    'versao', c.versao,
     'nick', p.nick,
     'email_interno', (select u.email from auth.users u where u.id = p.id)
   );

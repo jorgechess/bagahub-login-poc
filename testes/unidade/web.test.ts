@@ -243,6 +243,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     return nav.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
   }
   const gravouEstado = () => sb.teve("POST", "/rpc/gravar_estado_do_hub");
+  const removidasPeloBanco = () => sb.teve("POST", "/rpc/remover_identidade_hub").map((c) => (c.corpo as { p_sub: string }).p_sub);
   const aviso = (bearer = "do-hub", corpo: unknown = { hub_sub: "SUB-X", tipo: "concessao" }) =>
     new Navegador().ir(`${web}/api/hub/aviso`, { metodo: "POST", json: corpo, cabecalhos: { authorization: `Bearer ${bearer}` } });
   const linhaAtiva = () => [{ user_id: "conta-1", hub_sub: "SUB-X", ativo: true, origem: "entrada", conferido_em: new Date().toISOString() }];
@@ -282,7 +283,8 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     contaPrevista = "conta-de-outra-pessoa";
     const v = await entrar();
     expect(v.status).toBe(403);
-    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(1);
+    expect(removidasPeloBanco()).toEqual(["SUB-X"]);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/").length).toBe(0); // nunca pelo "desligar" do Auth
     expect(sb.teve("POST", "/auth/v1/logout").length).toBe(1);
     expect(sb.teve("POST", "/rpc/encerrar_sessoes").length).toBe(1);
     expect(gravouEstado().length).toBe(0);
@@ -290,7 +292,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   it("ligação ainda 'a_criar' na entrada (nick igual): não vale; desfaz", async () => {
     contaPrevista = null;
     expect((await entrar()).status).toBe(403);
-    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(1);
+    expect(removidasPeloBanco()).toEqual(["SUB-X"]);
     expect(gravouEstado().length).toBe(0);
   });
   it("conta com duas identidades do Hub: desfaz só a que não confere e encerra a sessão", async () => {
@@ -301,15 +303,27 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
       return [200, { existe: true, ativo: true, conta_ref: sub === "SUB-X" ? "conta-1" : null, estado_da_ligacao: sub === "SUB-X" ? "confirmada" : "a_criar" }];
     };
     expect((await entrar()).status).toBe(403);
-    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-2").length).toBe(1);
-    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(0);
+    expect(removidasPeloBanco()).toEqual(["SUB-INTRUSA"]);
   });
-  it("se o Auth recusar o desligar, cai na função do banco", async () => {
-    contaPrevista = "outra";
-    const antes = sb.responder;
-    sb.responder = (c) => (c.metodo === "DELETE" && c.caminho.includes("/user/identities/") ? [422, {}] : antes(c));
+  it("o aviso que encontra a conta com outra pessoa do Hub não conta como entregue (500: volta para a fila)", async () => {
+    respostaDoBanco = [200, "outra_pessoa"];
+    const v = await aviso();
+    expect(v.status).toBe(500);
+    respostaDoBanco = [200, "antigo"]; // resposta atrasada sobre a mesma pessoa: nada a fazer, entregue
+    expect((await aviso()).status).toBe(200);
+    respostaDoBanco = [200, "gravado"];
+  });
+  it("o número da ligação que o Hub manda segue para o banco, no aviso e na entrada", async () => {
+    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: "conta-1", estado_da_ligacao: "confirmada", versao: 42 }] : c.caminho.includes("/rpc/avisar_ligacao") ? [200, true] : undefined);
+    await aviso();
     await entrar();
-    expect((sb.teve("POST", "/rpc/remover_identidade_hub")[0]!.corpo as { p_sub: string }).p_sub).toBe("SUB-X");
+    expect(gravouEstado().map((c) => (c.corpo as { p_versao: number }).p_versao)).toEqual([42, 42]);
+  });
+  it("retorno sem código mostra o motivo do Auth e não dispara a faxina", async () => {
+    const semCodigo = await new Navegador().ir(`${web}/auth/retorno?error=server_error&error_code=unexpected_failure&error_description=falhou`, { pararEm: () => true });
+    expect(semCodigo.status).toBe(403);
+    expect(semCodigo.texto).toContain("[unexpected_failure]");
+    expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(0);
   });
   it("Hub sem resposta: não entra, não grava e não desfaz nada", async () => {
     hubMentira.responder = () => [500, {}];
@@ -457,6 +471,10 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     await new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: chave });
     expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(2);
     expect((await registradas()) - antesDeTudo).toBe(2);
+    // a rota do retorno é aberta: recusas repetidas não disparam a faxina de novo em seguida
+    await entrar();
+    await entrar();
+    expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(2);
   });
   it("faxina que o banco não consegue fazer não derruba a entrada nem o vigia", async () => {
     const antes = sb.responder;

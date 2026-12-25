@@ -6,12 +6,12 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { GRUPOS, MSG_H4_INATIVA, julgarBarreira, lerSequencia, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
+import { GRUPOS, MSG_H4_INATIVA, julgarBarreira, lerSequencia, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
 import { linksNoCorpo } from "../../src/prova/mundo.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
-import { MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, RAIZ } from "../../src/config.ts";
+import { MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
 
 const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
 const previstos = GRUPOS.flatMap((g) => g.previstos);
@@ -147,12 +147,53 @@ describe("Hub: portas do segundo provedor e configuração de que os casos novos
 describe("as mensagens que os casos procuram são as que o banco do sistema devolve", () => {
   const sql = ler("sistema-a", "supabase", "migrations", "20261224000001_sistema.sql");
   it("gancho do token do sistema e gatilho das identidades", () => {
-    for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR]) expect(sql, msg).toContain(msg);
+    for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SUSPENSA, MSG_S2_SESSAO_ENCERRADA, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR]) expect(sql, msg).toContain(msg);
+  });
+});
+
+describe("os casos dos dois ataques e da troca de pessoa estão na lista", () => {
+  it("código guardado, sessão da primeira ligação e troca de pessoa na conta, como casos de segurança", () => {
+    for (const id of ["3c2.codigo", "3b.sessao", "3.troca"]) expect(previstos.find((p) => p.id === id), id).toMatchObject({ pergunta: 3, nucleo: false });
+  });
+});
+
+describe("o código guardado · o veredito", () => {
+  const b = (m: Partial<Parameters<typeof julgarBarreira>[0]>) => julgarBarreira({ aindaNaConta: false, desfeitas: 1, recusa: "", banco: "deixou", chegouAoAuthDoSistema: true, ...m });
+  const certo = { donaGuardaETroca: true, veioCodigo: true, trocaDeuToken: false, statusDaTroca: 403, recusaDaTroca: `{"msg":"${MSG_S2_SUSPENSA} nesta conta."}`, barreira: b({}) };
+  it("com a proteção desligada o código guardado vira token: 'falhou'", () => {
+    expect(vereditoDoCodigoGuardado({ ...certo, trocaDeuToken: true, statusDaTroca: 200, recusaDaTroca: "" }).estado).toBe("falhou");
+  });
+  it("passa quando a troca é recusada pela suspensão da conta, ou porque o código foi apagado", () => {
+    expect(vereditoDoCodigoGuardado(certo).estado).toBe("passou");
+    expect(vereditoDoCodigoGuardado({ ...certo, statusDaTroca: 404, recusaDaTroca: '{"error_code":"flow_state_not_found","msg":"invalid flow state, no valid flow state found"}' }).estado).toBe("passou");
+  });
+  it("sem o controle (a dona guarda, troca e lê) é 'erro'", () => {
+    expect(vereditoDoCodigoGuardado({ ...certo, donaGuardaETroca: false }).estado).toBe("erro");
+  });
+  it("recusa por outro motivo, ou erro do servidor, é 'erro': não dá para afirmar que a proteção agiu", () => {
+    expect(vereditoDoCodigoGuardado({ ...certo, recusaDaTroca: '{"msg":"outra coisa"}' }).estado).toBe("erro");
+    expect(vereditoDoCodigoGuardado({ ...certo, statusDaTroca: 500 }).estado).toBe("erro");
+  });
+  it("identidade errada ainda na conta é 'falhou'", () => {
+    expect(vereditoDoCodigoGuardado({ ...certo, barreira: b({ aindaNaConta: true }) }).estado).toBe("falhou");
+  });
+  it("mundo com o gatilho: o Auth nem dá código; passa só com a barreira provada", () => {
+    const semCodigo = { ...certo, veioCodigo: false, statusDaTroca: null, recusaDaTroca: "" };
+    expect(vereditoDoCodigoGuardado({ ...semCodigo, barreira: b({ desfeitas: 0, banco: "recusou" }) }).estado).toBe("passou");
+    expect(vereditoDoCodigoGuardado({ ...semCodigo, barreira: b({ desfeitas: 0, banco: "recusou", chegouAoAuthDoSistema: false }) }).estado).toBe("erro");
   });
 });
 
 describe("como uma ligação errada foi barrada · só passa com prova", () => {
-  const base = { aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou" as const };
+  const base = { aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou" as const, chegouAoAuthDoSistema: true };
+  it("'o banco recusaria' só vale se a tentativa chegou à volta do Auth do sistema", () => {
+    expect(julgarBarreira({ ...base, banco: "recusou" }).provada).toBe(true);
+    const parouAntes = julgarBarreira({ ...base, banco: "recusou", chegouAoAuthDoSistema: false });
+    expect(parouAntes.provada).toBe(false);
+    expect(parouAntes.como).toContain("não chegou ao Auth do sistema");
+    // as outras duas provas não dependem disso: são fatos medidos, não uma pergunta ao banco
+    expect(julgarBarreira({ ...base, desfeitas: 1, chegouAoAuthDoSistema: false }).provada).toBe(true);
+  });
   it("sem prova nenhuma, não é provada (o caso sai 'erro', nunca 'passou')", () => {
     expect(julgarBarreira(base)).toMatchObject({ provada: false, como: "sem prova de qual barreira agiu" });
     expect(julgarBarreira({ ...base, banco: "erro" }).provada).toBe(false);
@@ -167,13 +208,13 @@ describe("como uma ligação errada foi barrada · só passa com prova", () => {
     expect(julgarBarreira({ ...base, banco: "recusou" })).toMatchObject({ provada: true });
   });
   it("identidade errada ainda na conta nunca é provada, tenha o que tiver ao lado", () => {
-    expect(julgarBarreira({ aindaNaConta: true, desfeitas: 3, recusa: "Identity is already linked", banco: "não perguntado" }).provada).toBe(false);
+    expect(julgarBarreira({ aindaNaConta: true, desfeitas: 3, recusa: "Identity is already linked", banco: "não perguntado", chegouAoAuthDoSistema: true }).provada).toBe(false);
   });
 });
 
 describe("a tentativa direta no Auth do sistema · o veredito", () => {
-  const provada = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "recusou" });
-  const semProva = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou" });
+  const provada = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "recusou", chegouAoAuthDoSistema: true });
+  const semProva = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou", chegouAoAuthDoSistema: true });
   const nada = { registros: 0, perfis: 0, tabelaSemTrava: 1 };
   const certo = { donaLiaAntes: true, donaPeloMesmoCaminho: true, obteveToken: false, sequencia: null, erradaSaiuDaConta: true, donaVoltouALer: true, barreira: provada };
   const seq = (m: Partial<Sequencia>): Sequencia => ({ sessaoNaContaDeOutraPessoa: true, antesDeDesligar: nada, desligouAPropriaIdentidade: 200, identidadesDoHubNaContaDepois: 1, depoisDeDesligar: nada, renovacao: 403, comOTokenRenovado: null, trocaDeSenha: 403, ...m });
