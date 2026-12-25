@@ -16,6 +16,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `src/web/` | Um servidor pequeno com três papéis: as páginas do Hub (login, consentimento, time) e o servidor de cada sistema |
 | `src/falso/` | Provedor falso, no papel do Google e do Discord |
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
+| `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Ainda não rodou lá**: só foi ensaiado em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
 | `testes/` | O que roda sem Docker: regras, páginas contra um Supabase de mentira e o SQL em banco de memória |
 | `.github/workflows/poc.yml` | O roteiro que sobe tudo no GitHub Actions (só com disparo manual) |
 

@@ -147,6 +147,16 @@ describe("ataque 1 · código guardado (mundo sem o gatilho em auth.identities)"
     expect(await le(dono)).toEqual(["registro do dono"]);
     expect((await renova(conta, dono)).marca).toBe(P);
   });
+  it("o outro lado: na conta que ainda não ligou, esse mesmo aviso ENCERRA as sessões abertas nela", async () => {
+    await gravar(conta, P, true); // primeira ligação pendente: a única sessão possível é a de quem tem a senha antiga
+    const deFora = await emite(conta, "password");
+    expect(deFora.deixou).toBe(true);
+    await gatilhos(false);
+    await identidade(conta, X);
+    expect(await gravar(outra, X, true)).toBe("gravado");
+    expect(await identidadesDe(conta)).toEqual([]); // a certa não estava lá para justificar que a sessão fique
+    expect(await sessaoViva(deFora)).toBe(false);
+  });
 
   it("ligação errada pedida direto numa conta com a primeira ligação pendente: o código guardado não vale depois que a certa liga", async () => {
     await gravar(conta, P, true); // pendência: o time confirmou P
