@@ -95,11 +95,16 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
 | 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e |
 
-**Última execução completa** (Auth v2.200.0, com o gatilho em `auth.identities` nos dois sistemas): 42 casos, 39 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial". (O resumo daquela execução escreveu "parcial e provisório" na 6, por uma regra de rótulo corrigida depois.)
+**Últimas execuções** (Auth v2.200.0):
 
-O que ela mostrou da regra do banco do sistema, contra o Auth de verdade: o gancho grava a sessão numa tabela do sistema, a marca chega à trava, o gatilho pode ser criado e recusa a identidade errada, e as funções do banco conseguem apagar sessões e identidades nas tabelas do Auth.
+- `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
+- `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois; a correção só foi testada em memória.
 
-O que ela **não** mostrou: o gatilho barrou tão cedo que as defesas de trás (recusa do gancho, código apagado, faxina, suspensão) quase não trabalharam. E **ainda não rodou contra os três Supabase**: o "falhar fechado", a guarda da senha, a limpeza das sessões, a fila de avisos nova, o modo `sem-gatilho` e os casos 3.credencial, 3.renovacao, 3.fecha, 3.tras e o 3e refeito. Disso, o que se sabe vem dos testes em memória.
+O que elas mostraram da regra do banco do sistema, contra o Auth de verdade: o gancho grava a sessão numa tabela do sistema, a marca chega à trava, o gatilho pode ser criado e recusa a identidade errada, e as funções do banco conseguem apagar sessões e identidades nas tabelas do Auth.
+
+Também mostraram: sem os gatilhos a entrada pelo Hub fecha, quem está dentro continua e a volta é percebida (3.fecha); a guarda da senha recusa com a mensagem dela (3.credencial); o gancho recusa a renovação de sessão fora do registro (3.renovacao); e, sem o gatilho, o gancho recusa a identidade errada, o código guardado é apagado e a conta fica suspensa (3.tras).
+
+O que elas **não** mostraram: a migração parando num Supabase de verdade, a limpeza das sessões antigas, o limite de tentativas da fila de avisos, a espera real de 6 minutos na volta dos gatilhos (o teste adianta o relógio) e nada em projeto hospedado.
 
 ### Onde mora a conferência da conta
 
@@ -132,7 +137,7 @@ Quem sabe a senha antiga de uma conta ainda não ligada consegue abrir a sessão
 - **O time** usa a função `trocar_senha_pelo_time`, que vale sempre e encerra as sessões da conta. A API de administrador do Auth também é recusada nas situações acima.
 - **O que isto não fecha:** a senha antiga continua abrindo a reserva, com leitura, até ser trocada. Numa instalação real, pedir uma senha nova logo depois da primeira ligação.
 
-### Casos novos, que ainda não rodaram contra os três Supabase
+### Casos da segunda leva
 
 | Caso | Modo | O que faz | Controle |
 |---|---|---|---|
