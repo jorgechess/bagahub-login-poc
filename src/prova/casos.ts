@@ -1408,6 +1408,9 @@ export const GRUPOS: Grupo[] = [
       const vera = await m.semearPessoa("vera_teste", { b: "existente" });
       const walter = await m.semearPessoa("walter_teste", { b: "existente" }); // a pessoa errada: conta comum no Hub
       const conta = vera.conta.b!.id;
+      // O aviso da concessão do Walter tira a identidade dele de qualquer outra conta. Se chegasse no meio do
+      // caso, suspenderia a conta da Vera e a recusa medida seria outra. A pendência dele mostra que já chegou.
+      if ((await m.esperar(() => m.temPendencia("b", walter.conta.b!.id), 20)) === null) throw new Error("a pendência da primeira ligação de walter_teste não nasceu");
       await m.fazerPrimeiraLigacao(vera, "b");
       const dona = await m.sessaoNoSistema(vera, "b");
       const donaLiaAntes = await m.bancoEntrega("b", dona.acesso);
@@ -1417,6 +1420,7 @@ export const GRUPOS: Grupo[] = [
       const resumir = (t: TentativaDireta | null) => (t ? { deuToken: t.acesso !== null, status: t.status, recusa: t.corpo } : null);
 
       // A faxina passa a cada 30 s. Se ela cair entre a ligação e a troca do código, repete (até 3 vezes).
+      // A saída da identidade suspende a conta: sem esperar, a repetição só veria a recusa da suspensão.
       let desfeitasAntes = 0;
       let guardado: Awaited<ReturnType<Mundo["codigoDeLigacaoDireta"]>> | null = null;
       let nasceu = false;
@@ -1424,6 +1428,7 @@ export const GRUPOS: Grupo[] = [
       let naHora: TentativaDireta | null = null;
       let aindaLa = false;
       for (let i = 0; i < 3 && !aindaLa; i++) {
+        if (i > 0) await m.esperarSuspensao("b", conta);
         desfeitasAntes = await jaDesfeitas(m, "b", conta, walter.hubId);
         guardado = await m.codigoDeLigacaoDireta(navW, "b", dona.acesso);
         nasceu = naConta();
