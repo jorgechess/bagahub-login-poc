@@ -76,11 +76,25 @@ export function relatorio(casos: ResultadoCaso[]): { resumo: Record<string, stri
   }
   const linhas = ["# Resultado da prova", "", "| Pergunta | Resultado |", "|---|---|"];
   for (const [k, v] of Object.entries(mostrado)) linhas.push(`| ${PERGUNTAS[k]} | **${v.replace("_", " ")}** |`);
+  linhas.splice(2, 0, avisoDoGatilho(casos), "");
   linhas.push("", "| Caso | Núcleo | Estado | Observação |", "|---|---|---|---|");
   for (const cso of casos) {
     linhas.push(`| ${cso.id} · ${cso.titulo} | ${cso.nucleo ? "sim" : "não"} | ${cso.estado.replace("_", " ")}${cso.semeado ? " (ligação semeada)" : ""} | ${cso.motivo ?? ""} |`);
   }
   return { resumo: mostrado, texto: linhas.join("\n") + "\n", saida: codigoDeSaida(r) };
+}
+
+/** Em qual dos dois mundos a prova correu. "Passou" sem o gatilho vale menos: há um caminho aberto conhecido. */
+export function avisoDoGatilho(casos: ResultadoCaso[]): string {
+  const ev = casos.find((c) => c.id === "0.1")?.evidencia as { gatilhoEmAuthIdentities?: Record<string, { instalado?: boolean } | undefined> } | undefined;
+  const estado = (s: string) => {
+    const v = ev?.gatilhoEmAuthIdentities?.[s]?.instalado;
+    return v === true ? "instalado" : v === false ? "NÃO instalado" : "não medido";
+  };
+  const [a, b] = [estado("a"), estado("b")];
+  const linha = `**Gatilho em auth.identities:** Sistema A ${a}; Sistema B ${b}.`;
+  if (a === "instalado" && b === "instalado") return linha;
+  return `${linha} **Atenção: sem o gatilho há um caminho aberto conhecido para entrar na conta de outra pessoa (ver o README). Nenhum "passou" abaixo desmente isso.**`;
 }
 
 if (process.argv[1]?.endsWith("rodar.ts")) {

@@ -633,9 +633,9 @@ end $$;
 -- identidade do Hub que sai ou muda passa pelo tratamento da saída (6.0), mesmo quando quem a tira é o
 -- próprio Auth, a pedido de quem tem sessão na conta.
 -- Se o banco não deixar criar gatilho em auth.identities, a migração segue e o registro fica em
--- hub_instalacao. SEM o gatilho sobra um caminho aberto, descrito no README: alguém com sessão válida na
--- conta desliga, direto na API do Auth, uma identidade errada, e quem a ligou guardou um código. Nesse
--- caso a saída não passa pelo banco do sistema e a suspensão não nasce.
+-- hub_instalacao. SEM o gatilho sobra um caminho aberto, descrito no README: quem tem a senha antiga de uma
+-- conta ainda não ligada liga a própria identidade, guarda o código e a desliga direto na API do Auth. Essa
+-- saída não passa pelo banco do sistema e a suspensão não nasce. Uma pessoa sozinha consegue: é obrigatório.
 create function public.vigiar_identidades() returns trigger
 language plpgsql security definer set search_path = public as $$
 declare

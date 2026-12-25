@@ -62,6 +62,15 @@ describe("resumo: parcial e provisório aparecem juntos", () => {
     expect(rel.resumo.pergunta_5).toBe("parcial");
     expect(rel.texto).toContain("**parcial e provisorio**");
   });
+  it("o alto do relatório diz se o gatilho existe em A e em B, e avisa quando falta ou não foi medido", () => {
+    const com = (a?: boolean, b?: boolean) => relatorio([{ ...caso("0.1", 0, true, "passou"), evidencia: { gatilhoEmAuthIdentities: { a: { instalado: a }, b: { instalado: b } } } }]).texto;
+    const alto = (t: string) => t.split("| Pergunta | Resultado |")[0]!;
+    expect(alto(com(true, true))).toContain("Sistema A instalado; Sistema B instalado");
+    expect(alto(com(true, true))).not.toContain("Atenção");
+    expect(alto(com(true, false))).toMatch(/Sistema B NÃO instalado.*Atenção/);
+    expect(alto(com())).toMatch(/não medido.*Atenção/);
+    expect(alto(relatorio([caso("5", 5, true, "passou")]).texto)).toMatch(/não medido.*Atenção/);
+  });
 });
 
 describe("limpeza dos registros antes de publicar", () => {
