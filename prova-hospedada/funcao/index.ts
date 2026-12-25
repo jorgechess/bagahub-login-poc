@@ -14,6 +14,8 @@ export interface Ambiente {
   url: string;
   publica: string;
   secreta: string;
+  /** Só para o ensaio: o relógio, em milissegundos. */
+  agora?: () => number;
 }
 type Buscar = (url: string, init?: RequestInit) => Promise<Response>;
 export type Estado = "passou" | "falhou" | "erro";
@@ -40,6 +42,8 @@ export const MSG = {
   semProtecao: "a proteção das contas está desligada ou voltou há pouco",
   credencial: "não podem ser trocados agora",
   peloHub: "Entre pelo Hub",
+  /** Do próprio Auth, quando o banco recusa a identidade. */
+  identidade: "Error creating identity",
 };
 
 const json = (status: number, corpo: unknown) => new Response(JSON.stringify(corpo), { status, headers: { "content-type": "application/json" } });
@@ -75,10 +79,12 @@ export async function tratar(req: Request, amb: Ambiente, buscar: Buscar = fetch
     else if (etapa === "volta") await p.volta();
     else if (etapa === "fim") await p.fim();
     else return json(400, { erro: "etapa desconhecida" });
+    await p.anotar(etapa, `etapa.${etapa}`, "passou", { foiAteOFim: true });
+    return json(200, { etapa, terminou: true });
   } catch (e) {
-    await p.anotar(etapa, `${etapa}.parou`, "erro", { motivo: erroDe(e) });
+    await p.anotar(etapa, `etapa.${etapa}`, "erro", { motivo: erroDe(e) });
+    return json(200, { etapa, terminou: false });
   }
-  return json(200, { etapa, terminou: true });
 }
 
 class Roteiro {
@@ -169,6 +175,10 @@ class Roteiro {
   // ------------------------------------------------------------------------------------------ as etapas
 
   async preparar(): Promise<void> {
+    // Repetível: tira o que uma tentativa anterior tenha deixado (404 no provedor = não havia).
+    const limpou = await this.rpc("prova_recomecar", {});
+    if (!limpou.ok) throw new Error(`não consegui recomeçar (${limpou.status}): ${limpou.texto}`);
+    await this.auth(`/admin/custom-providers/${PROVEDOR}`, {}, { metodo: "DELETE", admin: true });
     const contas: Record<string, { id: string; email: string; senha: string }> = {};
     for (const [nome, email] of [["dona", EMAIL_DONA], ["nova", EMAIL_NOVA]] as const) {
       const senha = sortear(18);
@@ -185,7 +195,7 @@ class Roteiro {
       provider_type: "oauth2", identifier: PROVEDOR, name: "Hub de mentira", client_id: CLIENTE.id, client_secret: CLIENTE.segredo,
       authorization_url: `${base}/authorize`, token_url: `${base}/token`, userinfo_url: `${base}/userinfo`, scopes: ["profile", "email"],
     }, { admin: true });
-    await this.anotar("preparar", "p2.provedor", prov.ok ? "passou" : "falhou", { status: prov.status, resposta: prov.ok ? "aceito" : prov.texto });
+    await this.anotar("preparar", "p2.provedor", prov.ok ? "passou" : "erro", { status: prov.status, resposta: prov.ok ? "aceito" : prov.texto });
     await this.estado(contas.dona!.id, PESSOAS.dona, "aviso");
     await this.estado(contas.nova!.id, PESSOAS.nova, "aviso");
   }
@@ -213,8 +223,15 @@ class Roteiro {
     const x = await this.codigo(PESSOAS.errada, EMAIL_DONA);
     const tx = x.codigo ? await this.trocar(x) : null;
     const ids = await this.rpc("identidades_hub", { p_user: contas.dona.id });
-    const soACerta = Array.isArray(ids.corpo) && ids.corpo.length === 1 && ids.corpo[0] === PESSOAS.dona;
-    await this.anotar("entrada", "e2.pessoa_errada", tx?.ok || !ids.ok || !soACerta ? "falhou" : x.codigo ? "erro" : "passou", { oAuthDeuCodigo: x.codigo !== null, recusa: x.recusa, soAIdentidadeCertaNaConta: soACerta });
+    if (!Array.isArray(ids.corpo)) throw new Error(`não consegui ler as identidades (${ids.status}): ${ids.texto}`);
+    const soACerta = ids.corpo.length === 1 && ids.corpo[0] === PESSOAS.dona;
+    // "Não saiu código" pode ter muitos motivos. Só passa se o Auth diz que foi ao gravar a identidade E o
+    // banco, perguntado, mostra que quem não a aceita nessa conta é o gatilho.
+    const banco = await this.rpc("prova_gatilho_recusa", { p_conta: contas.dona.id, p_sub: PESSOAS.errada });
+    const provado = x.recusa.includes(MSG.identidade) && banco.corpo === "recusou";
+    await this.anotar("entrada", "e2.pessoa_errada", tx?.ok || !soACerta ? "falhou" : !x.codigo && provado ? "passou" : "erro", {
+      oAuthDeuCodigo: x.codigo !== null, recusaDoAuth: x.recusa, oGatilhoRecusa: banco.corpo ?? banco.texto, soAIdentidadeCertaNaConta: soACerta,
+    });
 
     // e3 e e4: a sessão da primeira ligação não lê, e não troca a senha
     const n = await this.entrarPelaSenha(contas.nova.email, contas.nova.senha);
@@ -234,6 +251,8 @@ class Roteiro {
   /** Depois de o gatilho ser apagado. */
   async queda(): Promise<void> {
     const contas = await this.memoria("contas");
+    // Numa repetição, a identidade errada da vez anterior poderia ter ficado, e a dona não leria por culpa dela.
+    await this.rpc("prova_tirar", { p_conta: contas.dona.id, p_sub: PESSOAS.errada, p_como: "sistema" });
     const c = await this.codigo(PESSOAS.dona, EMAIL_DONA);
     const t = c.codigo ? await this.trocar(c) : null;
     await this.anotar("queda", "q1.entrada_para", t ? this.recusa(t, MSG.semProtecao) : "erro", t ? this.visto(t) : { recusa: c.recusa });
@@ -246,6 +265,17 @@ class Roteiro {
     if (r.ok) await this.lembrar("sessao", { acesso: r.corpo.access_token, renovacao: r.corpo.refresh_token });
     const leu = r.ok ? await this.linhas("registros", r.corpo.access_token) : 0;
     await this.anotar("queda", "q3.quem_esta_dentro_continua", r.ok && leu === 1 ? "passou" : "falhou", { renovacao: r.status, registrosLidos: leu });
+
+    // q4 e q5: sem o gatilho que a barra, a identidade errada nasce de verdade, gravada pelo Auth, com um
+    // código. Aí ela sai de dois jeitos, e se mede se o banco consegue mexer nas tabelas do Auth hospedado.
+    for (const [item, como] of [["q4.saida_vista_pelo_gatilho", "direto"], ["q5.sistema_tira_identidade", "sistema"]] as const) {
+      const x = await this.codigo(PESSOAS.errada, EMAIL_DONA);
+      const m = await this.rpc("prova_tirar", { p_conta: contas.dona.id, p_sub: PESSOAS.errada, p_como: como });
+      const v = m.corpo ?? {};
+      const mediu = x.codigo !== null && v.codigosAntes >= 1; // sem identidade e sem código não há o que apagar
+      const apagou = v.saiu === true && v.codigosDepois === 0 && v.suspensaoS !== null && v.suspensaoS <= 90;
+      await this.anotar("queda", item, !m.ok || !mediu ? "erro" : apagou ? "passou" : "falhou", { oAuthDeuCodigo: x.codigo !== null, recusa: x.recusa, ...v, ...(m.ok ? {} : { resposta: m.texto }) });
+    }
   }
 
   /** Depois de o gatilho ser recriado. */
@@ -255,26 +285,37 @@ class Roteiro {
     await this.anotar("volta", "v1.nao_reabre_na_hora", t1 ? this.recusa(t1, MSG.semProtecao) : "erro", t1 ? this.visto(t1) : { recusa: antes.recusa });
     // o que o servidor do sistema faria a cada 30 segundos
     const f = await this.rpc("limpar_identidades_estranhas", {});
-    await this.anotar("volta", "v2.a_volta_e_registrada", f.corpo?.ok === true && f.corpo?.protecoes === "voltou_ha_pouco" ? "passou" : "falhou", { status: f.status, resposta: f.corpo ?? f.texto });
+    await this.anotar("volta", "v2.a_volta_e_registrada", !f.ok ? "erro" : f.corpo?.ok === true && f.corpo?.protecoes === "voltou_ha_pouco" ? "passou" : "falhou", { status: f.status, resposta: f.corpo ?? f.texto });
     const c = await this.codigo(PESSOAS.dona, EMAIL_DONA);
     const t2 = c.codigo ? await this.trocar(c) : null;
     await this.anotar("volta", "v3.espera_seis_minutos", t2 ? this.recusa(t2, MSG.semProtecao) : "erro", t2 ? this.visto(t2) : { recusa: c.recusa });
-    await this.lembrar("guardado", c); // a recusa não gasta o código: ele fica guardado para o fim
+    await this.lembrar("guardado", { ...c, em: this.agora() }); // a recusa não gasta o código: ele fica guardado para o fim
   }
+  private agora = () => (this.amb.agora ?? Date.now)();
 
   /** Pelo menos 6 minutos depois da volta, no relógio de verdade. */
   async fim(): Promise<void> {
+    // Cedo demais não mede nada: a entrada ainda estaria parada, ou o código guardado ainda valeria.
+    const guardado = await this.memoria("guardado");
+    const situacao = await this.rpc("situacao_das_protecoes", {});
+    if (!situacao.ok) throw new Error(`não consegui ler a situação das proteções (${situacao.status}): ${situacao.texto}`);
+    const idadeS = Math.round((this.agora() - guardado.em) / 1000);
+    if (idadeS < 360 || situacao.corpo === "voltou_ha_pouco") throw new Error(`cedo demais: a volta foi há ${idadeS} s; esperar 7 minutos e repetir`);
     // f1: o código guardado na volta tem de estar vencido quando a entrada reabre. Se virar token, a espera é curta.
-    const g = await this.trocar(await this.memoria("guardado"));
+    const g = await this.trocar(guardado);
     await this.anotar("fim", "f1.codigo_guardado_venceu", g.ok ? "falhou" : /flow[ _]state/i.test(g.texto) ? "passou" : "erro", this.visto(g));
     const contas = await this.memoria("contas");
     const c = await this.codigo(PESSOAS.dona, EMAIL_DONA);
     const t = c.codigo ? await this.trocar(c) : null;
     await this.estado(contas.dona.id, PESSOAS.dona, "consulta");
     const leu = t?.ok ? await this.linhas("registros", t.corpo.access_token) : 0;
-    await this.anotar("fim", "f2.reabre_sozinha", t?.ok && leu === 1 ? "passou" : "falhou", { ...(t ? this.visto(t) : { recusa: c.recusa }), registrosLidos: leu });
+    await this.anotar("fim", "f2.reabre_sozinha", t?.ok ? (leu === 1 ? "passou" : "falhou") : t?.texto.includes(MSG.semProtecao) ? "falhou" : "erro", { ...(t ? this.visto(t) : { recusa: c.recusa }), registrosLidos: leu });
     const l = await this.rpc("limpar_sessoes_antigas", {});
-    await this.anotar("fim", "f3.limpeza_enxerga_as_sessoes", l.ok && typeof l.corpo === "number" && l.corpo >= 0 ? "passou" : "falhou", { status: l.status, resposta: l.corpo ?? l.texto });
+    await this.anotar("fim", "f3.limpeza_enxerga_as_sessoes", !l.ok || typeof l.corpo !== "number" ? "erro" : l.corpo >= 0 ? "passou" : "falhou", { status: l.status, resposta: l.corpo ?? l.texto });
+    // f4: a função do sistema apaga as sessões na tabela do Auth (há pelo menos a que acabou de nascer)
+    const s = await this.rpc("prova_encerrar", { p_conta: contas.dona.id });
+    const v = s.corpo ?? {};
+    await this.anotar("fim", "f4.sistema_encerra_sessoes", !s.ok || !(v.sessoesAntes >= 1) ? "erro" : v.conseguiu === true && v.sessoesDepois === 0 ? "passou" : "falhou", s.ok ? v : { status: s.status, resposta: s.texto });
   }
 }
 

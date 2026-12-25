@@ -5,27 +5,32 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, RAIZ } from "../../src/config.ts";
-import { MSG, lerAmbiente, tratar, type Etapa } from "../../prova-hospedada/funcao/index.ts";
+import { MSG, PESSOAS, lerAmbiente, tratar, type Etapa } from "../../prova-hospedada/funcao/index.ts";
 import { bancoSemMigracao, migracao } from "../sql/apoio.ts";
 import { SupabaseDeMentira } from "./auth-de-mentira.ts";
 
 const sql = (nome: string) => readFileSync(join(RAIZ, "prova-hospedada", "sql", nome), "utf8").replace(/\r\n/g, "\n");
 /** O pg_net não existe no PGlite: no ensaio, um substituto que só recebe o pedido. */
 const REDE = "create schema if not exists net; create function net.http_post(url text, headers jsonb, body jsonb, timeout_milliseconds int) returns bigint language sql as $$ select 1::bigint $$;";
-const TODOS = 19;
+const TODOS = 22;
 
 interface Mudancas {
-  /** Troca feita na migração, para desligar uma proteção. */
-  migracao?: (s: string) => string;
+  /** Troca feita na migração, para desligar uma proteção: [o que sai, o que entra]. */
+  migracao?: [string, string];
   semGancho?: boolean;
   vidaDoCodigo?: number;
   parar?: Etapa;
+  /** Planta um defeito antes de uma etapa. */
+  antesDe?: Partial<Record<Etapa, (sb: SupabaseDeMentira, rodar: (e: Etapa) => Promise<void>) => Promise<void> | void>>;
 }
 
-async function ensaiar(m: Mudancas = {}): Promise<{ db: PGlite; sb: SupabaseDeMentira; linhas: Record<string, string>; texto: string }> {
+async function ensaiar(m: Mudancas = {}): Promise<{ db: PGlite; sb: SupabaseDeMentira; linhas: Record<string, string>; repeticoes: Record<string, string | null>; texto: string }> {
   const db = await bancoSemMigracao();
   await db.exec(REDE);
-  const texto = (m.migracao ?? ((s: string) => s))(migracao("sistema-a"));
+  // O arquivo pode vir com quebra LF ou CRLF, conforme a máquina: a troca procura sempre em LF.
+  const original = migracao("sistema-a").replace(/\r\n/g, "\n");
+  const texto = m.migracao ? original.replace(m.migracao[0], () => m.migracao![1]) : original;
+  if (m.migracao) expect(texto, "a troca não achou o trecho na migração").not.toBe(original);
   await db.exec(sql("01-antes.sql"));
   await expect(db.exec(texto)).rejects.toThrow(/INSTALAÇÃO PARADA/); // a sabotagem
   await db.exec(sql("02-depois-da-parada.sql"));
@@ -37,6 +42,11 @@ async function ensaiar(m: Mudancas = {}): Promise<{ db: PGlite; sb: SupabaseDeMe
   const chave = (await db.query<{ chave: string }>("select chave from prova_controle")).rows[0]!.chave;
   const rodar = async (etapa: Etapa) => {
     if (m.parar === etapa) return;
+    const plantar = m.antesDe?.[etapa];
+    if (plantar) {
+      delete m.antesDe![etapa]; // uma vez só: dentro dele a mesma etapa pode ser rodada
+      await plantar(sb, rodar);
+    }
     const r = await tratar(new Request("http://projeto.invalid/functions/v1/prova/rodar", { method: "POST", headers: { "x-prova": chave }, body: JSON.stringify({ etapa }) }), sb.amb, sb.buscar);
     expect(r.status).toBe(200);
   };
@@ -46,18 +56,55 @@ async function ensaiar(m: Mudancas = {}): Promise<{ db: PGlite; sb: SupabaseDeMe
   await rodar("queda");
   await db.exec(sql("05-recriar.sql"));
   await rodar("volta");
-  sb.agora += 6.5 * 60_000;
-  await db.exec("update hub_protecao set valendo_desde = valendo_desde - interval '6 minutes 30 seconds'");
+  sb.agora += 7 * 60_000;
+  await db.exec("update hub_protecao set valendo_desde = valendo_desde - interval '7 minutes'; update hub_quarentena set ate = ate - interval '7 minutes'");
   await rodar("fim");
-  const r = await db.query<{ item: string; estado: string; visto: unknown }>(sql("06-resumo.sql"));
-  return { db, sb, linhas: Object.fromEntries(r.rows.map((l) => [l.item, l.estado])), texto: JSON.stringify(r.rows) };
+  const r = await db.query<{ item: string; estado: string; repeticao: string | null; visto: unknown }>(sql("06-resumo.sql"));
+  return { db, sb, linhas: Object.fromEntries(r.rows.map((l) => [l.item, l.estado])), repeticoes: Object.fromEntries(r.rows.map((l) => [l.item, l.repeticao])), texto: JSON.stringify(r.rows) };
 }
+const tudoPassou = (linhas: Record<string, string>, texto: string) => {
+  expect(Object.keys(linhas).length, texto).toBe(TODOS);
+  expect(Object.entries(linhas).filter(([, e]) => e !== "passou"), texto).toEqual([]);
+};
 
 describe("o ensaio inteiro", () => {
-  it("com tudo de pé, os 19 itens passam", async () => {
+  it("com tudo de pé, os 22 itens passam", async () => {
     const { linhas, texto } = await ensaiar();
-    expect(linhas, texto).toEqual(Object.fromEntries(Object.keys(linhas).map((k) => [k, "passou"])));
-    expect(Object.keys(linhas).length).toBe(TODOS);
+    tudoPassou(linhas, texto);
+  }, 20_000);
+  it("gancho esquecido no painel: a entrada dá erro; liga, repete, e tudo passa, com a repetição registrada", async () => {
+    const { linhas, repeticoes, texto } = await ensaiar({
+      semGancho: true,
+      antesDe: {
+        entrada: async (sb, rodar) => {
+          await rodar("entrada"); // sem o gancho: para no e1
+          sb.ganchoLigado = true; // o dono liga; a etapa roda de novo
+        },
+      },
+    });
+    tudoPassou(linhas, texto);
+    expect(repeticoes["e1.pessoa_certa"]).toBe("rodou 2 vezes, 1 com erro");
+    expect(repeticoes["e3.primeira_ligacao"]).toBeNull();
+  }, 20_000);
+  it("cada etapa pode ser repetida, inclusive a de preparar, e continua passando", async () => {
+    const duas = (e: Etapa) => ({ [e]: (_: SupabaseDeMentira, rodar: (x: Etapa) => Promise<void>) => rodar(e) });
+    const { linhas, repeticoes, texto } = await ensaiar({ antesDe: { ...duas("preparar"), ...duas("entrada"), ...duas("queda"), ...duas("volta"), ...duas("fim") } });
+    tudoPassou(linhas, texto);
+    expect(repeticoes["p1.contas"]).toBe("rodou 2 vezes, 0 com erro");
+  }, 30_000);
+  it("a etapa final cedo demais dá erro com o motivo, e repetida na hora certa passa", async () => {
+    const { linhas, texto } = await ensaiar({
+      antesDe: {
+        fim: async (sb, rodar) => {
+          sb.agora -= 5 * 60_000;
+          await rodar("fim");
+          const r = await sb.db.query<{ m: string }>("select visto ->> 'motivo' as m from prova_resultado where item = 'etapa.fim'");
+          expect(r.rows[0]!.m).toMatch(/cedo demais/);
+          sb.agora += 5 * 60_000;
+        },
+      },
+    });
+    tudoPassou(linhas, texto);
   }, 20_000);
   it("nenhum token, senha ou chave aparece no resultado", async () => {
     const { db, texto } = await ensaiar();
@@ -77,12 +124,42 @@ describe("o ensaio acusa o que estiver errado", () => {
     expect(linhas["q1.entrada_para"]).toBe("falhou");
   }, 20_000);
   it("sem o falhar fechado: a queda e a volta falham", async () => {
-    const { linhas } = await ensaiar({ migracao: (s) => s.replace("select case\n    when a.v is null", "select case when true then 'de_pe'\n    when a.v is null") });
+    const { linhas } = await ensaiar({ migracao: ["select case\n    when a.v is null", "select case when true then 'de_pe'\n    when a.v is null"] });
     for (const i of ["q1.entrada_para", "q2.primeira_ligacao_para", "v1.nao_reabre_na_hora"]) expect(linhas[i], i).toBe("falhou");
   }, 20_000);
   it("sem a guarda da senha: a troca passa e o item falha", async () => {
-    const { linhas } = await ensaiar({ migracao: (s) => s.replace("if credencial_travada(new.id) then", "if false then") });
+    const { linhas } = await ensaiar({ migracao: ["if credencial_travada(new.id) then", "if false then"] });
     expect(linhas["e4.senha_antiga_nao_troca"]).toBe("falhou");
+  }, 20_000);
+  it("a pessoa errada não entrou, mas por outro motivo (o Auth não falou com o provedor): e2 é 'erro', não 'passou'", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { entrada: (sb) => void (sb.trocaExternaFalhaPara = PESSOAS.errada) } });
+    expect(linhas["e2.pessoa_errada"]).toBe("erro");
+    expect(texto).toContain("Unable to exchange external code");
+    expect(linhas["q4.saida_vista_pelo_gatilho"]).toBe("erro"); // a identidade não nasceu: nada foi medido
+  }, 20_000);
+  it("o Auth diz que foi ao gravar a identidade, mas quem recusa não é o gatilho: e2 é 'erro'", async () => {
+    const { linhas, texto } = await ensaiar({
+      antesDe: {
+        entrada: async (sb) => {
+          // outra trava, mais cedo que a nossa pela ordem do nome, com outra mensagem
+          await sb.db.exec(`create function outra() returns trigger language plpgsql as $$ begin if new.provider_id = '${PESSOAS.errada}' then raise exception 'outra trava'; end if; return new; end $$; create trigger aaa before insert on auth.identities for each row execute function outra()`);
+        },
+      },
+    });
+    expect(linhas["e2.pessoa_errada"]).toBe("erro");
+    expect(texto).toContain("outro motivo: outra trava");
+  }, 20_000);
+  it("o banco não consegue apagar os códigos (a suspensão sai de 15 minutos): q4 e q5 falham", async () => {
+    const { linhas, texto } = await ensaiar({ migracao: ["delete from auth.flow_state where user_id = p_user;", "raise exception 'sem permissão';"] });
+    expect([linhas["q4.saida_vista_pelo_gatilho"], linhas["q5.sistema_tira_identidade"]], texto).toEqual(["falhou", "falhou"]);
+  }, 20_000);
+  it("o terceiro gatilho não faz nada: só q4 falha", async () => {
+    const { linhas } = await ensaiar({ migracao: ["    perform saida_de_identidade(old.user_id, coalesce(old.provider_id", "    perform coalesce(false, coalesce(old.provider_id"] });
+    expect([linhas["q4.saida_vista_pelo_gatilho"], linhas["q5.sistema_tira_identidade"]]).toEqual(["falhou", "passou"]);
+  }, 20_000);
+  it("o banco não consegue apagar as sessões: f4 falha", async () => {
+    const { linhas } = await ensaiar({ migracao: ["    delete from auth.sessions where user_id = p_user;", "    raise exception 'sem permissão';"] });
+    expect(linhas["f4.sistema_encerra_sessoes"]).toBe("falhou");
   }, 20_000);
   it("espera menor que a vida do código: o código guardado vira token e o item falha", async () => {
     const { linhas } = await ensaiar({ vidaDoCodigo: 3_600_000 });
@@ -93,7 +170,7 @@ describe("o ensaio acusa o que estiver errado", () => {
     expect(linhas["v1.nao_reabre_na_hora"]).toBe("não rodou");
     expect(Object.keys(linhas).length).toBeGreaterThanOrEqual(TODOS);
   }, 20_000);
-  it("item repetido: vale o pior; repetir não apaga uma falha", async () => {
+  it("repetir não apaga uma falha: 'falhou' fica, mesmo com 'passou' depois", async () => {
     const { db } = await ensaiar();
     await db.exec("insert into prova_resultado (etapa, item, estado) values ('queda','q1.entrada_para','falhou'), ('queda','q1.entrada_para','passou')");
     const r = await db.query<{ item: string; estado: string }>(sql("06-resumo.sql"));

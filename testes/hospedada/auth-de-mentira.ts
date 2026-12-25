@@ -14,7 +14,9 @@ const resposta = (status: number, corpo: unknown) => new Response(corpo === null
 const ir = (para: string) => new Response(null, { status: 302, headers: { location: para } });
 
 export class SupabaseDeMentira {
-  readonly amb: Ambiente = { url: "http://projeto.invalid", publica: "sb_p", secreta: "sb_s" };
+  readonly amb: Ambiente = { url: "http://projeto.invalid", publica: "sb_p", secreta: "sb_s", agora: () => this.agora };
+  /** Defeito plantado: o Auth não consegue trocar o código com o provedor quando a pessoa é esta. */
+  trocaExternaFalhaPara: string | null = null;
   /** O painel: o dono ligou o gancho do token? */
   ganchoLigado = true;
   /** Vida do código de entrada, em ms. */
@@ -87,7 +89,13 @@ export class SupabaseDeMentira {
       const r = await this.db.query<{ id: string }>("insert into auth.users (email, email_confirmed_at, encrypted_password) values ($1, now(), $2) returning id", [corpo.email, `$2a$10$${String(corpo.password)}`]);
       return resposta(200, { id: r.rows[0]!.id });
     }
+    if (rota.startsWith("/admin/custom-providers/") && metodo === "DELETE") {
+      const havia = this.provedor !== null;
+      this.provedor = null;
+      return resposta(havia ? 200 : 404, {});
+    }
     if (rota === "/admin/custom-providers") {
+      if (this.provedor) return resposta(400, { error_code: "conflict" });
       this.provedor = corpo;
       return resposta(201, { id: randomUUID() });
     }
@@ -102,6 +110,7 @@ export class SupabaseDeMentira {
       const daFuncao = (caminho: string, init: RequestInit) => tratar(new Request(caminho, init), this.amb, this.buscar).then((r) => r.json() as Promise<Obj>);
       const t = await daFuncao(String(this.provedor!.token_url), { method: "POST", body: new URLSearchParams({ code: q.get("code")!, grant_type: "authorization_code" }) });
       const pessoa = await daFuncao(String(this.provedor!.userinfo_url), { headers: { authorization: `Bearer ${String(t.access_token)}` } });
+      if (pessoa.sub === this.trocaExternaFalhaPara) return ir(`${SITE}?error=server_error&error_code=unexpected_failure&error_description=Unable+to+exchange+external+code`);
       const achada = await this.db.query<{ user_id: string }>("select user_id from auth.identities where provider = 'custom:hub' and provider_id = $1", [pessoa.sub]);
       let usuario = achada.rows[0]?.user_id;
       if (!usuario) {

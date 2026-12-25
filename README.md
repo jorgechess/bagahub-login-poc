@@ -99,7 +99,8 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 **Últimas execuções** (Auth v2.200.0):
 
 - `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
-- `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois; a correção só foi testada em memória.
+- `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois.
+- `sem-gatilho`, repetida depois da correção (51809693082): 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou. O 3.tras.faxina passou. Nela quem tirou a identidade errada foi a faxina; o caminho do aviso, que é o que foi corrigido, não foi exercido e segue testado só em memória.
 
 O que elas mostraram da regra do banco do sistema, contra o Auth de verdade: o gancho grava a sessão numa tabela do sistema, a marca chega à trava, o gatilho pode ser criado e recusa a identidade errada, e as funções do banco conseguem apagar sessões e identidades nas tabelas do Auth.
 
