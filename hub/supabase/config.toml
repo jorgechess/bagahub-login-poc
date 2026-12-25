@@ -1,0 +1,77 @@
+# Prova de conceito · Hub (Supabase local 1). Só dados fictícios; nenhum segredo neste arquivo.
+project_id = "poc-hub"
+
+[api]
+port = 54321
+
+[db]
+port = 54322
+shadow_port = 54320
+
+[db.pooler]
+enabled = false
+port = 54329
+
+[studio]
+enabled = false
+port = 54323
+
+[local_smtp]
+enabled = true
+port = 54324
+
+[analytics]
+enabled = false
+port = 54327
+
+[realtime]
+enabled = false
+
+[storage]
+enabled = false
+
+[edge_runtime]
+enabled = false
+inspector_port = 8083
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:3100"
+additional_redirect_urls = ["http://127.0.0.1:3100/auth/retorno"]
+jwt_expiry = 3600
+# Emissor como os contêineres dos sistemas o enxergam (teste 0.2a).
+jwt_issuer = "http://host.docker.internal:54321/auth/v1"
+# Cadastro desligado: só o administrador cria conta. Barra conta nova por e-mail, link ou provedor.
+enable_signup = false
+enable_manual_linking = true
+# Chave assimétrica (ES256), gerada a cada execução por "npm run segredos". Fora do git.
+signing_keys_path = "./signing_keys.json"
+
+[auth.email]
+# Ligado porque o login por nick e senha usa o provedor de e-mail. Conta nova continua barrada acima.
+enable_signup = true
+# Ligado: e-mail não confirmado não liga conta, e troca de e-mail exige confirmação.
+enable_confirmations = true
+double_confirm_changes = true
+
+[auth.oauth_server]
+enabled = true
+authorization_url_path = "/oauth/consent"
+allow_dynamic_registration = false
+
+# Gancho do token do Hub: é a trava de quem entra em qual sistema (roda em toda emissão e renovação).
+[auth.hook.custom_access_token]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_token"
+
+# Segunda tranca: recusa toda conta nova que não venha do administrador.
+[auth.hook.before_user_created]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_antes_de_criar"
+
+# "Google" falso: o provedor keycloak embutido aceita endereço próprio.
+[auth.external.keycloak]
+enabled = true
+client_id = "hub-teste"
+secret = "env(POC_SEGREDO_GOOGLE_FALSO)"
+url = "http://host.docker.internal:3200/google"

@@ -1,0 +1,57 @@
+# Prova de conceito · Sistema B (imita um sistema de e-mail e senha). Só dados fictícios.
+project_id = "poc-b"
+
+[api]
+port = 56321
+
+[db]
+port = 56322
+shadow_port = 56320
+
+[db.pooler]
+enabled = false
+port = 56329
+
+[studio]
+enabled = false
+port = 56323
+
+[local_smtp]
+enabled = true
+port = 56324
+
+[analytics]
+enabled = false
+port = 56327
+
+[realtime]
+enabled = false
+
+[storage]
+enabled = false
+
+[edge_runtime]
+enabled = false
+inspector_port = 8283
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:3102"
+additional_redirect_urls = ["http://127.0.0.1:3102/auth/retorno"]
+jwt_expiry = 3600
+# Cadastro desligado. Aqui a conta nunca nasce pelo Hub: a pessoa liga a que já tem.
+enable_signup = false
+enable_manual_linking = true
+
+[auth.email]
+enable_signup = true
+enable_confirmations = true
+double_confirm_changes = true
+
+[auth.hook.custom_access_token]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_token"
+
+[auth.hook.before_user_created]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_antes_de_criar"

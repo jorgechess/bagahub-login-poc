@@ -1,0 +1,524 @@
+// Testa o código da prova (páginas do Hub, servidor do sistema, provedor falso, navegador dos testes)
+// contra um Supabase de MENTIRA, feito aqui. Prova que o nosso código decide certo dado o que o Auth
+// responde; NÃO prova que o Auth de verdade responde assim. Isso é o trabalho do GitHub Actions.
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { criarHub } from "../../src/web/hub.ts";
+import { criarSistema } from "../../src/web/sistema.ts";
+import { criarFalso } from "../../src/falso/servidor.ts";
+import { Navegador } from "../../src/prova/navegador.ts";
+import { DOMINIO_INTERNO, PROVEDOR_HUB, retornoDoSistema } from "../../src/config.ts";
+import { enderecoInterno } from "../../src/lib/regras.ts";
+
+interface Chamada {
+  metodo: string;
+  caminho: string;
+  corpo: unknown;
+  bearer: string;
+}
+type Responder = (c: Chamada) => [number, unknown] | undefined;
+
+class Mentira {
+  chamadas: Chamada[] = [];
+  responder: Responder = () => undefined;
+  private readonly servidor: Server;
+  base = "";
+  constructor() {
+    this.servidor = createServer(async (req, res) => {
+      const partes: Buffer[] = [];
+      for await (const p of req) partes.push(p as Buffer);
+      const cru = Buffer.concat(partes).toString("utf8");
+      let corpo: unknown = cru;
+      try {
+        corpo = cru ? JSON.parse(cru) : null;
+      } catch {
+        /* formulário */
+      }
+      const chamada: Chamada = { metodo: req.method ?? "", caminho: req.url ?? "", corpo, bearer: (req.headers.authorization ?? "").replace(/^Bearer /, "") };
+      this.chamadas.push(chamada);
+      const [status, saida] = this.responder(chamada) ?? [200, chamada.metodo === "GET" ? [] : {}];
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(saida));
+    });
+  }
+  async ligar(): Promise<void> {
+    await new Promise<void>((ok) => this.servidor.listen(0, "127.0.0.1", () => ok()));
+    this.base = `http://127.0.0.1:${(this.servidor.address() as AddressInfo).port}`;
+  }
+  desligar = () => new Promise<void>((ok) => this.servidor.close(() => ok()));
+  teve = (metodo: string, trecho: string) => this.chamadas.filter((c) => c.metodo === metodo && c.caminho.includes(trecho));
+}
+
+const escutar = async (s: Server): Promise<string> => {
+  await new Promise<void>((ok) => s.listen(0, "127.0.0.1", () => ok()));
+  return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+};
+
+const identidadeDoHub = (id: string, sub: string) => ({ identity_id: id, id, user_id: "conta-1", provider: PROVEDOR_HUB, identity_data: { sub } });
+
+// ------------------------------------------------------------------------------------------------- Hub
+
+describe("páginas do Hub", () => {
+  const sb = new Mentira();
+  let hub: ReturnType<typeof criarHub>;
+  let web = "";
+  let acessos: string[] = ["a"];
+  let consentimentos: unknown[] = [];
+
+  beforeAll(async () => {
+    await sb.ligar();
+    hub = criarHub({ api: sb.base, web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: "http://127.0.0.1:1", b: "http://127.0.0.1:1" }, modoTeste: false });
+    web = await escutar(hub.servidor);
+  });
+  afterAll(async () => {
+    hub.parar();
+    hub.servidor.close();
+    await sb.desligar();
+  });
+  beforeEach(() => {
+    acessos = ["a"];
+    consentimentos = [];
+    sb.chamadas = [];
+    sb.responder = (c) => {
+      const email = enderecoInterno("ana_teste");
+      if (c.metodo === "POST" && c.caminho.includes("/token?grant_type=password")) {
+        const f = c.corpo as { email: string; password: string };
+        return f.email === email && f.password === "certa" ? [200, { access_token: "tok-ana", refresh_token: "r" }] : [400, { error: "invalid_grant" }];
+      }
+      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return c.bearer === "tok-ana" ? [200, { id: "u-ana", email }] : [401, {}];
+      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/u-ana")) return [200, { id: "u-ana", email }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/pessoas")) {
+        if (c.caminho.includes("nick=ilike.")) return [200, decodeURIComponent(c.caminho).toLowerCase().includes("ilike.ana\\_teste") ? [{ id: "u-ana", nick: "ana_teste", ativo: true }] : []];
+        return [200, [{ id: "u-ana", nick: "ana_teste", papel_hub: "nenhum", ativo: true, trocar_senha: false }]];
+      }
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/sistemas")) return [200, [{ id: "a", client_id: "cli-a" }, { id: "b", client_id: "cli-b" }]];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/acessos")) {
+        const s = /sistema_id=eq\.([ab])/.exec(c.caminho)?.[1] ?? "";
+        return [200, acessos.includes(s) ? [{ sistema_id: s }] : []];
+      }
+      if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/AUT-A")) return [200, { authorization_id: "AUT-A", client: { id: "cli-a" } }];
+      if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/AUT-B")) return [200, { authorization_id: "AUT-B", client: { id: "cli-b" } }];
+      if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/ANTIGA-A")) return [200, { redirect_url: `${retornoDoSistema("a")}?code=antigo` }];
+      if (c.metodo === "POST" && c.caminho.includes("/consent")) {
+        consentimentos.push(c.corpo);
+        const aprovou = (c.corpo as { action: string }).action === "approve";
+        return [200, { redirect_url: `${retornoDoSistema(c.caminho.includes("AUT-A") ? "a" : "b")}?${aprovou ? "code=novo" : "error=access_denied"}` }];
+      }
+      return undefined;
+    };
+  });
+
+  const logada = async (next = "/") => {
+    const nav = new Navegador();
+    const v = await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "ana_teste", senha: "certa", next } });
+    return { nav, v };
+  };
+
+  it("nick inexistente tenta um endereço que não existe, nunca o de outra pessoa", async () => {
+    const nav = new Navegador();
+    const v = await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "ninguem_aqui", senha: "x" } });
+    expect(v.status).toBe(401);
+    const tentativa = sb.teve("POST", "grant_type=password")[0]!.corpo as { email: string };
+    expect(tentativa.email).toMatch(new RegExp(`^nao-existe-[0-9a-f]+@${DOMINIO_INTERNO.replace(/\./g, "\\.")}$`));
+  });
+  it("nick fora do formato nem consulta o banco", async () => {
+    await new Navegador().ir(`${web}/login`, { metodo: "POST", formulario: { nick: "ana%", senha: "x" } });
+    expect(sb.teve("GET", "/rest/v1/pessoas").length).toBe(0);
+  });
+  it("entra com o nick em maiúsculas e senha certa", async () => {
+    const nav = new Navegador();
+    const v = await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "ANA_TESTE", senha: "certa" } });
+    expect(v.status).toBe(200);
+    expect(v.texto).toContain("logado: ana_teste");
+  });
+  it("o destino do login nunca sai do Hub", async () => {
+    for (const next of ["https://fora.test/x", "//fora.test/x", "/\\fora.test"]) {
+      const { v } = await logada(next);
+      expect(v.url, next).toBe(`${web}/`);
+    }
+  });
+  it("consentimento: sem sessão manda para o login e volta para a mesma autorização", async () => {
+    const v = await new Navegador().ir(`${web}/oauth/consent?authorization_id=AUT-A`);
+    expect(new URL(v.url).pathname).toBe("/login");
+    expect(v.texto).toContain("/oauth/consent?authorization_id=AUT-A");
+  });
+  it("consentimento: com acesso, aprova e devolve o código", async () => {
+    const { nav } = await logada();
+    const v = await nav.ir(`${web}/oauth/consent?authorization_id=AUT-A`, { pararEm: (d) => d.startsWith(retornoDoSistema("a")) });
+    expect(v.destino).toContain("code=novo");
+    expect(consentimentos).toEqual([{ action: "approve" }]);
+  });
+  it("consentimento: sem acesso ao sistema, nega e não redireciona", async () => {
+    const { nav } = await logada();
+    const v = await nav.ir(`${web}/oauth/consent?authorization_id=AUT-B`, { pararEm: () => true });
+    expect(v.status).toBe(403);
+    expect(v.destino).toBeUndefined();
+    expect(consentimentos).toEqual([{ action: "deny" }]);
+  });
+  it("consentimento antigo (só redirect_url): com acesso segue; sem acesso não segue", async () => {
+    const { nav } = await logada();
+    const com = await nav.ir(`${web}/oauth/consent?authorization_id=ANTIGA-A`, { pararEm: (d) => d.startsWith(retornoDoSistema("a")) });
+    expect(com.destino).toContain("code=antigo");
+    acessos = [];
+    const sem = await nav.ir(`${web}/oauth/consent?authorization_id=ANTIGA-A`, { pararEm: () => true });
+    expect(sem.status).toBe(403);
+    expect(sem.destino).toBeUndefined();
+    expect(consentimentos).toEqual([]); // nada a aprovar: o Auth já tinha aprovado
+  });
+  it("as rotas do time recusam quem não é do time; os atalhos de teste não existem fora do modo de teste", async () => {
+    const { nav } = await logada();
+    const v = await nav.ir(`${web}/equipe/acessos`, { metodo: "POST", json: { pessoa_id: "u-ana", sistema: "a" } });
+    expect(v.status).toBe(403);
+    expect(sb.teve("POST", "/rest/v1/acessos").length).toBe(0);
+    expect((await nav.ir(`${web}/__teste/caminho`, { metodo: "POST", json: {} })).status).toBe(404);
+  });
+});
+
+// --------------------------------------------------------------------------------------------- Sistema
+
+describe("servidor do sistema: conferência da conta a cada entrada, aviso e retirada local", () => {
+  const sb = new Mentira();
+  const hubMentira = new Mentira();
+  let sis: ReturnType<typeof criarSistema>;
+  let web = "";
+  let contaPrevista: string | null = "conta-1";
+  let linhaLocal: Record<string, unknown>[] = [];
+  let identidades = [identidadeDoHub("iid-1", "SUB-X")];
+  /** O que o banco responde à função que grava o estado (a decisão é dele, não do servidor). */
+  let respostaDoBanco: [number, unknown] = [200, "gravado"];
+  let respostaDaLimpeza: [number, unknown] = [200, 0];
+  let respostaDosRegistros: [number, unknown] = [200, [{ texto: "registro" }]];
+
+  beforeAll(async () => {
+    await sb.ligar();
+    await hubMentira.ligar();
+    sis = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", modoTeste: true, vigiaS: 3600 });
+    web = await escutar(sis.servidor);
+  });
+  afterAll(async () => {
+    sis.parar();
+    sis.servidor.close();
+    await sb.desligar();
+    await hubMentira.desligar();
+  });
+  beforeEach(() => {
+    contaPrevista = "conta-1";
+    linhaLocal = [];
+    identidades = [identidadeDoHub("iid-1", "SUB-X")];
+    sb.chamadas = [];
+    hubMentira.chamadas = [];
+    sb.responder = (c) => {
+      if (c.metodo === "POST" && c.caminho.includes("grant_type=pkce")) return [200, { access_token: "tok", refresh_token: "r", provider_token: "token-do-hub" }];
+      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "conta-1", identities: identidades }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: "conta-1", email: "x@exemplo.test" }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado")) return [200, linhaLocal];
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/identidades_hub")) return [200, identidades.map((i) => i.identity_data.sub)];
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/gravar_estado_do_hub")) return respostaDoBanco;
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/limpar_hub_sub")) return respostaDaLimpeza;
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/retirar_local")) return [200, true];
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/liberar_retirada_local")) return [200, { liberado: true, hub_sub: "SUB-X" }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/registros")) return respostaDosRegistros;
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ ligado: true, motivo: "automatica" }]];
+      if (c.metodo === "PATCH" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ id: true }]];
+      return undefined;
+    };
+    respostaDoBanco = [200, "gravado"];
+    respostaDaLimpeza = [200, 0];
+    respostaDosRegistros = [200, [{ texto: "registro" }]];
+    hubMentira.responder = (c) => {
+      if (c.caminho.includes("/rpc/estado_da_pessoa")) {
+        const f = c.corpo as { p_chave: string; p_sistema: string };
+        if (f.p_chave !== "chave-a" || f.p_sistema !== "a") return [400, { message: "chave do sistema invalida" }];
+        return [200, { existe: true, ativo: true, papel: "jogador", conta_ref: contaPrevista, estado_da_ligacao: contaPrevista ? "confirmada" : "a_criar" }];
+      }
+      if (c.caminho.includes("/rpc/avisar_ligacao")) return [200, true];
+      return undefined;
+    };
+  });
+
+  async function entrar() {
+    const nav = new Navegador();
+    await nav.ir(`${web}/entrar`, { pararEm: () => true });
+    return nav.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
+  }
+  const gravouEstado = () => sb.teve("POST", "/rpc/gravar_estado_do_hub");
+  const aviso = (bearer = "do-hub", corpo: unknown = { hub_sub: "SUB-X", tipo: "concessao" }) =>
+    new Navegador().ir(`${web}/api/hub/aviso`, { metodo: "POST", json: corpo, cabecalhos: { authorization: `Bearer ${bearer}` } });
+  const linhaAtiva = () => [{ user_id: "conta-1", hub_sub: "SUB-X", ativo: true, origem: "entrada", conferido_em: new Date().toISOString() }];
+
+  it("começa a entrada pelo provedor do Hub, com PKCE", async () => {
+    const v = await new Navegador().ir(`${web}/entrar`, { pararEm: () => true });
+    const u = new URL(v.destino!);
+    expect(u.pathname).toBe("/auth/v1/authorize");
+    expect(u.searchParams.get("provider")).toBe(PROVEDOR_HUB);
+    expect(u.searchParams.get("code_challenge")).toBeTruthy();
+  });
+  it("conta que confere com a do time: entra, manda o banco gravar o estado e avisa o Hub", async () => {
+    const v = await entrar();
+    expect(v.status).toBe(302);
+    expect(v.destino).toBe(`${web}/`);
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: "conta-1", p_sub: "SUB-X", p_ativo: true, p_origem: "entrada", p_confirmada: true });
+    expect((hubMentira.teve("POST", "avisar_ligacao")[0]!.corpo as { p_entrou: boolean; p_conta_ref: string })).toMatchObject({ p_entrou: true, p_conta_ref: "conta-1" });
+  });
+  it("o servidor nunca grava hub_estado direto: toda gravação passa pela função do banco", async () => {
+    await entrar();
+    await aviso();
+    expect(sb.chamadas.filter((c) => c.metodo !== "GET" && c.caminho.startsWith("/rest/v1/hub_estado")).length).toBe(0);
+    expect(sb.chamadas.filter((c) => c.metodo !== "GET" && c.caminho.startsWith("/rest/v1/hub_ligacao_pendente")).length).toBe(0);
+  });
+  it("gravação do estado falhou: não entra e encerra a sessão (erro não vira sucesso)", async () => {
+    respostaDoBanco = [500, { message: "falha" }];
+    const v = await entrar();
+    expect(v.status).toBe(403);
+    expect(sb.teve("POST", "/auth/v1/logout").length).toBe(1);
+    expect(hubMentira.teve("POST", "avisar_ligacao").length).toBe(0);
+  });
+  it("a conta já é de outra pessoa do Hub (resposta do banco): não entra", async () => {
+    respostaDoBanco = [200, "outra_pessoa"];
+    expect((await entrar()).status).toBe(403);
+  });
+  it("conta diferente da confirmada pelo time: desfaz a identidade, encerra a sessão e não grava estado", async () => {
+    contaPrevista = "conta-de-outra-pessoa";
+    const v = await entrar();
+    expect(v.status).toBe(403);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(1);
+    expect(sb.teve("POST", "/auth/v1/logout").length).toBe(1);
+    expect(sb.teve("POST", "/rpc/encerrar_sessoes").length).toBe(1);
+    expect(gravouEstado().length).toBe(0);
+  });
+  it("ligação ainda 'a_criar' na entrada (nick igual): não vale; desfaz", async () => {
+    contaPrevista = null;
+    expect((await entrar()).status).toBe(403);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(1);
+    expect(gravouEstado().length).toBe(0);
+  });
+  it("conta com duas identidades do Hub: desfaz só a que não confere e encerra a sessão", async () => {
+    identidades.push(identidadeDoHub("iid-2", "SUB-INTRUSA"));
+    hubMentira.responder = (c) => {
+      if (!c.caminho.includes("/rpc/estado_da_pessoa")) return undefined;
+      const sub = (c.corpo as { p_sub: string }).p_sub;
+      return [200, { existe: true, ativo: true, conta_ref: sub === "SUB-X" ? "conta-1" : null, estado_da_ligacao: sub === "SUB-X" ? "confirmada" : "a_criar" }];
+    };
+    expect((await entrar()).status).toBe(403);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-2").length).toBe(1);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/iid-1").length).toBe(0);
+  });
+  it("se o Auth recusar o desligar, cai na função do banco", async () => {
+    contaPrevista = "outra";
+    const antes = sb.responder;
+    sb.responder = (c) => (c.metodo === "DELETE" && c.caminho.includes("/user/identities/") ? [422, {}] : antes(c));
+    await entrar();
+    expect((sb.teve("POST", "/rpc/remover_identidade_hub")[0]!.corpo as { p_sub: string }).p_sub).toBe("SUB-X");
+  });
+  it("Hub sem resposta: não entra, não grava e não desfaz nada", async () => {
+    hubMentira.responder = () => [500, {}];
+    const v = await entrar();
+    expect(v.status).toBe(403);
+    expect(gravouEstado().length).toBe(0);
+    expect(sb.teve("DELETE", "/auth/v1/user/identities/").length).toBe(0);
+  });
+  it("retirada local (quem diz é o banco): a entrada pelo Hub não reativa e a sessão é encerrada", async () => {
+    respostaDoBanco = [200, "retirada_local"];
+    const v = await entrar();
+    expect(v.status).toBe(403);
+    expect(v.texto).toContain("retirado neste sistema");
+    expect(sb.teve("POST", "/auth/v1/logout").length).toBe(1);
+  });
+  it("erro ao ler o estado interrompe: a página responde erro e nada é gravado", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${web}/entrar`, { pararEm: () => true });
+    await nav.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
+    sb.chamadas = [];
+    const antes = sb.responder;
+    sb.responder = (c) => (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado") ? [500, { message: "falha" }] : antes(c));
+    const v = await nav.ir(`${web}/api/dados`);
+    expect(v.status).toBe(500);
+    expect(gravouEstado().length).toBe(0);
+    expect(sb.teve("GET", "/rest/v1/registros").length).toBe(0);
+  });
+  it("/api/dados: erro do banco é 502, leitura vazia é 403, e só registros de verdade dão 200", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${web}/entrar`, { pararEm: () => true });
+    await nav.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
+    linhaLocal = linhaAtiva();
+    expect((await nav.ir(`${web}/api/dados`)).status).toBe(200);
+    respostaDosRegistros = [500, { message: "falha" }];
+    expect((await nav.ir(`${web}/api/dados`)).status).toBe(502);
+    respostaDosRegistros = [200, []];
+    expect((await nav.ir(`${web}/api/dados`)).status).toBe(403);
+  });
+  it("o token do Hub que vem junto no retorno não é guardado na sessão", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${web}/entrar`, { pararEm: () => true });
+    await nav.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
+    const t = await nav.ir(`${web}/__teste/token`, { cabecalhos: { "x-chave-local": "chave-a" } });
+    expect(t.texto).toContain("tok");
+    expect(t.texto).not.toContain("token-do-hub");
+  });
+  it("aviso: recusa quem não é o Hub; grava pelo banco e diz o que o banco respondeu", async () => {
+    expect((await aviso("errado")).status).toBe(401);
+    expect(hubMentira.chamadas.length).toBe(0);
+
+    const normal = await aviso();
+    expect(normal.status).toBe(200);
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: "conta-1", p_sub: "SUB-X", p_origem: "aviso", p_ativo: true, p_confirmada: true });
+
+    respostaDoBanco = [200, "retirada_local"];
+    const comBloqueio = await aviso();
+    expect(comBloqueio.status).toBe(200);
+    expect(comBloqueio.texto).toContain("retirada_local");
+  });
+  it("cenário: a leitura do estado falha (500) e chega um aviso de concessão; o servidor não decide nada, e o banco mantém a retirada local", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado") ? [500, { message: "falha" }] : antes(c));
+    respostaDoBanco = [200, "retirada_local"]; // é o que o banco de verdade responde (provado no SQL em memória)
+    const v = await aviso();
+    expect(v.status).toBe(200);
+    expect(v.texto).toContain("retirada_local");
+    expect(sb.teve("GET", "/rest/v1/hub_estado").length).toBe(0); // o aviso nem lê: não há leitura para errar
+  });
+  it("aviso cuja gravação falha devolve 500: fica na fila do Hub e aparece ao time como não entregue", async () => {
+    respostaDoBanco = [500, { message: "falha" }];
+    const v = await aviso();
+    expect(v.status).toBe(500);
+    expect(v.texto).toContain("estado não gravado");
+  });
+  it("aviso sem conta prevista (acesso antes da ligação, ou ligação apagada): manda limpar; se a limpeza falha, 500", async () => {
+    contaPrevista = null;
+    hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: null, estado_da_ligacao: null }] : undefined);
+    expect((await aviso()).status).toBe(200);
+    expect((sb.teve("POST", "/rpc/limpar_hub_sub")[0]!.corpo as { p_sub: string }).p_sub).toBe("SUB-X");
+    expect(gravouEstado().length).toBe(0);
+    respostaDaLimpeza = [500, { message: "falha" }];
+    expect((await aviso()).status).toBe(500);
+  });
+  it("aviso com o Hub mudo devolve 503, para a fila do Hub tentar de novo", async () => {
+    hubMentira.responder = () => [500, {}];
+    expect((await aviso()).status).toBe(503);
+    expect(gravouEstado().length).toBe(0);
+  });
+  it("aviso de retirada e de recusa: o banco recebe inativo e 'não confirmada'", async () => {
+    hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "recusada" }] : undefined);
+    await aviso("do-hub", { hub_sub: "SUB-X", tipo: "mudanca" });
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_ativo: false, p_confirmada: false });
+  });
+  it("retirada e liberação locais exigem a chave do time e passam pelas funções do banco", async () => {
+    const sem = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" } });
+    expect(sem.status).toBe(401);
+    const com = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+    expect(com.status).toBe(200);
+    expect((sb.teve("POST", "/rpc/retirar_local")[0]!.corpo as { p_user: string }).p_user).toBe("conta-1");
+    const lib = await new Navegador().ir(`${web}/local/liberar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+    expect(lib.status).toBe(200);
+    expect(sb.teve("POST", "/rpc/liberar_retirada_local").length).toBe(1);
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta" });
+  });
+  it("retirada local que o banco não gravou responde erro, não 'retirado'", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => (c.caminho.includes("/rpc/retirar_local") ? [500, {}] : antes(c));
+    const v = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+    expect(v.status).toBe(500);
+    expect(v.texto).toContain('"retirado":false');
+  });
+  it("vigia: quando o Hub volta, sincroniza todos pelo banco; se não consegue ler, não desliga a reserva", async () => {
+    const vigiar = () => new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: { "x-chave-local": "chave-a" } });
+    const hubNormal = hubMentira.responder;
+    hubMentira.responder = () => [500, {}];
+    await vigiar(); // uma falha: o Hub "caiu"
+    hubMentira.responder = (c) => (c.caminho.includes("ping_sistema") ? [200, true] : hubNormal(c));
+    linhaLocal = linhaAtiva();
+    const antes = sb.responder;
+    sb.responder = (c) => (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado") ? [500, {}] : antes(c));
+    await vigiar(); // voltou, mas a leitura falhou
+    expect(sb.teve("PATCH", "/rest/v1/hub_reserva").length).toBe(0);
+    expect(gravouEstado().length).toBe(0);
+    sb.responder = antes;
+    await vigiar(); // agora lê: sincroniza e só então desliga a reserva automática
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta", p_sub: "SUB-X" });
+    expect((sb.teve("PATCH", "/rest/v1/hub_reserva")[0]!.corpo as { ligado: boolean }).ligado).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------------- provedor falso e navegador
+
+describe("provedor falso (faz o papel do Google)", () => {
+  let base = "";
+  let servidor: Server;
+  beforeAll(async () => {
+    servidor = criarFalso("cliente", "segredo-de-teste");
+    base = await escutar(servidor);
+  });
+  afterAll(() => void servidor.close());
+  const pedir = (q: string) => `${base}/google/protocol/openid-connect/auth?client_id=cliente&redirect_uri=${encodeURIComponent("http://volta.invalid/cb")}&state=s1${q}`;
+
+  it("sem identidade escolhida, recusa", async () => {
+    expect((await new Navegador().ir(pedir(""), { pararEm: () => true })).status).toBe(401);
+  });
+  it("fluxo completo: escolher, código, token e dados da pessoa", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${base}/escolher?quem=google_da_ana`);
+    const v = await nav.ir(pedir(""), { pararEm: () => true });
+    const volta = new URL(v.destino!);
+    expect(volta.searchParams.get("state")).toBe("s1");
+    const codigo = volta.searchParams.get("code")!;
+    const token = async (segredo: string) =>
+      fetch(`${base}/google/protocol/openid-connect/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: codigo, client_id: "cliente", client_secret: segredo }) });
+    expect((await token("errado")).status).toBe(401);
+    const t = (await (await token("segredo-de-teste")).json()) as { access_token: string };
+    const info = await fetch(`${base}/google/protocol/openid-connect/userinfo`, { headers: { authorization: `Bearer ${t.access_token}` } });
+    expect(await info.json()).toMatchObject({ sub: "falso-0002", email: "ana.pessoal@exemplo.test", email_verified: true });
+    expect((await token("segredo-de-teste")).status).toBe(400); // o código vale uma vez
+  });
+  it("aceita o segredo também por cabeçalho Basic", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${base}/escolher?quem=desconhecida`);
+    const codigo = new URL((await nav.ir(pedir(""), { pararEm: () => true })).destino!).searchParams.get("code")!;
+    const r = await fetch(`${base}/google/protocol/openid-connect/token`, {
+      method: "POST",
+      headers: { authorization: `Basic ${Buffer.from("cliente:segredo-de-teste").toString("base64")}` },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: codigo }),
+    });
+    expect(r.status).toBe(200);
+  });
+});
+
+describe("navegador dos testes", () => {
+  let base = "";
+  let servidor: Server;
+  beforeAll(async () => {
+    servidor = createServer((req, res) => {
+      if (req.url === "/a") {
+        res.writeHead(302, { location: "/b", "set-cookie": "visto=1; Path=/" });
+        return res.end();
+      }
+      if (req.url === "/b") {
+        res.writeHead(200);
+        return res.end(`cookie:${req.headers.cookie ?? ""}`);
+      }
+      if (req.url === "/volta") {
+        res.writeHead(302, { location: "/volta" });
+        return res.end();
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    base = await escutar(servidor);
+  });
+  afterAll(() => void servidor.close());
+
+  it("segue o redirecionamento, guarda o cookie e anota o caminho", async () => {
+    const v = await new Navegador().ir(`${base}/a`);
+    expect(v.texto).toBe("cookie:visto=1");
+    expect(v.caminho).toEqual([`${base}/a`, `${base}/b`]);
+  });
+  it("para antes do destino pedido e conta os envios de senha", async () => {
+    const nav = new Navegador();
+    const v = await nav.ir(`${base}/a`, { metodo: "POST", formulario: { senha: "x" }, pararEm: (d) => d.endsWith("/b") });
+    expect(v.destino).toBe(`${base}/b`);
+    expect(nav.enviosDeSenha).toBe(1);
+  });
+  it("desiste de um laço de redirecionamentos em vez de travar", async () => {
+    await expect(new Navegador().ir(`${base}/volta`, { maximo: 5 })).rejects.toThrow(/redirecionamentos demais/);
+  });
+});

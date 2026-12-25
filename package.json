@@ -1,0 +1,29 @@
+{
+  "name": "bagahub-login-poc",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Prova de conceito de um login central (Hub) para vários sistemas. Só dados fictícios; não usar em produção.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "tipos": "tsc --noEmit",
+    "teste": "vitest run",
+    "segredos": "tsx src/prova/gerar-segredos.ts",
+    "preparar": "tsx src/prova/preparar.ts",
+    "web": "tsx src/web/servidor.ts",
+    "falso": "tsx src/falso/servidor.ts",
+    "prova": "tsx src/prova/rodar.ts",
+    "busca": "tsx src/prova/busca-segredos.ts",
+    "limpar-registros": "tsx src/prova/limpar-registros.ts"
+  },
+  "dependencies": {
+    "bcryptjs": "3.0.3"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@types/node": "22.20.8",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

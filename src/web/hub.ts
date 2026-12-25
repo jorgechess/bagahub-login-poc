@@ -1,0 +1,401 @@
+// Páginas e servidor do Hub: login, troca de senha, consentimento, ligar Google, equipe e entrega de avisos.
+import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
+import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
+import { destinoSeguro, enderecoInterno, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce } from "../lib/regras.ts";
+import { criarApp, html, json, redirecionar, texto, type App, type Ctx } from "./mini.ts";
+
+export interface ConfigHub {
+  api: string;
+  web: string;
+  anon: string;
+  servico: string;
+  /** Segredo que o Hub apresenta a cada sistema (checagem de colisão e avisos). */
+  hubParaSistema: Record<Sistema, string>;
+  webDoSistema: Record<Sistema, string>;
+  /** Liga os atalhos de teste (/__teste/...). Nunca em produção. */
+  modoTeste: boolean;
+}
+
+interface Pessoa {
+  id: string;
+  nick: string;
+  papel_hub: string;
+  ativo: boolean;
+  trocar_senha: boolean;
+}
+
+export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
+  const app = criarApp("sid_hub");
+  const auth = new Auth(cfg.api, cfg.anon);
+  const admin = new Auth(cfg.api, cfg.servico);
+  const banco = new Dados(cfg.api, cfg.servico);
+  const caminhoCortado: Record<Sistema, boolean> = { a: false, b: false };
+
+  async function pessoaDaSessao(c: Ctx): Promise<Pessoa | null> {
+    const acesso = c.sessao.tokens?.access_token;
+    if (!acesso) return null;
+    const u = await auth.usuario(acesso);
+    if (!u.ok) {
+      c.sessao.tokens = undefined;
+      return null;
+    }
+    const p = await banco.ler<Pessoa>("pessoas", `select=id,nick,papel_hub,ativo,trocar_senha&id=eq.${u.corpo.id}`);
+    return p.ok ? (p.corpo[0] ?? null) : null;
+  }
+
+  async function exigirEquipe(c: Ctx): Promise<Pessoa | null> {
+    const p = await pessoaDaSessao(c);
+    if (!p || !p.ativo || !["equipe", "dono"].includes(p.papel_hub)) {
+      json(c.res, 403, { erro: "só o time" });
+      return null;
+    }
+    return p;
+  }
+
+  /** Nick -> e-mail interno da conta. Nick inválido, inexistente ou inativo vira endereço que não existe. */
+  async function enderecoDoLogin(identificador: string): Promise<string> {
+    const valor = identificador.trim();
+    if (!nickValido(valor)) return enderecoQueNaoExiste();
+    try {
+      const r = await banco.ler<{ id: string; nick: string; ativo: boolean }>(
+        "pessoas",
+        `select=id,nick,ativo&nick=ilike.${encodeURIComponent(escaparIlike(valor))}`,
+      );
+      const p = r.ok ? r.corpo.find((l) => l.nick.toLowerCase() === valor.toLowerCase()) : undefined;
+      if (!p || !p.ativo) return enderecoQueNaoExiste();
+      const u = await buscarUsuario(cfg.api, cfg.servico, p.id);
+      return u?.email ?? enderecoQueNaoExiste();
+    } catch {
+      return enderecoQueNaoExiste();
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------- páginas
+
+  app.get("/", async (c) => {
+    const p = await pessoaDaSessao(c);
+    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p>` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
+  });
+
+  app.get("/login", (c) => {
+    const next = destinoSeguro(c.url.searchParams.get("next"));
+    html(
+      c.res,
+      200,
+      "Entrar no Hub",
+      `<form method="post" action="/login"><input type="hidden" name="next" value="${texto(next)}">
+       <input name="nick" placeholder="nick"><input name="senha" type="password" placeholder="senha"><button>Entrar</button></form>
+       <a href="/login/google?next=${encodeURIComponent(next)}">Entrar com Google</a>`,
+    );
+  });
+
+  app.post("/login", async (c) => {
+    const f = await c.corpo();
+    const next = destinoSeguro(f.next);
+    const r = await auth.senha(await enderecoDoLogin(f.nick ?? ""), f.senha ?? "");
+    if (!r.ok) return html(c.res, 401, "Não entrou", `<p id="erro">Nick ou senha incorretos.</p>`);
+    c.sessao.tokens = r.corpo;
+    const p = await pessoaDaSessao(c);
+    if (p?.trocar_senha) return redirecionar(c.res, `/trocar-senha?next=${encodeURIComponent(next)}`);
+    redirecionar(c.res, next);
+  });
+
+  app.get("/login/google", (c) => {
+    const pkce = novoPkce();
+    c.sessao.verificador = pkce.verificador;
+    c.sessao.depois = destinoSeguro(c.url.searchParams.get("next"));
+    c.sessao.fluxo = "entrar";
+    redirecionar(c.res, auth.urlProvedor(PROVEDOR_GOOGLE_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio));
+  });
+
+  app.get("/auth/retorno", async (c) => {
+    const codigo = c.url.searchParams.get("code");
+    const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
+    if (!codigo || !c.sessao.verificador) {
+      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}</p>`);
+    }
+    const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
+    c.sessao.verificador = undefined;
+    if (!r.ok) return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    c.sessao.tokens = r.corpo;
+    redirecionar(c.res, c.sessao.fluxo === "ligar" ? "/conta" : (c.sessao.depois ?? "/"));
+  });
+
+  app.get("/trocar-senha", async (c) => {
+    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login");
+    const next = destinoSeguro(c.url.searchParams.get("next"));
+    html(c.res, 200, "Trocar a senha", `<form method="post" action="/trocar-senha"><input type="hidden" name="next" value="${texto(next)}">
+      <input name="senha" type="password" placeholder="nova senha"><button>Trocar</button></form>`);
+  });
+
+  app.post("/trocar-senha", async (c) => {
+    const p = await pessoaDaSessao(c);
+    if (!p) return redirecionar(c.res, "/login");
+    const f = await c.corpo();
+    const r = await auth.atualizar(c.sessao.tokens!.access_token, { password: f.senha ?? "" });
+    if (!r.ok) return html(c.res, 400, "Senha não trocada", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    await banco.mudar("pessoas", `id=eq.${p.id}`, { trocar_senha: false });
+    redirecionar(c.res, destinoSeguro(f.next));
+  });
+
+  app.post("/sair", async (c) => {
+    if (c.sessao.tokens) await auth.sair(c.sessao.tokens.access_token);
+    c.sessao.tokens = undefined;
+    redirecionar(c.res, "/");
+  });
+
+  // Consentimento. Cortesia, não trava: quem chamar a API direto pula esta página. A trava é o gancho do token.
+  app.get("/oauth/consent", async (c) => {
+    const id = c.url.searchParams.get("authorization_id") ?? "";
+    const aqui = `/oauth/consent?authorization_id=${encodeURIComponent(id)}`;
+    const p = await pessoaDaSessao(c);
+    if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(aqui)}`);
+    if (p.trocar_senha) return redirecionar(c.res, `/trocar-senha?next=${encodeURIComponent(aqui)}`);
+
+    const acesso = c.sessao.tokens!.access_token;
+    const d = await auth.detalhesDaAutorizacao(acesso, id);
+    if (!d.ok) return html(c.res, 400, "Pedido inválido", `<p id="erro">${texto(JSON.stringify(d.corpo))}</p>`);
+
+    const sistemas = await banco.ler<{ id: Sistema; client_id: string }>("sistemas", "select=id,client_id&ativo=eq.true");
+    let sistema: Sistema | undefined;
+    if (d.corpo.client?.id) sistema = sistemas.corpo.find((s) => s.client_id === d.corpo.client!.id)?.id;
+    else if (d.corpo.redirect_url) sistema = (["a", "b"] as const).find((s) => d.corpo.redirect_url!.startsWith(retornoDoSistema(s)));
+
+    const temAcesso =
+      p.ativo &&
+      sistema !== undefined &&
+      (await banco.ler("acessos", `select=sistema_id&pessoa_id=eq.${p.id}&sistema_id=eq.${sistema}`)).corpo.length === 1;
+
+    if (!d.corpo.authorization_id && d.corpo.redirect_url) {
+      // Consentimento antigo: o Auth já aprovou e devolveu só o endereço. Sem acesso, não segue.
+      if (!temAcesso) return html(c.res, 403, "Sem acesso", `<p id="erro">Sem acesso a este sistema.</p>`);
+      return redirecionar(c.res, d.corpo.redirect_url);
+    }
+    const r = await auth.consentir(acesso, id, temAcesso ? "approve" : "deny");
+    if (!r.ok || !r.corpo.redirect_url) return html(c.res, 400, "Pedido inválido", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!temAcesso) return html(c.res, 403, "Sem acesso", `<p id="erro">Sem acesso a este sistema.</p>`);
+    redirecionar(c.res, r.corpo.redirect_url);
+  });
+
+  app.get("/conta", async (c) => {
+    const p = await pessoaDaSessao(c);
+    if (!p) return redirecionar(c.res, "/login?next=/conta");
+    const u = await auth.usuario(c.sessao.tokens!.access_token);
+    const provedores = (u.corpo.identities ?? []).map((i) => i.provider);
+    html(c.res, 200, "Minha conta", `<p id="quem">${texto(p.nick)}</p><ul>${provedores.map((x) => `<li class="identidade">${texto(x)}</li>`).join("")}</ul>
+      <a href="/conta/ligar/google">Ligar Google</a>`);
+  });
+
+  app.get("/conta/ligar/google", async (c) => {
+    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
+    const pkce = novoPkce();
+    const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_GOOGLE_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
+    if (!r.ok || !r.corpo.url) return html(c.res, 400, "Não ligou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    c.sessao.verificador = pkce.verificador;
+    c.sessao.fluxo = "ligar";
+    redirecionar(c.res, r.corpo.url);
+  });
+
+  // ----------------------------------------------------------------------------------------------- equipe
+
+  async function existeNoSistema(sistema: Sistema, nick: string, email: string): Promise<boolean | null> {
+    try {
+      const r = await fetch(`${cfg.webDoSistema[sistema]}/api/hub/existe`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[sistema]}` },
+        body: JSON.stringify({ nick, email }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) return null;
+      return ((await r.json()) as { existe: boolean }).existe;
+    } catch {
+      return null;
+    }
+  }
+
+  // Cadastro: endereço autorizado -> conta no Auth -> linha em pessoas. Se algo falha, desfaz e dá baixa.
+  app.post("/equipe/pessoas", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const nick = String(f.nick ?? "");
+    if (!nickValido(nick)) return json(c.res, 400, { erro: "nick fora do formato" });
+    const email = typeof f.email === "string" ? f.email.toLowerCase() : enderecoInterno(nick);
+
+    const jaExiste = await banco.ler("pessoas", `select=id&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
+    if (jaExiste.corpo.length > 0) return json(c.res, 409, { erro: "nick já cadastrado no Hub" });
+
+    await banco.gravar("enderecos_autorizados", { email, criado_por: quem.id }, "email");
+    const corpo: Record<string, unknown> = { email, email_confirm: cfg.modoTeste && f.sem_confirmar === true ? false : true };
+    if (typeof f.password_hash === "string") corpo.password_hash = f.password_hash;
+    else corpo.password = String(f.senha ?? "");
+    const u = await admin.criarUsuario(corpo);
+    if (!u.ok || !u.corpo.id) {
+      await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
+      return json(c.res, 400, { erro: "conta não criada", detalhe: u.corpo });
+    }
+    const p = await banco.inserir<Pessoa>("pessoas", {
+      id: u.corpo.id,
+      nick,
+      papel_hub: f.papel_hub ?? "nenhum",
+      trocar_senha: f.trocar_senha === true,
+      email_contato: f.email_contato ?? null,
+    });
+    if (!p.ok) {
+      await admin.apagarUsuario(u.corpo.id);
+      await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
+      return json(c.res, 400, { erro: "pessoa não gravada; conta desfeita", detalhe: p.corpo });
+    }
+    await banco.mudar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`, { usado_em: new Date().toISOString() });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "cadastro", alvo: { pessoa: u.corpo.id, nick } });
+    json(c.res, 201, { id: u.corpo.id, nick, email });
+  });
+
+  // Ligação "pessoa do Hub = conta no sistema". Com a_criar, checa colisão de nick e de endereço no sistema.
+  app.post("/equipe/ligacoes", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const sistema = f.sistema as Sistema;
+    const pessoaId = String(f.pessoa_id ?? "");
+    const aCriar = f.a_criar === true;
+    if (!["a", "b"].includes(sistema)) return json(c.res, 400, { erro: "sistema desconhecido" });
+    if (!aCriar && typeof f.conta_ref !== "string") return json(c.res, 400, { erro: "informe conta_ref ou a_criar" });
+
+    if (aCriar && !(cfg.modoTeste && f.pular_colisao === true)) {
+      const p = await banco.ler<Pessoa>("pessoas", `select=id,nick&id=eq.${pessoaId}`);
+      const u = await buscarUsuario(cfg.api, cfg.servico, pessoaId);
+      if (!p.corpo[0] || !u?.email) return json(c.res, 404, { erro: "pessoa não encontrada" });
+      const existe = await existeNoSistema(sistema, p.corpo[0].nick, u.email);
+      if (existe === null) return json(c.res, 503, { erro: "não consegui checar a colisão no sistema; nada gravado" });
+      if (existe) return json(c.res, 409, { erro: "colisão: já existe conta com esse nick ou endereço no sistema" });
+    }
+    const r = await banco.gravar(
+      "contas_ligadas",
+      { pessoa_id: pessoaId, sistema_id: sistema, conta_ref: aCriar ? null : f.conta_ref, estado: aCriar ? "a_criar" : "confirmada", confirmado_por: quem.id },
+      "pessoa_id,sistema_id",
+    );
+    if (!r.ok) return json(c.res, 400, { erro: "ligação não gravada", detalhe: r.corpo });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao", alvo: { pessoa: pessoaId, sistema, aCriar } });
+    void entregarAvisos(); // a mudança na ligação gera aviso no banco (gatilho em contas_ligadas)
+    json(c.res, 201, { ok: true });
+  });
+
+  // Recusa uma ligação (o time descobriu que a conta não é da pessoa). O sistema é avisado pelo gatilho.
+  app.post("/equipe/ligacoes/recusar", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const r = await banco.mudar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`, { estado: "recusada" });
+    if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não recusada", detalhe: r.corpo });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_recusada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    void entregarAvisos();
+    json(c.res, 200, { ok: true });
+  });
+
+  app.post("/equipe/acessos", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const r = await banco.gravar(
+      "acessos",
+      { pessoa_id: f.pessoa_id, sistema_id: f.sistema, papel: f.papel ?? "jogador", nivel: f.nivel ?? null, concedido_por: quem.id },
+      "pessoa_id,sistema_id",
+    );
+    if (!r.ok) return json(c.res, 400, { erro: "acesso não gravado", detalhe: r.corpo });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "concessao", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    void entregarAvisos();
+    json(c.res, 201, { ok: true });
+  });
+
+  // Retirada: apagar a linha dispara, no banco, o aviso, a revogação do consentimento e das sessões do cliente.
+  app.post("/equipe/acessos/retirar", async (c) => {
+    const quem = await exigirEquipe(c);
+    if (!quem) return;
+    const f = await c.json();
+    const r = await banco.apagar("acessos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
+    if (!r.ok) return json(c.res, 400, { erro: "acesso não retirado", detalhe: r.corpo });
+    await banco.inserir("auditoria", { quem: quem.id, o_que: "retirada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    void entregarAvisos();
+    json(c.res, 200, { retirados: r.corpo.length });
+  });
+
+  // Avisos não entregues, com a ordem para o time. `idade` em segundos (padrão 60).
+  app.get("/equipe/avisos", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const idade = Number(c.url.searchParams.get("idade") ?? "60");
+    const limite = new Date(Date.now() - idade * 1000).toISOString();
+    const r = await banco.ler<{ id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; ultimo_erro: string | null }>(
+      "fila_avisos",
+      `select=id,sistema_id,pessoa_id,tipo,tentativas,ultimo_erro&entregue_em=is.null&criado_em=lt.${encodeURIComponent(limite)}&order=id`,
+    );
+    json(c.res, 200, {
+      nao_entregues: r.corpo.map((a) => ({
+        ...a,
+        ordem: a.tipo === "retirada" ? `Aviso não chegou ao sistema ${a.sistema_id}. Retire o acesso no próprio sistema.` : `Aviso não chegou ao sistema ${a.sistema_id}.`,
+      })),
+    });
+  });
+
+  // ------------------------------------------------------------------------------------- entrega de avisos
+
+  let entregando = false;
+  async function entregarAvisos(): Promise<void> {
+    if (entregando) return;
+    entregando = true;
+    try {
+      const fila = await banco.ler<{ id: number; sistema_id: Sistema; pessoa_id: string; tipo: string; tentativas: number }>(
+        "fila_avisos",
+        "select=id,sistema_id,pessoa_id,tipo,tentativas&entregue_em=is.null&order=id&limit=50",
+      );
+      if (!fila.ok) return;
+      for (const aviso of fila.corpo) {
+        let erro: string | null = null;
+        try {
+          if (caminhoCortado[aviso.sistema_id]) throw new Error("caminho cortado (teste)");
+          const r = await fetch(`${cfg.webDoSistema[aviso.sistema_id]}/api/hub/aviso`, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[aviso.sistema_id]}` },
+            body: JSON.stringify({ hub_sub: aviso.pessoa_id, tipo: aviso.tipo }),
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!r.ok) erro = `o sistema respondeu ${r.status}`;
+        } catch (e) {
+          erro = e instanceof Error ? e.message : String(e);
+        }
+        await banco.mudar(
+          "fila_avisos",
+          `id=eq.${aviso.id}`,
+          erro ? { tentativas: aviso.tentativas + 1, ultimo_erro: erro } : { entregue_em: new Date().toISOString(), tentativas: aviso.tentativas + 1, ultimo_erro: null },
+        );
+      }
+    } catch {
+      /* o Hub pode estar parado durante o teste da reserva; tenta de novo na próxima volta */
+    } finally {
+      entregando = false;
+    }
+  }
+  const relogio = setInterval(() => void entregarAvisos(), 2000);
+
+  // ------------------------------------------------------------------------------------------------ teste
+
+  if (cfg.modoTeste) {
+    // Corta ou religa a entrega de avisos a um sistema (teste 5 "só consulta" e teste 6f).
+    app.post("/__teste/caminho", async (c) => {
+      if (!(await exigirEquipe(c))) return;
+      const f = await c.json();
+      caminhoCortado[f.sistema as Sistema] = f.cortado === true;
+      json(c.res, 200, { ...caminhoCortado });
+    });
+    // Reentrega um aviso já entregue (teste 6g: aviso antigo não reativa retirada local).
+    app.post("/__teste/reentregar", async (c) => {
+      if (!(await exigirEquipe(c))) return;
+      const f = await c.json();
+      const r = await banco.mudar("fila_avisos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}&tipo=eq.concessao`, { entregue_em: null });
+      void entregarAvisos();
+      json(c.res, 200, { reabertos: r.corpo.length });
+    });
+  }
+
+  return { ...app, parar: () => clearInterval(relogio) };
+}

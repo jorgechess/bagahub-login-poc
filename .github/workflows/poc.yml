@@ -1,0 +1,145 @@
+# Prova de conceito de um login central ("Hub"). Só dados fictícios; nenhum segredo do GitHub é usado.
+# Roda só quando alguém pede (workflow_dispatch). Um trabalho só: as três instâncias precisam se enxergar.
+# Este repositório é público: os registros e o artefato desta execução são visíveis a qualquer pessoa.
+# Por isso a saída do "supabase start" é descartada e os registros passam por uma limpeza antes de sair.
+name: Prova do login central
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prova-login
+  cancel-in-progress: true
+
+jobs:
+  prova:
+    runs-on: ubuntu-latest
+    # A prova sozinha leva perto de 30 min (as esperas da reserva e da janela de 240 s do banco); com a
+    # subida dos três Supabase, uns 40. O limite tem folga para não cortar o teste 6 no meio.
+    timeout-minutes: 70
+    env:
+      POC_TESTE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar pacotes (versões fixas)
+        run: npm ci
+
+      - name: Tipos, unidade, SQL em memória e busca por segredo (não dependem do Docker)
+        run: |
+          npm run tipos
+          npm run teste
+          npm run busca
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.8.0
+
+      - name: Anotar o ambiente
+        run: |
+          mkdir -p resultados
+          {
+            echo "## CLI"; supabase --version
+            echo "## supabase start --help"; supabase start --help || true
+            echo "## Máquina"; nproc; free -m
+            echo "## Docker"; docker version --format '{{.Server.Version}}'
+          } | tee resultados/ambiente.txt
+
+      - name: Mesmo nome para a máquina, de dentro e de fora dos contêineres
+        run: echo "127.0.0.1 host.docker.internal" | sudo tee -a /etc/hosts
+
+      - name: Gerar os segredos desta execução
+        run: npm run segredos
+
+      - name: Subir o Hub
+        id: hub
+        continue-on-error: true
+        # A saída normal do "supabase start" imprime as chaves locais: vai para o lixo. Os erros continuam visíveis.
+        run: |
+          supabase start --workdir hub > /dev/null
+          { echo "## Depois do Hub"; free -m; docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'; } | tee -a resultados/ambiente.txt
+
+      - name: Subir o Sistema A
+        id: sistema_a
+        continue-on-error: true
+        run: |
+          supabase start --workdir sistema-a > /dev/null
+          { echo "## Depois do Sistema A"; free -m; docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'; } | tee -a resultados/ambiente.txt
+
+      - name: Subir o Sistema B
+        id: sistema_b
+        continue-on-error: true
+        run: |
+          supabase start --workdir sistema-b > /dev/null
+          { echo "## Depois do Sistema B"; free -m; docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'; } | tee -a resultados/ambiente.txt
+
+      - name: Os contêineres enxergam a máquina?
+        continue-on-error: true
+        run: |
+          for c in $(docker ps --format '{{.Names}}' | grep -i auth); do
+            echo "## $c"
+            docker inspect --format '{{.Config.Image}}' "$c"
+            docker exec "$c" getent hosts host.docker.internal || echo "NAO RESOLVE host.docker.internal"
+          done | tee -a resultados/ambiente.txt
+
+      # Clientes OAuth, sistemas e a tentativa de cadastrar o provedor próprio (teste 0.2a).
+      # Se falhar, a prova roda assim mesmo e marca "não respondido" no que depender disso.
+      - name: Preparar
+        id: preparar
+        continue-on-error: true
+        run: npm run preparar
+
+      - name: Subir as páginas e o provedor falso
+        continue-on-error: true
+        run: |
+          PAPEL=hub nohup npm run web > resultados/web-hub.log 2>&1 &
+          PAPEL=a   nohup npm run web > resultados/web-a.log 2>&1 &
+          PAPEL=b   nohup npm run web > resultados/web-b.log 2>&1 &
+          nohup npm run falso > resultados/falso.log 2>&1 &
+          for porta in 3100 3101 3102; do
+            for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:$porta/" && break || sleep 1; done
+          done
+          curl -fsS "http://127.0.0.1:3200/saude"
+
+      # Único passo que decide o resultado. Termina com erro se alguma pergunta ficou em "não" ou
+      # "não respondido" (inclusive por ambiente que não subiu).
+      - name: Rodar a prova
+        if: always()
+        run: npm run prova
+
+      - name: Guardar os registros do Auth
+        if: always()
+        run: |
+          for c in $(docker ps -a --format '{{.Names}}' | grep -i auth); do
+            docker logs --tail 400 "$c" > "resultados/$c.log" 2>&1 || true
+          done
+
+      # Os registros podem trazer chave ou token. Sem esta limpeza, nada é publicado.
+      - name: Tirar chaves e tokens dos registros
+        id: limpeza
+        if: always()
+        run: npm run limpar-registros
+
+      - name: Publicar os resultados
+        if: always() && steps.limpeza.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-da-prova
+          path: resultados/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Derrubar tudo
+        if: always()
+        run: |
+          supabase stop --no-backup --workdir hub || true
+          supabase stop --no-backup --workdir sistema-a || true
+          supabase stop --no-backup --workdir sistema-b || true

@@ -1,0 +1,63 @@
+# Prova de conceito · Sistema A (imita um sistema de nick e senha). Só dados fictícios.
+project_id = "poc-a"
+
+[api]
+port = 55321
+
+[db]
+port = 55322
+shadow_port = 55320
+
+[db.pooler]
+enabled = false
+port = 55329
+
+[studio]
+enabled = false
+port = 55323
+
+[local_smtp]
+enabled = true
+port = 55324
+
+[analytics]
+enabled = false
+port = 55327
+
+[realtime]
+enabled = false
+
+[storage]
+enabled = false
+
+[edge_runtime]
+enabled = false
+inspector_port = 8183
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:3101"
+additional_redirect_urls = ["http://127.0.0.1:3101/auth/retorno"]
+jwt_expiry = 3600
+# Cadastro desligado: conta nova só pelo servidor do sistema, quando o Hub avisa que o acesso foi concedido.
+enable_signup = false
+enable_manual_linking = true
+
+[auth.email]
+# Ligado porque a senha da reserva usa o provedor de e-mail. Quem decide se o token sai é o gancho abaixo.
+enable_signup = true
+enable_confirmations = true
+double_confirm_changes = true
+
+# Gancho do token do sistema: login antigo só na reserva ou na primeira ligação; renovação só para quem
+# está ativo.
+[auth.hook.custom_access_token]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_token"
+
+[auth.hook.before_user_created]
+enabled = true
+uri = "pg-functions://postgres/public/gancho_antes_de_criar"
+
+# O provedor do Hub (custom:hub) não tem chave aqui: é cadastrado pela API de administração,
+# em "npm run preparar" (teste 0.2a).

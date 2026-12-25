@@ -1,0 +1,403 @@
+// O "mundo" dos testes de integração: clientes, pessoas fictícias e os gestos que os casos repetem.
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { HOST_INTERNO, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
+import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
+import { enderecoInterno, novoPkce, segredoAleatorio } from "../lib/regras.ts";
+import { Navegador, type Visita } from "./navegador.ts";
+
+export interface PessoaTeste {
+  nick: string;
+  hubId: string;
+  senha: string;
+  email: string;
+  /** Conta que a pessoa já tinha em cada sistema, com a senha de lá. */
+  conta: Partial<Record<Sistema, { id: string; email: string; senha: string }>>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const dormir = (s: number) => new Promise<void>((ok) => setTimeout(ok, s * 1000));
+
+export class Mundo {
+  readonly seg: Segredos = lerSegredos();
+  readonly amb: Ambiente = lerAmbiente();
+  readonly provedorOk = this.amb.provedor.a.ok && this.amb.provedor.b.ok;
+  readonly hub = {
+    auth: new Auth(urlApi("hub"), this.amb.chaves.hub.anon),
+    admin: new Auth(urlApi("hub"), this.amb.chaves.hub.servico),
+    banco: new Dados(urlApi("hub"), this.amb.chaves.hub.servico),
+  };
+  readonly sis: Record<Sistema, { auth: Auth; admin: Auth; banco: Dados }> = {
+    a: this.sistema("a"),
+    b: this.sistema("b"),
+  };
+  readonly equipe = new Navegador();
+  readonly pessoas = new Map<string, PessoaTeste>();
+  dono!: PessoaTeste;
+
+  private sistema(s: Sistema) {
+    return {
+      auth: new Auth(urlApi(s), this.amb.chaves[s].anon),
+      admin: new Auth(urlApi(s), this.amb.chaves[s].servico),
+      banco: new Dados(urlApi(s), this.amb.chaves[s].servico),
+    };
+  }
+
+  pessoa(nick: string): PessoaTeste {
+    const p = this.pessoas.get(nick);
+    if (!p) throw new Error(`pessoa de teste "${nick}" não foi semeada`);
+    return p;
+  }
+
+  // -------------------------------------------------------------------------------------------- banco direto
+
+  /** Consulta o Postgres local com psql. É a evidência "no banco" dos casos que mexem com conta. */
+  sql(papel: Papel, consulta: string): string[][] {
+    const saida = execFileSync("psql", [this.amb.chaves[papel].db, "-X", "-At", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", consulta], { encoding: "utf8" });
+    return saida.split(/\r?\n/).filter((l) => l !== "").map((l) => l.split("\t"));
+  }
+  static uuid(v: string): string {
+    if (!UUID.test(v)) throw new Error("identificador fora do formato");
+    return `'${v}'`;
+  }
+  static lit(v: string): string {
+    return `'${v.replace(/'/g, "''")}'`;
+  }
+  contarContas = (papel: Papel) => Number(this.sql(papel, "select count(*) from auth.users")[0]![0]);
+  emailNoBanco = (papel: Papel, id: string) => this.sql(papel, `select email from auth.users where id = ${Mundo.uuid(id)}`)[0]?.[0] ?? null;
+  identidadesHubNoBanco = (s: Sistema, userId: string) =>
+    this.sql(s, `select provider_id from auth.identities where user_id = ${Mundo.uuid(userId)} and provider = ${Mundo.lit(PROVEDOR_HUB)}`).map((l) => l[0]!);
+  estadoNoSistema(s: Sistema, userId: string): { ativo: boolean; origem: string } | null {
+    const l = this.sql(s, `select ativo, origem from public.hub_estado where user_id = ${Mundo.uuid(userId)}`)[0];
+    return l ? { ativo: l[0] === "t", origem: l[1]! } : null;
+  }
+  reservaLigada = (s: Sistema) => this.sql(s, "select public.reserva_ligada()")[0]![0] === "t";
+
+  async esperar(condicao: () => boolean | Promise<boolean>, limiteS: number, passoS = 2): Promise<number | null> {
+    const inicio = Date.now();
+    while ((Date.now() - inicio) / 1000 <= limiteS) {
+      if (await condicao()) return Math.round((Date.now() - inicio) / 100) / 10;
+      await dormir(passoS);
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------------------------------------------ semear
+
+  /** Cria uma conta "que já existia" num sistema, com um registro próprio. */
+  async contaNoSistema(s: Sistema, nick: string, email: string): Promise<{ id: string; email: string; senha: string }> {
+    const senha = segredoAleatorio(18);
+    const u = await this.sis[s].admin.criarUsuario({ email, password: senha, email_confirm: true });
+    if (!u.ok || !u.corpo.id) throw new Error(`conta ${nick} não criada no sistema ${s}: ${JSON.stringify(u.corpo)}`);
+    const id = u.corpo.id;
+    const tudo = await Promise.all([
+      this.sis[s].banco.inserir("perfis", { id, nick }),
+      this.sis[s].banco.inserir("registros", { dono: id, texto: `registro de ${nick}` }),
+      this.sis[s].banco.inserir("linha_de_base", { dono: id, texto: `base de ${nick}` }),
+    ]);
+    if (tudo.some((r) => !r.ok)) throw new Error(`dados de ${nick} não gravados no sistema ${s}`);
+    return { id, email, senha };
+  }
+
+  /** O primeiro membro do time não tem quem o cadastre: nasce direto pelo servidor. */
+  async semearDono(): Promise<void> {
+    const nick = "dono_teste";
+    const email = enderecoInterno(nick);
+    await this.hub.banco.gravar("enderecos_autorizados", { email }, "email");
+    const u = await this.hub.admin.criarUsuario({ email, password: this.seg.senhaDono, email_confirm: true });
+    if (!u.ok || !u.corpo.id) throw new Error(`dono não criado: ${JSON.stringify(u.corpo)}`);
+    const p = await this.hub.banco.inserir("pessoas", { id: u.corpo.id, nick, papel_hub: "dono" });
+    if (!p.ok) throw new Error(`dono não gravado: ${JSON.stringify(p.corpo)}`);
+    this.dono = { nick, hubId: u.corpo.id, senha: this.seg.senhaDono, email, conta: {} };
+    this.pessoas.set(nick, this.dono);
+    const v = await this.entrarNoHub(this.equipe, nick, this.seg.senhaDono);
+    if (!v.texto.includes(`logado: ${nick}`)) throw new Error("o dono não conseguiu entrar no Hub");
+  }
+
+  async time<T = Record<string, unknown>>(caminho: string, corpo: unknown): Promise<{ status: number; corpo: T }> {
+    const v = await this.equipe.ir(`${urlWeb("hub")}${caminho}`, { metodo: "POST", json: corpo });
+    return { status: v.status, corpo: JSON.parse(v.texto || "{}") as T };
+  }
+
+  /**
+   * Cadastra uma pessoa pelo caminho do time. `sistemas`: "existente" cria antes a conta no sistema (mesmo
+   * endereço interno no A; endereço "de verdade" fictício no B) e confirma a ligação; "a_criar" deixa o
+   * sistema criar; "nenhum" não liga nem concede.
+   */
+  async semearPessoa(
+    nick: string,
+    sistemas: Partial<Record<Sistema, "existente" | "a_criar">>,
+    opcoes: { trocarSenha?: boolean; semAcesso?: Sistema[] } = {},
+  ): Promise<PessoaTeste> {
+    const senha = segredoAleatorio(18);
+    const r = await this.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick, senha, trocar_senha: opcoes.trocarSenha === true });
+    if (r.status !== 201 || !r.corpo.id) throw new Error(`cadastro de ${nick} falhou (${r.status}): ${JSON.stringify(r.corpo)}`);
+    const p: PessoaTeste = { nick, hubId: r.corpo.id, senha, email: r.corpo.email!, conta: {} };
+    this.pessoas.set(nick, p);
+    for (const s of ["a", "b"] as const) {
+      const modo = sistemas[s];
+      if (!modo) continue;
+      if (modo === "existente") {
+        p.conta[s] = await this.contaNoSistema(s, nick, s === "a" ? p.email : `${nick}@exemplo.test`);
+        const l = await this.time("/equipe/ligacoes", { pessoa_id: p.hubId, sistema: s, conta_ref: p.conta[s]!.id });
+        if (l.status !== 201) throw new Error(`ligação de ${nick} em ${s} falhou: ${JSON.stringify(l.corpo)}`);
+      } else {
+        const l = await this.time("/equipe/ligacoes", { pessoa_id: p.hubId, sistema: s, a_criar: true });
+        if (l.status !== 201) throw new Error(`ligação a_criar de ${nick} em ${s} falhou: ${JSON.stringify(l.corpo)}`);
+      }
+      if (!opcoes.semAcesso?.includes(s)) await this.conceder(p, s);
+    }
+    return p;
+  }
+
+  async conceder(p: PessoaTeste, s: Sistema): Promise<void> {
+    const r = await this.time("/equipe/acessos", { pessoa_id: p.hubId, sistema: s, papel: "jogador" });
+    if (r.status !== 201) throw new Error(`concessão de ${p.nick} em ${s} falhou: ${JSON.stringify(r.corpo)}`);
+  }
+  async retirar(p: PessoaTeste, s: Sistema): Promise<void> {
+    const r = await this.time<{ retirados?: number }>("/equipe/acessos/retirar", { pessoa_id: p.hubId, sistema: s });
+    if (r.status !== 200 || r.corpo.retirados !== 1) throw new Error(`retirada de ${p.nick} em ${s} falhou: ${JSON.stringify(r.corpo)}`);
+  }
+  /** Corta ou religa a entrega de avisos do Hub a um sistema. Confere a resposta: sem isso o teste mediria outra coisa. */
+  async cortarAvisos(s: Sistema, cortado: boolean): Promise<void> {
+    const r = await this.time<Record<string, boolean>>("/__teste/caminho", { sistema: s, cortado });
+    if (r.status !== 200 || r.corpo[s] !== cortado) throw new Error(`não consegui ${cortado ? "cortar" : "religar"} os avisos para ${s} (${r.status})`);
+  }
+  /** Corta ou religa o caminho do sistema até o Hub (teste 6f). */
+  async cortarCaminhoDoSistema(s: Sistema, cortado: boolean): Promise<void> {
+    const v = await this.local(s, "/__teste/caminho", { cortado });
+    if (v.status !== 200 || (JSON.parse(v.texto) as { cortado: boolean }).cortado !== cortado) throw new Error(`não consegui mudar o caminho do sistema ${s} (${v.status})`);
+  }
+
+  local(s: Sistema, caminho: string, corpo: unknown) {
+    return new Navegador().ir(`${urlWeb(s)}${caminho}`, { metodo: "POST", json: corpo, cabecalhos: { "x-chave-local": this.seg.chaveSistema[s] } });
+  }
+
+  // ------------------------------------------------------------------------------------------- gestos no Hub
+
+  entrarNoHub(nav: Navegador, nick: string, senha: string, next = "/"): Promise<Visita> {
+    return nav.ir(`${urlWeb("hub")}/login`, { metodo: "POST", formulario: { nick, senha, next } });
+  }
+
+  escolherNoFalso = (nav: Navegador, quem: string) => nav.ir(`http://${HOST_INTERNO}:${PORTAS.falso}/escolher?quem=${quem}`);
+
+  /** O teste faz o papel do sistema: pede um código ao Hub pela página de consentimento. */
+  async codigoPelaPagina(nav: Navegador, s: Sistema): Promise<{ codigo: string | null; verificador: string; visita: Visita }> {
+    const pkce = novoPkce();
+    const visita = await nav.ir(this.urlAutorizar(s, pkce.desafio), { pararEm: (d) => d.startsWith(retornoDoSistema(s)) });
+    const codigo = visita.destino ? new URL(visita.destino).searchParams.get("code") : null;
+    return { codigo, verificador: pkce.verificador, visita };
+  }
+
+  /** O caminho de quem pula a página: aprova direto na API do Auth, com a própria sessão do Hub. */
+  async codigoDiretoPelaApi(acessoDoHub: string, s: Sistema): Promise<{ codigo: string | null; verificador: string; nota: string }> {
+    const pkce = novoPkce();
+    const v = await new Navegador().ir(this.urlAutorizar(s, pkce.desafio), { pararEm: (d) => d.includes("/oauth/consent") });
+    const id = v.destino ? new URL(v.destino).searchParams.get("authorization_id") : null;
+    if (!id) return { codigo: null, verificador: pkce.verificador, nota: "o Hub não abriu a autorização" };
+    const d = await this.hub.auth.detalhesDaAutorizacao(acessoDoHub, id);
+    let destino = d.corpo?.redirect_url;
+    let nota = "consentimento antigo: o Auth aprovou sozinho";
+    if (!destino) {
+      const c = await this.hub.auth.consentir(acessoDoHub, id, "approve");
+      destino = c.corpo?.redirect_url;
+      nota = `aprovação direta respondeu ${c.status}`;
+    }
+    return { codigo: destino ? new URL(destino).searchParams.get("code") : null, verificador: pkce.verificador, nota };
+  }
+
+  private urlAutorizar(s: Sistema, desafio: string): string {
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: this.amb.clientes[s].id,
+      redirect_uri: retornoDoSistema(s),
+      scope: "openid email profile",
+      state: segredoAleatorio(8),
+      code_challenge: desafio,
+      code_challenge_method: "S256",
+    });
+    return `${urlApi("hub")}/auth/v1/oauth/authorize?${q}`;
+  }
+
+  /** Troca o código por tokens no Hub, como o sistema faria. É aqui que o gancho do token do Hub decide. */
+  async trocarNoHub(s: Sistema, codigo: string, verificador: string): Promise<{ ok: boolean; status: number; texto: string; corpo: Tokens & { error?: string; error_description?: string } }> {
+    const c = this.amb.clientes[s];
+    const r = await fetch(`${urlApi("hub")}/auth/v1/oauth/token`, {
+      method: "POST",
+      headers: {
+        apikey: this.amb.chaves.hub.anon,
+        authorization: `Basic ${Buffer.from(`${c.id}:${c.segredo}`).toString("base64")}`,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: codigo, redirect_uri: retornoDoSistema(s), code_verifier: verificador }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const texto = await r.text();
+    let corpo = {} as Tokens & { error?: string; error_description?: string };
+    try {
+      corpo = JSON.parse(texto) as typeof corpo;
+    } catch {
+      /* corpo não é JSON */
+    }
+    return { ok: r.ok && typeof corpo.access_token === "string", status: r.status, texto, corpo };
+  }
+
+  // ----------------------------------------------------------------------------------- gestos nos sistemas
+
+  /** Entra num sistema pelo Hub, pela página. Se o Hub pedir login, entra com nick e senha e segue. */
+  async entrarPeloHub(nav: Navegador, p: PessoaTeste, s: Sistema): Promise<Visita> {
+    let v = await nav.ir(`${urlWeb(s)}/entrar`);
+    if (v.url.startsWith(`${urlWeb("hub")}/login`)) {
+      const next = new URL(v.url).searchParams.get("next") ?? "/";
+      v = await this.entrarNoHub(nav, p.nick, p.senha, next);
+    }
+    return v;
+  }
+
+  entrouNoSistema = (v: Visita, s: Sistema) => v.status === 200 && v.url === `${urlWeb(s)}/` && v.texto.includes("logado:");
+
+  /**
+   * Garante que a conta da pessoa no sistema tem a identidade do Hub. Com o provedor próprio, pela primeira
+   * entrada de verdade. Sem ele, semeia a identidade no banco ("ligação semeada"): o resultado do caso que
+   * usar isto sai marcado como provisório.
+   */
+  async garantirLigacao(p: PessoaTeste, s: Sistema): Promise<{ semeado: boolean }> {
+    const conta = p.conta[s];
+    if (!conta) throw new Error(`${p.nick} não tem conta no sistema ${s}`);
+    if (this.identidadesHubNoBanco(s, conta.id).includes(p.hubId)) return { semeado: !this.provedorOk };
+    if (this.provedorOk) {
+      const v = await this.entrarPeloHub(new Navegador(), p, s);
+      if (!this.entrouNoSistema(v, s)) throw new Error(`primeira entrada de ${p.nick} em ${s} falhou (${v.status} em ${v.url})`);
+      return { semeado: false };
+    }
+    const dados = JSON.stringify({ sub: p.hubId, email: p.email, email_verified: true });
+    this.sql(
+      s,
+      `insert into auth.identities (provider_id, user_id, provider, identity_data, created_at, updated_at)
+       values (${Mundo.lit(p.hubId)}, ${Mundo.uuid(conta.id)}, ${Mundo.lit(PROVEDOR_HUB)}, ${Mundo.lit(dados)}::jsonb, now(), now())`,
+    );
+    this.sql(s, `delete from public.hub_ligacao_pendente where user_id = ${Mundo.uuid(conta.id)}`);
+    return { semeado: true };
+  }
+
+  /**
+   * Abre uma sessão da pessoa no sistema e devolve o navegador e o token. Com o provedor, pela entrada do Hub.
+   * Sem ele, pelo login antigo, com a reserva ligada só durante o login.
+   */
+  async sessaoNoSistema(p: PessoaTeste, s: Sistema): Promise<{ nav: Navegador; acesso: string; semeado: boolean }> {
+    const { semeado } = await this.garantirLigacao(p, s);
+    const nav = new Navegador();
+    if (this.provedorOk) {
+      const v = await this.entrarPeloHub(nav, p, s);
+      if (!this.entrouNoSistema(v, s)) throw new Error(`entrada de ${p.nick} em ${s} falhou (${v.status} em ${v.url})`);
+    } else {
+      const ligou = await this.local(s, "/local/reserva", { ligado: true, horas: 1 });
+      if (ligou.status !== 200) throw new Error(`não consegui ligar a reserva para semear a sessão (${ligou.status})`);
+      try {
+        const v = await this.entrarAntigo(nav, p, s);
+        if (!this.entrouNoSistema(v, s)) throw new Error(`login antigo de ${p.nick} em ${s} falhou mesmo com a reserva ligada (${v.status})`);
+      } finally {
+        const desligou = await this.local(s, "/local/reserva", { ligado: false });
+        if (desligou.status !== 200 || this.reservaLigada(s)) throw new Error("a reserva ligada para semear a sessão não desligou: os casos seguintes mediriam outra coisa");
+      }
+    }
+    const t = await nav.ir(`${urlWeb(s)}/__teste/token`, { cabecalhos: { "x-chave-local": this.seg.chaveSistema[s] } });
+    const acesso = (JSON.parse(t.texto) as { access_token: string | null }).access_token;
+    if (!acesso) throw new Error("não consegui o token da sessão");
+    return { nav, acesso, semeado };
+  }
+
+  /** Login antigo do sistema. `nickNoSistema`: quando o nick da conta no sistema não é o nick da pessoa no Hub. */
+  entrarAntigo(nav: Navegador, p: PessoaTeste, s: Sistema, nickNoSistema?: string): Promise<Visita> {
+    const conta = p.conta[s]!;
+    return nav.ir(`${urlWeb(s)}/entrar-antigo`, { metodo: "POST", formulario: { identificador: s === "a" ? (nickNoSistema ?? p.nick) : conta.email, senha: conta.senha } });
+  }
+
+  temPendencia = (s: Sistema, userId: string) => this.sql(s, `select count(*) from public.hub_ligacao_pendente where user_id = ${Mundo.uuid(userId)}`)[0]![0] === "1";
+  idadeDaConferencia = (s: Sistema, userId: string) => Number(this.sql(s, `select extract(epoch from now() - conferido_em) from public.hub_estado where user_id = ${Mundo.uuid(userId)}`)[0]?.[0] ?? "NaN");
+
+  /**
+   * Leitura direta na API de dados do sistema, com o token da pessoa.
+   * "O banco negou" é SÓ resposta 200 com lista vazia (a trava da RLS). Qualquer outro status (rede, 401,
+   * 5xx) é erro do caso, nunca negativa: senão um ambiente quebrado passaria por "acesso derrubado".
+   */
+  async lerNaApi(s: Sistema, acesso: string, tabela = "registros"): Promise<string[]> {
+    const r = await new Dados(urlApi(s), this.amb.chaves[s].anon, acesso).ler<{ texto: string }>(tabela, "select=texto");
+    return leituraDaApi(r.status, r.corpo, `${tabela} do sistema ${s}`);
+  }
+  bancoEntrega = async (s: Sistema, acesso: string, tabela = "registros") => (await this.lerNaApi(s, acesso, tabela)).length > 0;
+
+  /** A página entrega (200 com registros) ou caiu de verdade (401 ou 403). Outro status é erro do caso. */
+  async paginaEntrega(nav: Navegador, s: Sistema): Promise<boolean> {
+    const v = await nav.ir(`${urlWeb(s)}/api/dados`);
+    return estadoDaPagina(v.status, v.texto, `página do sistema ${s}`);
+  }
+
+  /** Com a sessão do login antigo aberta, liga a conta ao Hub. Se o Hub pedir login, entra e segue. */
+  async ligarPeloHub(nav: Navegador, p: PessoaTeste, s: Sistema): Promise<Visita> {
+    let v = await nav.ir(`${urlWeb(s)}/ligar`);
+    if (v.url.startsWith(`${urlWeb("hub")}/login`)) {
+      v = await this.entrarNoHub(nav, p.nick, p.senha, new URL(v.url).searchParams.get("next") ?? "/");
+    }
+    return v;
+  }
+
+  /** Ligações que o passo 9 do sistema desfez (prova de que a ligação errada existiu e foi removida). */
+  async desfeitas(s: Sistema): Promise<{ conta: string; hub_sub: string }[]> {
+    const v = await new Navegador().ir(`${urlWeb(s)}/__teste/desfeitas`, { cabecalhos: { "x-chave-local": this.seg.chaveSistema[s] } });
+    if (v.status !== 200) throw new Error(`não consegui ler as ligações desfeitas (${v.status})`);
+    return (JSON.parse(v.texto) as { desfeitas: { conta: string; hub_sub: string }[] }).desfeitas;
+  }
+
+  /** Renova no Hub um token de sistema. Devolve status e corpo cru. */
+  async renovarNoHub(s: Sistema, refresh: string): Promise<{ status: number; texto: string }> {
+    const cli = this.amb.clientes[s];
+    const r = await fetch(`${urlApi("hub")}/auth/v1/oauth/token`, {
+      method: "POST",
+      headers: { apikey: this.amb.chaves.hub.anon, authorization: `Basic ${Buffer.from(`${cli.id}:${cli.segredo}`).toString("base64")}`, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh }),
+      signal: AbortSignal.timeout(10000),
+    });
+    return { status: r.status, texto: await r.text() };
+  }
+
+  // --------------------------------------------------------------------------------------------- Hub fora
+
+  private conteineresDoHub(): string[] {
+    const ids = execFileSync("docker", ["ps", "-aq", "--filter", `name=${PROJETO_DO_HUB}`], { encoding: "utf8" }).split(/\s+/).filter(Boolean);
+    if (ids.length === 0) throw new Error("não achei os contêineres do Hub");
+    return ids;
+  }
+  pararHub(): void {
+    execFileSync("docker", ["stop", ...this.conteineresDoHub()], { encoding: "utf8" });
+  }
+  async ligarHub(): Promise<void> {
+    execFileSync("docker", ["start", ...this.conteineresDoHub()], { encoding: "utf8" });
+    const voltou = await this.esperar(async () => (await this.hub.auth.saude().catch(() => ({ ok: false }))).ok, 120, 3);
+    if (voltou === null) throw new Error("o Hub não voltou em 120 s");
+  }
+}
+
+/** Só 200 com lista é resposta do banco. Lista vazia = o banco negou. Outro status = erro, não negativa. */
+export function leituraDaApi(status: number, corpo: unknown, onde: string): string[] {
+  if (status !== 200 || !Array.isArray(corpo)) throw new Error(`leitura de ${onde} respondeu ${status}: isso é erro, não negativa`);
+  return (corpo as { texto: string }[]).map((l) => l.texto);
+}
+
+/** true = entrega; false = caiu (401 ou 403). Qualquer outro status é erro do caso. */
+export function estadoDaPagina(status: number, texto: string, onde: string): boolean {
+  if (status === 401 || status === 403) return false;
+  if (status !== 200) throw new Error(`${onde} respondeu ${status}: isso é erro, não queda`);
+  const registros = (JSON.parse(texto) as { registros?: unknown }).registros;
+  if (!Array.isArray(registros) || registros.length === 0) throw new Error(`${onde} respondeu 200 sem registros`);
+  return true;
+}
+
+/** O gancho do Hub recusou? Exige resposta 4xx (não 5xx) e a mensagem do gancho no corpo. */
+export function recusaDoGancho(status: number, texto: string, mensagem: string): "recusou" | "sem_mensagem" | "erro" | "deixou" {
+  if (status >= 200 && status < 300) return "deixou";
+  if (status >= 500) return "erro";
+  return texto.includes(mensagem) ? "recusou" : "sem_mensagem";
+}
+
+export const resumoCurto = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 12);

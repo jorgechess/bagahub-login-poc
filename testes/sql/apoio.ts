@@ -1,0 +1,99 @@
+// Banco de teste em memória (PGlite) com um esqueleto do que o Supabase traz pronto.
+// PGlite NÃO é o Supabase: isto prova a lógica do SQL da prova, não o comportamento do Auth.
+import { PGlite } from "@electric-sql/pglite";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { RAIZ } from "../../src/config.ts";
+
+const ESQUELETO = `
+create role anon nologin;
+create role authenticated nologin;
+create role service_role nologin bypassrls;
+create role supabase_auth_admin nologin;
+create schema auth;
+create table auth.users (
+  id uuid primary key default gen_random_uuid(),
+  email text unique,
+  email_confirmed_at timestamptz,
+  encrypted_password text,
+  created_at timestamptz not null default now()
+);
+create table auth.identities (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users (id) on delete cascade,
+  provider text not null,
+  provider_id text not null,
+  unique (provider, provider_id)
+);
+create table auth.sessions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null,
+  oauth_client_id uuid
+);
+create table auth.oauth_consents (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null,
+  client_id uuid not null,
+  revoked_at timestamptz
+);
+create function auth.jwt() returns jsonb language sql stable as $$
+  select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
+$$;
+create function auth.uid() returns uuid language sql stable as $$
+  select nullif(auth.jwt() ->> 'sub', '')::uuid;
+$$;
+grant usage on schema public, auth to anon, authenticated, service_role, supabase_auth_admin;
+grant execute on function auth.jwt(), auth.uid() to anon, authenticated, service_role;
+`;
+
+export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promise<PGlite> {
+  const db = new PGlite();
+  await db.exec(ESQUELETO);
+  const arquivo = qual === "hub" ? "20261224000001_hub.sql" : "20261224000001_sistema.sql";
+  await db.exec(readFileSync(join(RAIZ, qual, "supabase", "migrations", arquivo), "utf8"));
+  return db;
+}
+
+export async function novoUsuario(db: PGlite, email: string): Promise<string> {
+  const r = await db.query<{ id: string }>(
+    "insert into auth.users (email, email_confirmed_at) values ($1, now()) returning id",
+    [email],
+  );
+  return r.rows[0]!.id;
+}
+
+/** Roda uma consulta como um papel do banco, com as declarações do token. Desfaz tudo ao fim. */
+export async function como<T>(
+  db: PGlite,
+  papel: "anon" | "authenticated" | "supabase_auth_admin",
+  claims: Record<string, unknown>,
+  sql: string,
+  params: unknown[] = [],
+): Promise<{ linhas: T[]; erro: string | null }> {
+  let linhas: T[] = [];
+  let erro: string | null = null;
+  try {
+    await db.transaction(async (tx) => {
+      await tx.query("select set_config('request.jwt.claims', $1, true)", [JSON.stringify(claims)]);
+      await tx.exec(`set local role ${papel}`);
+      const r = await tx.query<T>(sql, params);
+      linhas = r.rows;
+      await tx.rollback();
+    });
+  } catch (e) {
+    erro = e instanceof Error ? e.message : String(e);
+  }
+  return { linhas, erro };
+}
+
+export const evento = (userId: string, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ user_id: userId, claims: { sub: userId, role: "authenticated" }, ...extra });
+
+export async function gancho(db: PGlite, ev: string): Promise<{ deixou: boolean; mensagem: string | null }> {
+  const r = await db.query<{ g: { claims?: unknown; error?: { message: string } } }>(
+    "select public.gancho_token($1::jsonb) as g",
+    [ev],
+  );
+  const g = r.rows[0]!.g;
+  return { deixou: g.claims !== undefined && g.error === undefined, mensagem: g.error?.message ?? null };
+}

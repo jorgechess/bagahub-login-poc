@@ -1,0 +1,160 @@
+// Cliente mínimo do Supabase por HTTP puro (Auth e API de dados). Sem biblioteca: cada chamada da prova
+// fica visível e não depende da versão de um pacote.
+
+export interface Resposta<T = unknown> {
+  ok: boolean;
+  status: number;
+  corpo: T;
+}
+
+async function chamar<T>(url: string, init: RequestInit, tempoMs = 8000): Promise<Resposta<T>> {
+  const r = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(tempoMs) });
+  const texto = await r.text();
+  let corpo: unknown = texto;
+  try {
+    corpo = texto ? JSON.parse(texto) : null;
+  } catch {
+    /* corpo não é JSON */
+  }
+  return { ok: r.ok, status: r.status, corpo: corpo as T };
+}
+
+export interface Tokens {
+  access_token: string;
+  refresh_token: string;
+  provider_token?: string;
+  user?: Usuario;
+}
+
+export interface Identidade {
+  id: string;
+  identity_id?: string;
+  user_id: string;
+  provider: string;
+  provider_id?: string;
+  identity_data?: Record<string, unknown>;
+}
+
+export interface Usuario {
+  id: string;
+  email?: string;
+  new_email?: string;
+  email_confirmed_at?: string;
+  identities?: Identidade[];
+  app_metadata?: Record<string, unknown>;
+}
+
+export class Auth {
+  constructor(
+    readonly base: string,
+    private readonly chave: string,
+  ) {}
+
+  private cab(bearer?: string): Record<string, string> {
+    return { apikey: this.chave, authorization: `Bearer ${bearer ?? this.chave}`, "content-type": "application/json" };
+  }
+  private post<T>(caminho: string, corpo: unknown, bearer?: string) {
+    return chamar<T>(`${this.base}/auth/v1${caminho}`, { method: "POST", headers: this.cab(bearer), body: JSON.stringify(corpo) });
+  }
+
+  saude = () => chamar<{ version?: string; name?: string }>(`${this.base}/auth/v1/health`, { headers: this.cab() });
+  senha = (email: string, password: string) => this.post<Tokens>("/token?grant_type=password", { email, password });
+  renovar = (refresh_token: string) => this.post<Tokens>("/token?grant_type=refresh_token", { refresh_token });
+  trocarCodigo = (auth_code: string, code_verifier: string) => this.post<Tokens>("/token?grant_type=pkce", { auth_code, code_verifier });
+  cadastrar = (email: string, password: string) => this.post<unknown>("/signup", { email, password });
+  linkPorEmail = (email: string) => this.post<unknown>("/otp", { email, create_user: true });
+  recuperar = (email: string) => this.post<unknown>("/recover", { email });
+  sair = (acesso: string) => this.post<unknown>("/logout", {}, acesso);
+
+  usuario = (acesso: string) => chamar<Usuario>(`${this.base}/auth/v1/user`, { headers: this.cab(acesso) });
+  atualizar = (acesso: string, corpo: Record<string, unknown>) =>
+    chamar<Usuario>(`${this.base}/auth/v1/user`, { method: "PUT", headers: this.cab(acesso), body: JSON.stringify(corpo) });
+
+  /** Endereço para o navegador começar o login por um provedor (fluxo com PKCE). */
+  urlProvedor(provedor: string, voltarPara: string, desafio: string): string {
+    const q = new URLSearchParams({ provider: provedor, redirect_to: voltarPara, code_challenge: desafio, code_challenge_method: "s256" });
+    return `${this.base}/auth/v1/authorize?${q}`;
+  }
+
+  /** Endereço para ligar uma identidade à conta que está logada. */
+  async urlLigar(acesso: string, provedor: string, voltarPara: string, desafio: string): Promise<Resposta<{ url?: string }>> {
+    const q = new URLSearchParams({
+      provider: provedor,
+      redirect_to: voltarPara,
+      code_challenge: desafio,
+      code_challenge_method: "s256",
+      skip_http_redirect: "true",
+    });
+    return chamar<{ url?: string }>(`${this.base}/auth/v1/user/identities/authorize?${q}`, { headers: this.cab(acesso) });
+  }
+
+  desligar = (acesso: string, identidadeId: string) =>
+    chamar<unknown>(`${this.base}/auth/v1/user/identities/${identidadeId}`, { method: "DELETE", headers: this.cab(acesso) });
+
+  // Servidor OAuth do Hub (a página de consentimento usa; os testes também, para aprovar direto pela API).
+  detalhesDaAutorizacao = (acesso: string, id: string) =>
+    chamar<{ authorization_id?: string; redirect_url?: string; redirect_uri?: string; client?: { id: string; name?: string } }>(
+      `${this.base}/auth/v1/oauth/authorizations/${encodeURIComponent(id)}`,
+      { headers: this.cab(acesso) },
+    );
+  consentir = (acesso: string, id: string, action: "approve" | "deny") =>
+    this.post<{ redirect_url?: string }>(`/oauth/authorizations/${encodeURIComponent(id)}/consent`, { action }, acesso);
+
+  // Administrador (só com a chave de serviço).
+  criarUsuario = (corpo: Record<string, unknown>) => this.post<Usuario & { msg?: string; message?: string }>("/admin/users", corpo);
+  apagarUsuario = (id: string) => chamar<unknown>(`${this.base}/auth/v1/admin/users/${id}`, { method: "DELETE", headers: this.cab() });
+  criarClienteOAuth = (corpo: Record<string, unknown>) => this.post<{ client_id?: string; client_secret?: string }>("/admin/oauth/clients", corpo);
+  criarProvedor = (corpo: Record<string, unknown>) => this.post<{ id?: string; message?: string; msg?: string; error_code?: string }>("/admin/custom-providers", corpo);
+}
+
+/** API de dados (PostgREST). `bearer` é o token da pessoa; sem ele vale a própria chave. */
+export class Dados {
+  constructor(
+    readonly base: string,
+    private readonly chave: string,
+    private readonly bearer?: string,
+  ) {}
+
+  private cab(extra: Record<string, string> = {}): Record<string, string> {
+    return { apikey: this.chave, authorization: `Bearer ${this.bearer ?? this.chave}`, "content-type": "application/json", ...extra };
+  }
+
+  ler<T = Record<string, unknown>>(tabela: string, consulta = "select=*") {
+    return chamar<T[]>(`${this.base}/rest/v1/${tabela}?${consulta}`, { headers: this.cab() });
+  }
+  inserir<T = Record<string, unknown>>(tabela: string, linhas: unknown, opcoes = "return=representation") {
+    return chamar<T[]>(`${this.base}/rest/v1/${tabela}`, { method: "POST", headers: this.cab({ prefer: opcoes }), body: JSON.stringify(linhas) });
+  }
+  gravar<T = Record<string, unknown>>(tabela: string, linhas: unknown, conflito: string) {
+    return chamar<T[]>(`${this.base}/rest/v1/${tabela}?on_conflict=${conflito}`, {
+      method: "POST",
+      headers: this.cab({ prefer: "return=representation,resolution=merge-duplicates" }),
+      body: JSON.stringify(linhas),
+    });
+  }
+  mudar<T = Record<string, unknown>>(tabela: string, filtro: string, valores: unknown) {
+    return chamar<T[]>(`${this.base}/rest/v1/${tabela}?${filtro}`, { method: "PATCH", headers: this.cab({ prefer: "return=representation" }), body: JSON.stringify(valores) });
+  }
+  apagar<T = Record<string, unknown>>(tabela: string, filtro: string) {
+    return chamar<T[]>(`${this.base}/rest/v1/${tabela}?${filtro}`, { method: "DELETE", headers: this.cab({ prefer: "return=representation" }) });
+  }
+  rpc<T = unknown>(funcao: string, args: Record<string, unknown>, tempoMs = 8000) {
+    return chamar<T>(`${this.base}/rest/v1/rpc/${funcao}`, { method: "POST", headers: this.cab(), body: JSON.stringify(args) }, tempoMs);
+  }
+}
+
+/** Conta linhas de auth.users pela API de administrador. É a evidência dos casos "nenhuma conta nasceu". */
+export async function contarUsuarios(base: string, chaveServico: string): Promise<number> {
+  const r = await chamar<{ users?: unknown[] }>(`${base}/auth/v1/admin/users?page=1&per_page=1000`, {
+    headers: { apikey: chaveServico, authorization: `Bearer ${chaveServico}` },
+  });
+  if (!r.ok || !Array.isArray(r.corpo?.users)) throw new Error(`não consegui listar usuários (${r.status})`);
+  return r.corpo.users.length;
+}
+
+export async function buscarUsuario(base: string, chaveServico: string, id: string): Promise<Usuario | null> {
+  const r = await chamar<Usuario>(`${base}/auth/v1/admin/users/${id}`, {
+    headers: { apikey: chaveServico, authorization: `Bearer ${chaveServico}` },
+  });
+  return r.ok ? r.corpo : null;
+}

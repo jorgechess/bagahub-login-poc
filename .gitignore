@@ -1,0 +1,15 @@
+node_modules/
+.segredos/
+resultados/
+# Documento interno de trabalho: não faz parte do repositório.
+docs/
+# Lista local de termos que não podem aparecer nos arquivos públicos (usada por "npm run busca").
+.termos-proibidos.txt
+.env
+.env.*
+*.pem
+*.key
+signing_keys.json
+supabase/.temp/
+**/supabase/.temp/
+**/supabase/.branches/
