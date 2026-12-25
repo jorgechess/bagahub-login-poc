@@ -715,7 +715,11 @@ begin
   for outra in select distinct i.user_id from auth.identities i
                where i.provider = 'custom:hub' and i.provider_id = p_sub::text and i.user_id <> p_user loop
     perform tirar_identidade(outra, p_sub::text);
-    perform encerrar_sessoes(outra);
+    -- Se a conta continua com a identidade certa dela, a que saiu era a errada: a sessão do dono fica.
+    if not exists (select 1 from auth.identities where user_id = outra and provider = 'custom:hub'
+                   and provider_id = hub_sub_esperado(outra)::text) then
+      perform encerrar_sessoes(outra);
+    end if;
   end loop;
 
   -- Se uma retirada local entrou entre a leitura acima e esta gravação, o gatilho recusa e tudo é desfeito.

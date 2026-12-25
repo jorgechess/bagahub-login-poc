@@ -133,6 +133,21 @@ describe("ataque 1 · código guardado (mundo sem o gatilho em auth.identities)"
     expect(await le(dono)).toEqual(["registro do dono"]);
     expect((await renova(conta, dono)).deixou).toBe(true);
   });
+  it("quando quem tira a identidade errada é um aviso sobre a pessoa errada, a sessão do dono também continua", async () => {
+    await contaEmOrdem();
+    const dono = await emite(conta, "oauth");
+    await gatilhos(false);
+    await identidade(conta, X);
+    await codigoPendente(conta);
+    expect(await gravar(outra, X, true)).toBe("gravado"); // o Hub fala da pessoa errada, que tem a conta dela
+    expect(await identidadesDe(conta)).toEqual([P]);
+    expect(await codigosDe(conta)).toBe(0);
+    expect((await emite(conta, "oauth")).deixou).toBe(false); // entrada nova: suspensa
+    expect(await sessaoViva(dono)).toBe(true);
+    expect(await le(dono)).toEqual(["registro do dono"]);
+    expect((await renova(conta, dono)).marca).toBe(P);
+  });
+
   it("ligação errada pedida direto numa conta com a primeira ligação pendente: o código guardado não vale depois que a certa liga", async () => {
     await gravar(conta, P, true); // pendência: o time confirmou P
     await identidade(conta, X); // outra pessoa ligou a identidade dela direto no Auth e guardou o código

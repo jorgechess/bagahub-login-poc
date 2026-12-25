@@ -1411,6 +1411,10 @@ export const GRUPOS: Grupo[] = [
       // O aviso da concessão do Walter tira a identidade dele de qualquer outra conta. Se chegasse no meio do
       // caso, suspenderia a conta da Vera e a recusa medida seria outra. A pendência dele mostra que já chegou.
       if ((await m.esperar(() => m.temPendencia("b", walter.conta.b!.id), 20)) === null) throw new Error("a pendência da primeira ligação de walter_teste não nasceu");
+      // São dois avisos (ligação e concessão), e a pendência pode nascer já no primeiro. Com um deles ainda na
+      // fila, quem tiraria a identidade errada seria o aviso, e não a faxina, que é o que se mede aqui.
+      const naFila = () => m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(walter.hubId)} and sistema_id = 'b' and entregue_em is null`)[0]?.[0];
+      if ((await m.esperar(() => naFila() === "0", 30)) === null) throw new Error("os avisos de walter_teste não foram entregues");
       await m.fazerPrimeiraLigacao(vera, "b");
       const dona = await m.sessaoNoSistema(vera, "b");
       const donaLiaAntes = await m.bancoEntrega("b", dona.acesso);
