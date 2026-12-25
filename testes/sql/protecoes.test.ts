@@ -261,6 +261,30 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
     await trocar("email", "nova@exemplo.test");
     expect(await senha()).toBe("senha-da-dona");
   });
+  it("só sessão nascida pelo Hub libera a troca: a que nasceu na reserva, mesmo registrada, segura", async () => {
+    await contaLigada();
+    await tempoPassa();
+    await reserva(true);
+    const pelaReserva = await emite("password");
+    expect(pelaReserva.deixou).toBe(true);
+    // A reserva venceu sozinha há 10 minutos: ninguém a desligou, e nenhum gatilho encerrou a sessão.
+    const venceu = "alter table hub_reserva disable trigger user; update hub_reserva set expira_em = now() - interval '10 minutes', encerrada_em = null; alter table hub_reserva enable trigger user";
+    await db.exec(`${venceu}; update hub_credencial set ate = now() - interval '1 second'`);
+    // controle: a sessão existe no Auth e está registrada, com o método que não é "hub"
+    const r = await db.query<{ metodo: string }>("select h.metodo from hub_sessao h join auth.sessions s on s.id = h.session_id where s.id = $1", [pelaReserva.sessao]);
+    expect(r.rows.map((l) => l.metodo)).toEqual(["reserva"]);
+    await expect(trocar("encrypted_password", "nova")).rejects.toThrow(recusada);
+    // e é essa condição que segura: sem ela, na mesma situação, a troca passaria
+    const f = (await db.query<{ d: string }>("select pg_get_functiondef('public.credencial_travada(uuid)'::regprocedure) as d")).rows[0]!.d;
+    const semACondicao = f.replace("and h.metodo = 'hub'", "");
+    expect(semACondicao).not.toBe(f);
+    await db.exec(semACondicao);
+    try {
+      await trocar("encrypted_password", "passou-sem-a-condicao");
+    } finally {
+      await db.exec(f);
+    }
+  });
   it("com a reserva ligada ninguém troca (nela a senha antiga abre sessão), e entrar por ela continua normal", async () => {
     await contaLigada();
     await tempoPassa();

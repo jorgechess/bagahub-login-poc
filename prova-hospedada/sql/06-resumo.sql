@@ -34,7 +34,7 @@ with previstos (item, o_que_responde) as (values
          count(*) filter (where estado = 'erro') over (partition by item) as erros
   from public.prova_resultado
 ), vale as (
-  select item, estado, visto, case when vezes > 1 then format('rodou %s vezes, %s com erro', vezes, erros) end as repeticao
+  select item, estado, visto, erros, case when vezes > 1 then format('rodou %s vezes, %s com erro', vezes, erros) end as repeticao
   from ordenado where lugar = 1
 )
 select p.item, p.o_que_responde,
@@ -42,6 +42,9 @@ select p.item, p.o_que_responde,
        v.repeticao, v.visto
 from previstos p left join vale v using (item)
 union all
--- uma etapa que parou no meio, e ainda não foi repetida até o fim, aparece com o motivo
-select v.item, 'a etapa parou no meio', v.estado, v.repeticao, v.visto from vale v where v.item like 'etapa.%' and v.estado <> 'passou'
+-- toda etapa que já deu erro aparece com os motivos, mesmo depois de repetida até o fim: erro nunca some
+select v.item, case when v.estado = 'passou' then 'esta etapa deu erro e foi repetida até o fim' else 'a etapa parou no meio' end,
+       v.estado, v.repeticao,
+       (select jsonb_build_object('motivosDosErros', jsonb_agg(r.visto -> 'motivo' order by r.id)) from public.prova_resultado r where r.item = v.item and r.estado = 'erro')
+from vale v where v.item like 'etapa.%' and v.erros > 0
 order by 1;

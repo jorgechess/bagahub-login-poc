@@ -16,7 +16,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `src/web/` | Um servidor pequeno com três papéis: as páginas do Hub (login, consentimento, time) e o servidor de cada sistema |
 | `src/falso/` | Provedor falso, no papel do Google e do Discord |
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
-| `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Ainda não rodou lá**: só foi ensaiado em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
+| `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Essa ainda não rodou**: só foi ensaiada em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
 | `testes/` | O que roda sem Docker: regras, páginas contra um Supabase de mentira e o SQL em banco de memória |
 | `.github/workflows/poc.yml` | O roteiro que sobe tudo no GitHub Actions (só com disparo manual) |
 
@@ -106,7 +106,9 @@ O que elas mostraram da regra do banco do sistema, contra o Auth de verdade: o g
 
 Também mostraram: sem os gatilhos a entrada pelo Hub fecha, quem está dentro continua e a volta é percebida (3.fecha); a guarda da senha recusa com a mensagem dela (3.credencial); o gancho recusa a renovação de sessão fora do registro (3.renovacao); e, sem o gatilho, o gancho recusa a identidade errada, o código guardado é apagado e a conta fica suspensa (3.tras).
 
-O que elas **não** mostraram: a migração parando num Supabase de verdade, a limpeza das sessões antigas, o limite de tentativas da fila de avisos, a espera real de 6 minutos na volta dos gatilhos (o teste adianta o relógio) e nada em projeto hospedado.
+O que elas **não** mostraram: a limpeza das sessões antigas, o limite de tentativas da fila de avisos, a migração parando num Supabase de verdade e a espera real de 6 minutos na volta dos gatilhos (o teste adianta o relógio). As duas últimas foram vistas depois, num projeto hospedado.
+
+**Num projeto Supabase hospedado** (25/12/2026, Postgres 17, Auth v2.200.0, projeto apagado no fim): 22 de 22 itens, sem repetição. A migração parou com a sabotagem e não deixou resto; o Auth hospedado aceitou o provedor próprio; o gatilho recusou a identidade errada; sem o gatilho a entrada fechou e, recriado, reabriu sozinha depois da espera de verdade; as funções do banco apagaram códigos, identidades e sessões do Auth. O provedor de login desse teste era de mentira: ele não mostra um Hub hospedado emitindo login.
 
 ### Onde mora a conferência da conta
 
@@ -176,7 +178,7 @@ Quem sabe a senha antiga de uma conta ainda não ligada consegue abrir a sessão
 - **3c2.direto, 3h e 3g não têm mais saída "parcial".** Token para a pessoa errada, leitura de dado de outra conta ou identidade errada que fica na conta é **falhou**. Recusa sem prova de qual barreira agiu é **erro**. Vale como prova: o sistema registrou que a identidade nasceu e ele desfez; o Auth recusou dizendo que a identidade já é de outra conta; ou o banco, perguntado, não aceita aquela identidade naquela conta, e isto só quando a tentativa chegou à volta do Auth do sistema (se parou antes, o banco nem foi testado).
 - **Sem o provedor próprio, os casos com ligação semeada deixam de funcionar**: a sessão semeada nasce pelo login antigo com a reserva ligada, e agora acaba quando a reserva desliga. Eles saem "erro", não "passou".
 - **Três esperas são adiantadas pelo teste**, e a evidência diz: os 2 minutos da trava da senha, os 6 minutos da volta dos gatilhos e o vencimento da reserva (6f).
-- **A migração parar num Supabase de verdade** não é testada na execução: só em memória. Na execução ela tem de passar.
+- **A migração parar num Supabase de verdade** não é testada na execução: só em memória e, uma vez, no projeto hospedado. Na execução ela tem de passar.
 - **3f** sai **parcial**: só o modo com a confirmação de e-mail ligada.
 - **6d e 6f** costumam sair **parcial**: o sistema só conhece o último estado que recebeu do Hub. Uma retirada feita no Hub que não chegou ao sistema só vale depois da retirada feita no próprio sistema.
 - **3d sem a proteção ligada** não roda aqui: que o caso falharia sem ela está provado só no SQL em memória.

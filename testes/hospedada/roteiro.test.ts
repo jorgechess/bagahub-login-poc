@@ -62,8 +62,10 @@ async function ensaiar(m: Mudancas = {}): Promise<{ db: PGlite; sb: SupabaseDeMe
   const r = await db.query<{ item: string; estado: string; repeticao: string | null; visto: unknown }>(sql("06-resumo.sql"));
   return { db, sb, linhas: Object.fromEntries(r.rows.map((l) => [l.item, l.estado])), repeticoes: Object.fromEntries(r.rows.map((l) => [l.item, l.repeticao])), texto: JSON.stringify(r.rows) };
 }
-const tudoPassou = (linhas: Record<string, string>, texto: string) => {
-  expect(Object.keys(linhas).length, texto).toBe(TODOS);
+/** `comErro`: etapas que deram erro e foram repetidas. Continuam à vista no resumo, uma linha cada. */
+const tudoPassou = (linhas: Record<string, string>, texto: string, comErro: Etapa[] = []) => {
+  expect(Object.keys(linhas).filter((i) => i.startsWith("etapa.")), texto).toEqual(comErro.map((e) => `etapa.${e}`));
+  expect(Object.keys(linhas).length, texto).toBe(TODOS + comErro.length);
   expect(Object.entries(linhas).filter(([, e]) => e !== "passou"), texto).toEqual([]);
 };
 
@@ -82,7 +84,8 @@ describe("o ensaio inteiro", () => {
         },
       },
     });
-    tudoPassou(linhas, texto);
+    tudoPassou(linhas, texto, ["entrada"]);
+    expect(texto).toContain("esta etapa deu erro e foi repetida até o fim");
     expect(repeticoes["e1.pessoa_certa"]).toBe("rodou 2 vezes, 1 com erro");
     expect(repeticoes["e3.primeira_ligacao"]).toBeNull();
   }, 20_000);
@@ -104,7 +107,13 @@ describe("o ensaio inteiro", () => {
         },
       },
     });
-    tudoPassou(linhas, texto);
+    tudoPassou(linhas, texto, ["fim"]);
+  }, 20_000);
+  it("a etapa final tarde demais também não vale: 'erro', e o item do código não passa", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { fim: (sb) => void (sb.agora += 10 * 60_000) } });
+    expect(linhas["etapa.fim"], texto).toBe("erro");
+    expect(linhas["f1.codigo_guardado_venceu"]).toBe("não rodou");
+    expect(texto).toContain("tarde demais");
   }, 20_000);
   it("nenhum token, senha ou chave aparece no resultado", async () => {
     const { db, texto } = await ensaiar();

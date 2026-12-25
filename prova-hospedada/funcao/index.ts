@@ -301,6 +301,9 @@ class Roteiro {
     if (!situacao.ok) throw new Error(`não consegui ler a situação das proteções (${situacao.status}): ${situacao.texto}`);
     const idadeS = Math.round((this.agora() - guardado.em) / 1000);
     if (idadeS < 360 || situacao.corpo === "voltou_ha_pouco") throw new Error(`cedo demais: a volta foi há ${idadeS} s; esperar 7 minutos e repetir`);
+    // Tarde demais também não: o que o código guardado tem de mostrar é que vence ANTES de a entrada reabrir, e
+    // depois de muito tempo qualquer código está vencido.
+    if (idadeS > 480) throw new Error(`tarde demais: a volta foi há ${idadeS} s, e o limite é 480; repetir a etapa volta e rodar esta entre 6 e 8 minutos depois`);
     // f1: o código guardado na volta tem de estar vencido quando a entrada reabre. Se virar token, a espera é curta.
     const g = await this.trocar(guardado);
     await this.anotar("fim", "f1.codigo_guardado_venceu", g.ok ? "falhou" : /flow[ _]state/i.test(g.texto) ? "passou" : "erro", this.visto(g));

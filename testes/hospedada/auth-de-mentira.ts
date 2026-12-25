@@ -14,7 +14,7 @@ const resposta = (status: number, corpo: unknown) => new Response(corpo === null
 const ir = (para: string) => new Response(null, { status: 302, headers: { location: para } });
 
 export class SupabaseDeMentira {
-  readonly amb: Ambiente = { url: "http://projeto.invalid", publica: "sb_p", secreta: "sb_s", agora: () => this.agora };
+  amb: Ambiente & { dormir?: (ms: number) => Promise<void> } = { url: "http://projeto.invalid", publica: "sb_p", secreta: "sb_s", agora: () => this.agora };
   /** Defeito plantado: o Auth não consegue trocar o código com o provedor quando a pessoa é esta. */
   trocaExternaFalhaPara: string | null = null;
   /** O painel: o dono ligou o gancho do token? */
@@ -23,7 +23,7 @@ export class SupabaseDeMentira {
   vidaDoCodigo = 300_000;
   agora = Date.now();
   provedor: Obj | null = null;
-  private readonly fluxos = new Map<string, { desafio: string; usuario?: string; em: number }>();
+  protected readonly fluxos = new Map<string, { desafio: string; usuario?: string; em: number }>();
   private readonly renovacoes = new Map<string, { sessao: string; usuario: string; metodo: string }>();
 
   constructor(readonly db: PGlite) {}
@@ -43,7 +43,7 @@ export class SupabaseDeMentira {
     }
   };
 
-  private async dados(url: URL, metodo: string, corpo: Obj, cab: Headers, servico: boolean): Promise<Response> {
+  protected async dados(url: URL, metodo: string, corpo: Obj, cab: Headers, servico: boolean): Promise<Response> {
     const alvo = url.pathname.replace("/rest/v1/", "");
     if (alvo.startsWith("rpc/")) {
       if (!servico) return resposta(403, { message: "permission denied" });
@@ -51,23 +51,35 @@ export class SupabaseDeMentira {
       const r = await this.db.query<{ r: unknown }>(`select to_jsonb(public.${alvo.slice(4)}(${nomes.map((n, i) => `${n} => $${i + 1}`).join(",")})) as r`, Object.values(corpo));
       return resposta(200, alvo.endsWith("/identidades_hub") ? r.rows.map((l) => l.r) : r.rows[0]!.r); // a que devolve várias linhas vem como lista
     }
+    const valor = (v: unknown) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v);
     if (metodo === "POST") {
-      const c = Object.keys(corpo);
       const conflito = url.searchParams.get("on_conflict");
-      await this.db.query(
-        `insert into public.${alvo} (${c.join(",")}) values (${c.map((_, i) => `$${i + 1}`).join(",")}) ${conflito ? `on conflict (${conflito}) do update set ${c.map((x) => `${x} = excluded.${x}`).join(",")}` : ""}`,
-        Object.values(corpo).map((v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v)),
-      );
+      for (const linha of (Array.isArray(corpo) ? corpo : [corpo]) as Obj[]) {
+        const c = Object.keys(linha);
+        await this.db.query(
+          `insert into public.${alvo} (${c.join(",")}) values (${c.map((_, i) => `$${i + 1}`).join(",")}) ${conflito ? `on conflict (${conflito}) do update set ${c.map((x) => `${x} = excluded.${x}`).join(",")}` : ""}`,
+          Object.values(linha).map(valor),
+        );
+      }
       return resposta(201, null);
     }
-    const filtros = [...url.searchParams].filter(([k]) => k !== "select");
-    const sql = `select ${url.searchParams.get("select")} from public.${alvo} ${filtros.map(([k, v], i) => `${i ? "and" : "where"} ${k} = '${v.replace("eq.", "")}'`).join(" ")}`;
+    const filtros = [...url.searchParams].filter(([k]) => k !== "select" && k !== "order");
+    const onde = filtros.map(([k, v], i) => `${i ? "and" : "where"} ${k} ${v === "is.null" ? "is null" : `= '${v.replace("eq.", "")}'`}`).join(" ");
+    if (metodo === "PATCH") {
+      await this.db.query(`update public.${alvo} set ${Object.keys(corpo).map((x, i) => `${x} = $${i + 1}`).join(",")} ${onde}`, Object.values(corpo).map(valor));
+      return resposta(204, null);
+    }
+    if (metodo === "DELETE") {
+      await this.db.query(`delete from public.${alvo} ${onde}`);
+      return resposta(204, null);
+    }
+    const sql = `select ${url.searchParams.get("select")} from public.${alvo} ${onde}`;
     if (servico) return resposta(200, (await this.db.query(sql)).rows);
     const r = await como(this.db, "authenticated", dadosDe(cab), sql);
     return r.erro ? resposta(403, { message: r.erro }) : resposta(200, r.linhas);
   }
 
-  private async emitir(usuario: string, metodo: string, sessao: string, nasceuPor: string): Promise<Response> {
+  protected async emitir(usuario: string, metodo: string, sessao: string, nasceuPor: string): Promise<Response> {
     let claims: Obj = { sub: usuario, role: "authenticated", session_id: sessao, amr: [{ method: nasceuPor, timestamp: 1 }] };
     if (this.ganchoLigado) {
       const r = await this.db.query<{ g: { claims?: Obj; error?: { http_code: number; message: string } } }>("select public.gancho_token($1::jsonb) as g", [JSON.stringify({ user_id: usuario, authentication_method: metodo, claims })]);
@@ -81,7 +93,7 @@ export class SupabaseDeMentira {
     return resposta(200, { access_token: falsoJwt(claims), refresh_token: renovacao });
   }
 
-  private async auth(url: URL, metodo: string, corpo: Obj, cab: Headers, servico: boolean): Promise<Response> {
+  protected async auth(url: URL, metodo: string, corpo: Obj, cab: Headers, servico: boolean): Promise<Response> {
     const rota = url.pathname.replace("/auth/v1", "");
     const q = url.searchParams;
     if (rota.startsWith("/admin/") && !servico) return resposta(401, { msg: "sem permissão" });
