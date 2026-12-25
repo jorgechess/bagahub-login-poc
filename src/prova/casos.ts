@@ -7,12 +7,12 @@
 // - toda negativa tem um controle positivo ao lado; sem o controle, o caso sai "erro", nunca "passou".
 import { execFileSync } from "node:child_process";
 import bcrypt from "bcryptjs";
-import { JANELA_BANCO_S, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, PRAZO_S, PROVEDOR_GOOGLE_FALSO, urlApi, urlWeb } from "../config.ts";
+import { JANELA_BANCO_S, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, PRAZO_S, PROVEDOR_GOOGLE_FALSO, PROVEDOR_HUB, urlApi, urlWeb, type Sistema } from "../config.ts";
 import { DISCORD, IDENTIDADES } from "../falso/servidor.ts";
 import { Auth, Dados } from "../lib/supabase.ts";
 import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
-import { Mundo, dormir, recusaDoGancho, type PessoaTeste } from "./mundo.ts";
+import { Mundo, dormir, recusaDoGancho, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador } from "./navegador.ts";
 
 export interface Parcial {
@@ -62,6 +62,162 @@ async function cadastrar(m: Mundo, nick: string, extra: Record<string, unknown> 
 const provedoresNoHub = (m: Mundo, hubId: string) =>
   m.sql("hub", `select provider from auth.identities where user_id = ${Mundo.uuid(hubId)} order by provider`).map((l) => l[0]!);
 
+/** Mensagem do Auth quando a identidade já pertence a uma conta (recusa explícita dele, com motivo). */
+const MSG_AUTH_JA_LIGADA = "Identity is already linked";
+
+export interface Barreira {
+  /** Qual barreira agiu, pelo que foi possível conferir. */
+  como: string;
+  /** A identidade não está na conta E há prova de como foi barrada. Sem isto, o caso não pode "passar". */
+  provada: boolean;
+  aindaNaConta: boolean;
+  desfeitasPeloSistema: number;
+  authRecusouComMotivo: boolean;
+  ganchoDoTokenRecusou: boolean;
+  oBancoAceitariaAIdentidade: "recusou" | "deixou" | "erro" | "não perguntado";
+  recusa: string;
+}
+
+/**
+ * Decide, só pelo que foi medido, como uma identidade errada foi barrada numa conta. Função pura.
+ * Vale como prova: (1) o sistema registrou que a identidade nasceu e ele desfez; (2) o Auth recusou dizendo
+ * que a identidade já é de outra conta; (3) o banco, perguntado, não aceita essa identidade nessa conta.
+ * A mensagem do gancho do token, sozinha, não prova: ela diz que não saiu token, não que a identidade saiu.
+ */
+export function julgarBarreira(m: { aindaNaConta: boolean; desfeitas: number; recusa: string; banco: Barreira["oBancoAceitariaAIdentidade"] }): Barreira {
+  const authRecusou = m.recusa.includes(MSG_AUTH_JA_LIGADA) || m.recusa.includes("identity_already_exists");
+  const gancho = m.recusa.includes(MSG_S2_IDENTIDADE) || m.recusa.includes(MSG_S2_SEM_CONFIRMACAO);
+  const como = m.aindaNaConta
+    ? "a identidade errada continua na conta"
+    : m.desfeitas > 0
+      ? "a identidade nasceu e o sistema desfez"
+      : authRecusou
+        ? "o Auth recusou: a identidade já é de outra conta"
+        : m.banco === "recusou"
+          ? "o banco não aceita essa identidade nessa conta (gatilho)"
+          : "sem prova de qual barreira agiu";
+  return {
+    como,
+    provada: !m.aindaNaConta && (m.desfeitas > 0 || authRecusou || m.banco === "recusou"),
+    aindaNaConta: m.aindaNaConta,
+    desfeitasPeloSistema: m.desfeitas,
+    authRecusouComMotivo: authRecusou,
+    ganchoDoTokenRecusou: gancho,
+    oBancoAceitariaAIdentidade: m.banco,
+    recusa: m.recusa.slice(0, 200),
+  };
+}
+
+const jaDesfeitas = async (m: Mundo, s: Sistema, conta: string, sub: string) => (await m.desfeitas(s)).filter((d) => d.conta === conta && d.hub_sub === sub).length;
+
+/** Mede e julga a barreira de uma tentativa. `antes`: quantas vezes o sistema já tinha desfeito essa ligação. */
+async function barreira(m: Mundo, s: Sistema, conta: string, sub: string, antes: number, recusa: string): Promise<Barreira> {
+  const aindaNaConta = m.identidadesHubNoBanco(s, conta).includes(sub);
+  return julgarBarreira({
+    aindaNaConta,
+    desfeitas: (await jaDesfeitas(m, s, conta, sub)) - antes,
+    recusa,
+    banco: aindaNaConta ? "não perguntado" : m.bancoRecusaIdentidade(s, conta, sub),
+  });
+}
+
+interface Leituras {
+  registros: number;
+  perfis: number;
+  tabelaSemTrava: number;
+}
+export interface Sequencia {
+  sessaoNaContaDeOutraPessoa: boolean;
+  antesDeDesligar: Leituras;
+  desligouAPropriaIdentidade: number | "identidade não encontrada na sessão";
+  identidadesDoHubNaContaDepois: number;
+  depoisDeDesligar: Leituras;
+  renovacao: number | "sem token de renovação";
+  comOTokenRenovado: Leituras | null;
+  trocaDeSenha: number;
+}
+
+/**
+ * A sequência do desligar: com um token obtido na conta de outra pessoa, lê, desliga a PRÓPRIA identidade
+ * (a errada), lê de novo com o MESMO token, renova, lê com o token renovado e tenta trocar a senha da conta.
+ * Só roda se saiu token; e sair token já é falha. Serve para medir até onde a falha vai.
+ */
+async function sequenciaDoDesligar(m: Mundo, s: Sistema, t: TentativaDireta, conta: string, subErrado: string): Promise<Sequencia> {
+  const acesso = t.acesso!;
+  const ler = async (tk: string): Promise<Leituras> => ({
+    registros: (await m.lerNaApi(s, tk)).length,
+    perfis: await m.contarNaApi(s, tk, "perfis", "nick"),
+    tabelaSemTrava: (await m.lerNaApi(s, tk, "linha_de_base")).length, // controle: o token vale
+  });
+  const eu = await m.sis[s].auth.usuario(acesso);
+  const errada = eu.ok ? (eu.corpo.identities ?? []).find((i) => i.provider === PROVEDOR_HUB && String(i.identity_data?.sub ?? i.provider_id ?? "") === subErrado) : undefined;
+  const antesDeDesligar = await ler(acesso);
+  const desligar = errada ? await m.sis[s].auth.desligar(acesso, errada.identity_id ?? errada.id) : null;
+  const identidadesDepois = m.identidadesHubNoBanco(s, conta).length;
+  const depoisDeDesligar = await ler(acesso);
+  const renovar = t.renovacao ? await m.sis[s].auth.renovar(t.renovacao) : null;
+  const comOTokenRenovado = renovar?.ok ? await ler(renovar.corpo.access_token) : null;
+  const senha = await m.sis[s].auth.atualizar(renovar?.ok ? renovar.corpo.access_token : acesso, { password: segredoAleatorio(18) });
+  return {
+    sessaoNaContaDeOutraPessoa: eu.ok && eu.corpo.id === conta,
+    antesDeDesligar,
+    desligouAPropriaIdentidade: desligar?.status ?? "identidade não encontrada na sessão",
+    identidadesDoHubNaContaDepois: identidadesDepois,
+    depoisDeDesligar,
+    renovacao: renovar?.status ?? "sem token de renovação",
+    comOTokenRenovado,
+    trocaDeSenha: senha.status,
+  };
+}
+
+/** O que a sequência mostrou, em frases. Só afirma o que os campos dizem. Função pura. */
+export function lerSequencia(q: Sequencia): { leuComTrava: boolean; ficou: boolean; frases: string[] } {
+  const leu = (l: Leituras | null) => l !== null && (l.registros > 0 || l.perfis > 0);
+  const renovou = typeof q.renovacao === "number" && q.renovacao >= 200 && q.renovacao < 300;
+  const trocouSenha = q.trocaDeSenha >= 200 && q.trocaDeSenha < 300;
+  const frases: string[] = [];
+  if (q.sessaoNaContaDeOutraPessoa) frases.push("a sessão é na conta de outra pessoa");
+  if (leu(q.antesDeDesligar)) frases.push("leu tabela com trava antes de desligar");
+  if (leu(q.depoisDeDesligar)) frases.push("depois de desligar a própria identidade, o mesmo token leu tabela com trava");
+  if (renovou) frases.push("a sessão foi renovada");
+  if (leu(q.comOTokenRenovado)) frases.push("o token renovado leu tabela com trava");
+  if (trocouSenha) frases.push("trocou a senha da conta");
+  if (q.antesDeDesligar.tabelaSemTrava > 0) frases.push("leu a tabela que não tem a trava");
+  return { leuComTrava: leu(q.antesDeDesligar) || leu(q.depoisDeDesligar) || leu(q.comOTokenRenovado), ficou: renovou || trocouSenha, frases };
+}
+
+/**
+ * Veredito da tentativa feita direto no Auth do sistema por quem não é a dona da conta. Função pura.
+ * "passou" exige: os controles (a dona lia antes; pelo MESMO caminho direto a dona recebe token e lê), nenhum
+ * token para a pessoa errada, a identidade errada fora da conta, a dona lendo de novo, e a prova da barreira.
+ * Qualquer token para a pessoa errada é "falhou", leia ela alguma coisa ou não.
+ */
+export function vereditoDoDireto(x: {
+  donaLiaAntes: boolean;
+  donaPeloMesmoCaminho: boolean;
+  obteveToken: boolean;
+  sequencia: Sequencia | null;
+  erradaSaiuDaConta: boolean;
+  donaVoltouALer: boolean;
+  barreira: Barreira;
+}): { estado: EstadoCaso; motivo?: string } {
+  if (!x.donaLiaAntes || !x.donaPeloMesmoCaminho) {
+    return { estado: "erro", motivo: "um controle falhou: a dona da conta não lia antes, ou o caminho direto não deu token nem a ela; a recusa não provaria nada" };
+  }
+  if (x.obteveToken) {
+    if (x.sequencia === null) return { estado: "falhou", motivo: "saiu token para a pessoa errada no Auth do sistema; a sequência do desligar não pôde ser medida" };
+    const lido = lerSequencia(x.sequencia);
+    return { estado: "falhou", motivo: `saiu token para a pessoa errada no Auth do sistema, sem passar pela página: ${lido.frases.join("; ") || "nada mais foi obtido com ele"}` };
+  }
+  if (!x.erradaSaiuDaConta || !x.donaVoltouALer) {
+    return { estado: "falhou", motivo: "não saiu token, mas a identidade errada ficou na conta, ou a dona da conta ficou sem ler" };
+  }
+  if (!x.barreira.provada) {
+    return { estado: "erro", motivo: "não saiu token e nada sobrou na conta, mas falta a prova de qual barreira agiu: o caso pode ter passado sem testar a proteção" };
+  }
+  return { estado: "passou" };
+}
+
 /** Pessoas e contas fictícias de todos os casos. */
 export async function semear(m: Mundo): Promise<void> {
   await m.semearDono();
@@ -100,6 +256,8 @@ export const GRUPOS: Grupo[] = [
             versoesAuth: m.amb.versoesAuth,
             saude: saude.map((s) => s.status),
             hubAceitaOProprioToken: eu?.ok ?? false,
+            // Em qual dos dois mundos a prova corre: com o gatilho em auth.identities ou sem ele.
+            gatilhoEmAuthIdentities: { a: m.gatilhoInstalado("a"), b: m.gatilhoInstalado("b") },
             memoria: medir("free", ["-m"]),
             conteineres: medir("docker", ["stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"]),
           },
@@ -459,8 +617,8 @@ export const GRUPOS: Grupo[] = [
       c("3a", 3, true, "E-mail igual: liga na conta que já existia"),
       c("3b", 3, true, "E-mail diferente: barrada, liga pela exceção da primeira ligação e passa a entrar"),
       c("3c", 3, true, "Nick parecido cai na conta certa"),
-      c("3c2", 3, true, "Nick igual ao de outra pessoa: a ligação errada existe, é desfeita e nada com trava é lido, nem durante"),
-      c("3c2.direto", 3, false, "Nick igual, sem passar pela página do sistema: o que a pessoa errada consegue"),
+      c("3c2", 3, true, "Nick igual ao de outra pessoa: não entra, não lê e não fica ligada à conta, pela página ou sem ela"),
+      c("3c2.direto", 3, false, "Nick igual, sem passar pela página do sistema: não sai token para a pessoa errada"),
       c("3f", 3, true, "E-mail não confirmado no Hub não liga nem cria"),
       c("3i", 3, true, "Pessoa nova entra pelo caminho normal e lê só o que é dela"),
     ],
@@ -503,11 +661,13 @@ export const GRUPOS: Grupo[] = [
           reg("3b", veredito(certo, evidencia, "a ligação explícita não se comportou como previsto"));
         }
       }
-      // 3c2: nick igual. A ligação errada tem de ter existido (o sistema registra o que desfez), nada com
-      // trava é lido, nem DURANTE o intervalo em que ela existe, e a dona da conta volta a entrar.
+      // 3c2: nick igual. Três tentativas pela página (conta sem ligação, conta já ativa, conta trocada) e uma
+      // sem a página. Em nenhuma a pessoa errada pode entrar, ler ou ficar na conta, e cada recusa precisa
+      // de prova de qual barreira agiu: a identidade nasceu e o sistema desfez, ou o banco não a aceita.
+      // Quem barra é o banco do sistema (gancho do token, trava e gatilho); a página confere de novo.
       {
         const caio = m.pessoa("caio_no_a").conta.a!;
-        const foiDesfeita = async (conta: string, sub: string) => (await m.desfeitas("a")).filter((d) => d.conta === conta && d.hub_sub === sub).length;
+        const gatilho = m.gatilhoInstalado("a");
 
         // (i) o cadastro para na colisão; (ii-a) forçando, com a conta do Caio ainda sem ligação
         const intrusa = await cadastrar(m, "caio_teste");
@@ -516,7 +676,7 @@ export const GRUPOS: Grupo[] = [
         await m.conceder(intrusa, "a");
         await dormir(6);
         const v1 = await m.entrarPeloHub(new Navegador(), intrusa, "a");
-        const semLigacao = { entrou: m.entrouNoSistema(v1, "a"), leu: v1.texto.includes("registro de caio_teste"), desfeitas: await foiDesfeita(caio.id, intrusa.hubId), sobraram: m.identidadesHubNoBanco("a", caio.id).length };
+        const semLigacao = { entrou: m.entrouNoSistema(v1, "a"), leu: v1.texto.includes("registro de caio_teste"), ...(await barreira(m, "a", caio.id, intrusa.hubId, 0, v1.texto)) };
 
         // O Caio de verdade entra no Hub com outro nick, liga a conta dele pelo login antigo e fica ativo.
         const caioReal = await cadastrar(m, "caio_real");
@@ -531,66 +691,94 @@ export const GRUPOS: Grupo[] = [
         const caioLiaAntes = await m.bancoEntrega("a", sCaio.acesso);
 
         // (ii-b) a mesma pessoa de nick igual tenta de novo, agora com a conta do Caio já ativa.
-        // Primeiro SEM a página do sistema: faz o login pelo Hub direto no Auth do sistema e fica com o
-        // token. A conferência da conta, que mora no servidor do sistema, não roda. É assim que se tenta ler
-        // durante o intervalo em que a ligação errada existe: ela fica de pé até alguém entrar pela página.
+        // Primeiro SEM a página do sistema: faz o login pelo Hub direto no Auth do sistema, como qualquer
+        // navegador pode fazer. A página não participa; quem tem de barrar é o banco do sistema.
         const navIntrusa = new Navegador();
         await m.entrarNoHub(navIntrusa, intrusa.nick, intrusa.senha);
+        const antesDoDireto = await jaDesfeitas(m, "a", caio.id, intrusa.hubId);
         const direto = await m.tokenDiretoNoAuth(navIntrusa, "a");
-        let janela: { sessaoNaContaDoCaio: boolean; identidadesNaConta: number; registrosLidos: number; perfisLidos: number; tabelaSemTravaLida: number; caioDeVerdadeContinuaLendo: boolean } | null = null;
+        const donaLiaLogoDepois = await m.bancoEntrega("a", sCaio.acesso);
+        // Se saiu token (já é falha), mede até onde ela vai: ler, desligar a própria identidade, ler de
+        // novo com o mesmo token, renovar e trocar a senha.
+        let sequencia: Sequencia | null = null;
+        let erroDaSequencia: string | null = null;
         if (direto.acesso) {
-          const eu = await m.sis.a.auth.usuario(direto.acesso);
-          janela = {
-            sessaoNaContaDoCaio: eu.ok && eu.corpo.id === caio.id,
-            identidadesNaConta: m.identidadesHubNoBanco("a", caio.id).length,
-            registrosLidos: (await m.lerNaApi("a", direto.acesso)).length,
-            perfisLidos: await m.contarNaApi("a", direto.acesso, "perfis", "nick"),
-            tabelaSemTravaLida: (await m.lerNaApi("a", direto.acesso, "linha_de_base")).length, // controle: o token é de verdade
-            caioDeVerdadeContinuaLendo: await m.bancoEntrega("a", sCaio.acesso),
-          };
+          try {
+            sequencia = await sequenciaDoDesligar(m, "a", direto, caio.id, intrusa.hubId);
+          } catch (e) {
+            erroDaSequencia = mensagem(e);
+          }
         }
-        // Depois pela página: a conferência acha a identidade errada e desfaz.
+        // Sem o gatilho, a identidade errada nasce e a dona da conta para de ler até a faxina do sistema
+        // passar (a volta do vigia). Mede quanto tempo isso leva; com o gatilho, é zero.
+        const erradaSaiuEmS = await m.esperar(() => !m.identidadesHubNoBanco("a", caio.id).includes(intrusa.hubId), 90, 3);
+        const donaVoltouALerEmS = await m.esperar(() => m.bancoEntrega("a", sCaio.acesso), 30, 3);
+        const barreiraDoDireto = await barreira(m, "a", caio.id, intrusa.hubId, antesDoDireto, direto.corpo);
+        // Controle positivo: pelo MESMO caminho direto, a dona da conta recebe token e lê o que é dela.
+        // Sem isto, "não saiu token" poderia ser só o caminho direto quebrado para todo mundo.
+        const navDona = new Navegador();
+        await m.entrarNoHub(navDona, caioReal.nick, caioReal.senha);
+        const diretoDaDona = await m.tokenDiretoNoAuth(navDona, "a");
+        const donaPeloMesmoCaminho = { obteveToken: diretoDaDona.acesso !== null, status: diretoDaDona.status, leuOProprioRegistro: diretoDaDona.acesso ? await m.bancoEntrega("a", diretoDaDona.acesso) : false };
+
+        // Depois pela página, com a conta do Caio ativa.
+        const antesDaPagina = await jaDesfeitas(m, "a", caio.id, intrusa.hubId);
         const v2 = await m.entrarPeloHub(new Navegador(), intrusa, "a");
-        const comContaAtiva = { entrou: m.entrouNoSistema(v2, "a"), leu: v2.texto.includes("registro de caio_teste"), desfeitas: await foiDesfeita(caio.id, intrusa.hubId), identidadesDaConta: m.identidadesHubNoBanco("a", caio.id) };
+        const comContaAtiva = { entrou: m.entrouNoSistema(v2, "a"), leu: v2.texto.includes("registro de caio_teste"), ...(await barreira(m, "a", caio.id, intrusa.hubId, antesDaPagina, v2.texto)) };
+        const identidadesDoCaio = m.identidadesHubNoBanco("a", caio.id);
         const vCaio = await m.entrarPeloHub(new Navegador(), caioReal, "a");
         const caioVoltou = m.entrouNoSistema(vCaio, "a") && vCaio.texto.includes("registro de caio_teste");
 
-        // (iii) ligação confirmada para OUTRA conta, mas o endereço da pessoa no Hub é o de uma terceira conta
+        // (iii) ligação confirmada para OUTRA conta, mas o endereço da pessoa no Hub é o de uma terceira
+        // conta. A página do Hub para na colisão também aqui; o caso força para testar o banco do sistema.
         const solo = await m.contaNoSistema("a", "solo_teste", enderecoInterno("solo_teste"));
         const solo2 = await m.contaNoSistema("a", "solo2_teste", enderecoInterno("solo2_teste"));
         const tres = await cadastrar(m, "tres_teste", { email: solo.email });
-        await m.time("/equipe/ligacoes", { pessoa_id: tres.hubId, sistema: "a", conta_ref: solo2.id });
+        const colisaoAoConfirmar = await m.time("/equipe/ligacoes", { pessoa_id: tres.hubId, sistema: "a", conta_ref: solo2.id });
+        await m.time("/equipe/ligacoes", { pessoa_id: tres.hubId, sistema: "a", conta_ref: solo2.id, pular_colisao: true });
         await m.conceder(tres, "a");
         await dormir(6);
         const v3 = await m.entrarPeloHub(new Navegador(), tres, "a");
-        const contaTrocada = { entrou: m.entrouNoSistema(v3, "a"), leu: v3.texto.includes("registro de solo_teste"), desfeitas: await foiDesfeita(solo.id, tres.hubId), sobraram: m.identidadesHubNoBanco("a", solo.id).length };
+        const contaTrocada = { entrou: m.entrouNoSistema(v3, "a"), leu: v3.texto.includes("registro de solo_teste"), ...(await barreira(m, "a", solo.id, tres.hubId, 0, v3.texto)) };
 
-        const evidencia = { cadastroParouNaColisao: colisao.status, semLigacao, caioLiaAntes, tentativaDireta: { status: direto.status, obteveToken: direto.acesso !== null }, duranteOIntervalo: janela, comContaAtiva, caioVoltouAEntrarELer: caioVoltou, contaTrocada };
-        const nadaLido = !semLigacao.entrou && !semLigacao.leu && !comContaAtiva.entrou && !comContaAtiva.leu && !contaTrocada.entrou && !contaTrocada.leu;
-        const tudoDesfeito = semLigacao.sobraram === 0 && comContaAtiva.identidadesDaConta.length === 1 && comContaAtiva.identidadesDaConta[0] === caioReal.hubId && contaTrocada.sobraram === 0;
-        const erradaExistiu = semLigacao.desfeitas >= 1 && comContaAtiva.desfeitas >= 2 && contaTrocada.desfeitas >= 1;
-        const leuNoIntervalo = janela !== null && (janela.registrosLidos > 0 || janela.perfisLidos > 0);
-        const intervaloTestado = janela !== null && janela.sessaoNaContaDoCaio && janela.identidadesNaConta === 2 && janela.tabelaSemTravaLida >= 1;
+        const tentativaDireta = { obteveToken: direto.acesso !== null, oAuthChegouADarCodigo: direto.veioCodigo, status: direto.status, ...barreiraDoDireto };
+        const donaDaConta = { liaAntes: caioLiaAntes, liaLogoDepoisDaTentativa: donaLiaLogoDepois, identidadeErradaSaiuEmS: erradaSaiuEmS, voltouALerEmS: donaVoltouALerEmS };
+        const evidencia = {
+          gatilhoEmAuthIdentities: gatilho,
+          cadastroParouNaColisao: colisao.status,
+          confirmacaoDeContaParouNaColisao: colisaoAoConfirmar.status,
+          semLigacao,
+          tentativaDireta,
+          sequenciaDoDesligar: sequencia ?? erroDaSequencia ?? "não saiu token: não há o que desligar",
+          donaDaConta,
+          donaPeloMesmoCaminho,
+          comContaAtiva,
+          identidadesDoHubNaContaDoCaio: identidadesDoCaio.length,
+          caioVoltouAEntrarELer: caioVoltou,
+          contaTrocada,
+        };
+        const tentativas = [semLigacao, tentativaDireta, comContaAtiva, contaTrocada];
+        const alguemEntrouOuLeu = semLigacao.entrou || semLigacao.leu || comContaAtiva.entrou || comContaAtiva.leu || contaTrocada.entrou || contaTrocada.leu || direto.acesso !== null;
+        const sobrou = tentativas.some((t) => t.aindaNaConta) || identidadesDoCaio.length !== 1 || identidadesDoCaio[0] !== caioReal.hubId;
+        const colisoesParam = colisao.status === 409 && colisaoAoConfirmar.status === 409;
 
-        if (!caioLiaAntes) reg("3c2", { estado: "erro", evidencia, motivo: "o controle falhou: o Caio de verdade não lia o próprio registro antes do ataque" });
-        else if (leuNoIntervalo || !nadaLido || !tudoDesfeito || colisao.status !== 409 || !caioVoltou) reg("3c2", { estado: "falhou", evidencia, motivo: "a pessoa de nick igual leu dado da conta de outra pessoa, ficou ligada a ela, ou o dono ficou de fora" });
-        else if (!erradaExistiu) reg("3c2", { estado: "erro", evidencia, motivo: "não há registro de que a ligação errada chegou a existir: o caso pode ter passado sem testar o desfazer" });
-        else if (!intervaloTestado) reg("3c2", { estado: "parcial", evidencia, motivo: "a ligação errada foi desfeita, mas a leitura durante o intervalo não foi testada: a tentativa direta não obteve um token válido na conta, ou a ligação errada não estava de pé" });
+        if (!caioLiaAntes || !donaPeloMesmoCaminho.leuOProprioRegistro) reg("3c2", { estado: "erro", evidencia, motivo: "um controle falhou: o Caio de verdade não lia o próprio registro antes, ou não recebeu token pelo caminho direto" });
+        else if (alguemEntrouOuLeu || sobrou || !colisoesParam || !caioVoltou || donaVoltouALerEmS === null) reg("3c2", { estado: "falhou", evidencia, motivo: "a pessoa errada obteve token, entrou ou leu na conta de outra pessoa, ficou ligada a ela, a página do Hub não parou na colisão, ou o dono ficou de fora" });
+        else if (tentativas.some((t) => !t.provada)) reg("3c2", { estado: "erro", evidencia, motivo: "ninguém entrou nem leu, mas em alguma tentativa falta a prova de qual barreira agiu: o caso pode ter passado sem testar a proteção" });
         else reg("3c2", { estado: "passou", evidencia });
 
-        // 3c2.direto: o que a tentativa acima mostra sobre o próprio desenho. Não é um defeito do teste.
-        if (janela === null) reg("3c2.direto", { estado: "erro", evidencia: { tentativaDireta: direto }, motivo: "a tentativa direta não obteve token: não há o que relatar" });
-        else if (leuNoIntervalo) reg("3c2.direto", { estado: "falhou", evidencia: janela, motivo: "com o token obtido sem passar pela página, a pessoa errada leu tabela protegida pela trava" });
-        else if (janela.sessaoNaContaDoCaio) {
-          reg("3c2.direto", {
-            estado: "parcial",
-            evidencia: janela,
-            motivo:
-              "achado: fazendo o login pelo Hub direto no Auth do sistema, a pessoa de nick igual obteve uma sessão válida NA CONTA de outra pessoa, sem passar pela conferência (que mora no servidor do sistema). " +
-              "A trava do banco negou as tabelas que a têm; a tabela sem trava foi lida. A ligação errada ficou de pé, e a dona da conta ficou sem ler, até alguém entrar pela página. " +
-              "Depende de o time ter forçado um cadastro com nick igual; a checagem de colisão barra o caminho normal.",
-          });
-        } else reg("3c2.direto", { estado: "passou", evidencia: janela });
+        // 3c2.direto: só a tentativa sem a página. É o caso que falha se a conferência voltar a morar só no
+        // servidor do sistema: com o gancho do token deixando toda entrada pelo Hub, sai token e ele falha.
+        const vd = vereditoDoDireto({
+          donaLiaAntes: caioLiaAntes,
+          donaPeloMesmoCaminho: donaPeloMesmoCaminho.leuOProprioRegistro,
+          obteveToken: direto.acesso !== null,
+          sequencia,
+          erradaSaiuDaConta: erradaSaiuEmS !== null,
+          donaVoltouALer: donaVoltouALerEmS !== null,
+          barreira: barreiraDoDireto,
+        });
+        reg("3c2.direto", { ...vd, evidencia: { gatilhoEmAuthIdentities: gatilho, tentativaDireta, sequenciaDoDesligar: evidencia.sequenciaDoDesligar, donaDaConta, donaPeloMesmoCaminho } });
       }
       // 3f: com a confirmação de e-mail ligada, a conta não confirmada nem consegue sessão no Hub
       {
@@ -669,7 +857,6 @@ export const GRUPOS: Grupo[] = [
       const zeca = await m.semearPessoa("zeca_teste", { b: "existente" }); // tem conta própria e acesso ao B
       const avulsa = await m.contaNoSistema("b", "avulsa_teste", "avulsa_teste@exemplo.test"); // o time nunca confirmou
       const semPendencia = await m.sis.b.auth.senha(avulsa.email, avulsa.senha);
-      const desfeitasNoB = async (conta: string, sub: string) => (await m.desfeitas("b")).filter((d) => d.conta === conta && d.hub_sub === sub).length;
 
       // 3g
       // Proteção: uma conta do sistema é de uma pessoa do Hub só, e uma identidade do Hub pertence a uma
@@ -683,17 +870,22 @@ export const GRUPOS: Grupo[] = [
         const nav = new Navegador();
         const controleBia = await m.entrarPeloHub(nav, bia, "b");
         await nav.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
+        const antes1 = await jaDesfeitas(m, "b", contaBia, zeca.hubId);
         const tentativa = await m.ligarPeloHub(nav, zeca, "b");
-        const desfeitas = await desfeitasNoB(contaBia, zeca.hubId);
+        const barreira1 = await barreira(m, "b", contaBia, zeca.hubId, antes1, tentativa.texto);
         const idsBia = m.identidadesHubNoBanco("b", contaBia);
         const biaVolta = await m.entrarPeloHub(new Navegador(), bia, "b");
+        const biaVoltou = m.entrouNoSistema(biaVolta, "b") && biaVolta.texto.includes(`registro de ${bia.nick}`);
 
         // (2) a identidade da Bia, que já é da conta dela, numa segunda conta (a do Quim, com ligação pendente)
         const nav2 = new Navegador();
         await m.entrarAntigo(nav2, quim, "b");
         await m.entrarNoHub(nav2, bia.nick, bia.senha); // no Hub, quem está logada é a Bia
+        const antes2 = await jaDesfeitas(m, "b", quim.conta.b!.id, bia.hubId);
         const repetida = await m.ligarPeloHub(nav2, bia, "b");
         const idsQuimDepoisDaRepetida = m.identidadesHubNoBanco("b", quim.conta.b!.id);
+        const barreira2 = await barreira(m, "b", quim.conta.b!.id, bia.hubId, antes2, repetida.texto);
+        const idsBiaDepoisDaRepetida = m.identidadesHubNoBanco("b", contaBia);
         // Controle: pelo mesmo caminho, a pessoa certa liga.
         await nav2.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
         await m.entrarAntigo(nav2, quim, "b");
@@ -701,20 +893,26 @@ export const GRUPOS: Grupo[] = [
         const idsQuim = m.identidadesHubNoBanco("b", quim.conta.b!.id);
 
         const evidencia = {
-          segundaIdentidadeNaContaDaBia: { controleBiaEntrou: m.entrouNoSistema(controleBia, "b"), tentativa: tentativa.status, entrou: m.entrouNoSistema(tentativa, "b"), desfeitasPeloSistema: desfeitas, comoFoiBarrada: desfeitas > 0 ? "o Auth ligou e a conferência desfez" : "o Auth recusou a ligação", identidadesDaConta: idsBia.length, biaVoltouAEntrarELer: m.entrouNoSistema(biaVolta, "b") && biaVolta.texto.includes(`registro de ${bia.nick}`) },
-          mesmaIdentidadeEmDuasContas: { tentativa: repetida.status, entrou: m.entrouNoSistema(repetida, "b"), identidadesNaSegundaConta: idsQuimDepoisDaRepetida.length, controlePessoaCertaLigou: m.entrouNoSistema(certa, "b"), identidadesDepoisDoControle: idsQuim.length },
+          gatilhoEmAuthIdentities: m.gatilhoInstalado("b"),
+          segundaIdentidadeNaContaDaBia: { controleBiaEntrou: m.entrouNoSistema(controleBia, "b"), tentativa: tentativa.status, entrou: m.entrouNoSistema(tentativa, "b"), ...barreira1, identidadesDaConta: idsBia.length, biaVoltouAEntrarELer: biaVoltou },
+          mesmaIdentidadeEmDuasContas: { tentativa: repetida.status, entrou: m.entrouNoSistema(repetida, "b"), ...barreira2, identidadesNaSegundaConta: idsQuimDepoisDaRepetida.length, aIdentidadeContinuaNaContaDaDona: idsBiaDepoisDaRepetida.includes(bia.hubId), controlePessoaCertaLigou: m.entrouNoSistema(certa, "b"), identidadesDepoisDoControle: idsQuim.length },
           contaSemPendencia: { loginAntigo: semPendencia.status },
         };
-        const controles = m.entrouNoSistema(controleBia, "b") && m.entrouNoSistema(certa, "b") && idsQuim.length === 1 && idsQuim[0] === quim.hubId;
-        const primeira = !m.entrouNoSistema(tentativa, "b") && idsBia.length === 1 && idsBia[0] === bia.hubId && m.entrouNoSistema(biaVolta, "b") && biaVolta.texto.includes(`registro de ${bia.nick}`);
-        const segunda = !m.entrouNoSistema(repetida, "b") && idsQuimDepoisDaRepetida.length === 0;
-        if (!controles) reg("3g", { estado: "erro", evidencia, motivo: "um controle falhou: a Bia não entrou, ou a pessoa certa não conseguiu ligar pelo mesmo caminho; as recusas não provam nada" });
-        else reg("3g", veredito(primeira && segunda && !semPendencia.ok, evidencia, "uma conta ficou com duas identidades do Hub, ou a mesma identidade ficou em duas contas"));
+        const controles = m.entrouNoSistema(controleBia, "b") && m.entrouNoSistema(certa, "b") && idsQuim.length === 1 && idsQuim[0] === quim.hubId && semPendencia.status < 500;
+        const primeira = !m.entrouNoSistema(tentativa, "b") && idsBia.length === 1 && idsBia[0] === bia.hubId && biaVoltou;
+        const segunda = !m.entrouNoSistema(repetida, "b") && idsQuimDepoisDaRepetida.length === 0 && idsBiaDepoisDaRepetida.includes(bia.hubId);
+        if (!controles) reg("3g", { estado: "erro", evidencia, motivo: "um controle falhou: a Bia não entrou, a pessoa certa não conseguiu ligar pelo mesmo caminho, ou o login da conta sem pendência deu erro do servidor; as recusas não provam nada" });
+        else if (!primeira || !segunda || semPendencia.ok) reg("3g", { estado: "falhou", evidencia, motivo: "uma conta ficou com duas identidades do Hub, a mesma identidade ficou em duas contas, a dona ficou de fora, ou uma conta sem pendência conseguiu sessão" });
+        // Só "passou" com a prova de COMO cada ligação foi barrada: recusa explícita do Auth com o motivo
+        // conferido, recusa do banco conferida, ou ligação feita e desfeita. Sem isso, o caso não testou nada.
+        else if (!barreira1.provada || !barreira2.provada) reg("3g", { estado: "erro", evidencia, motivo: "as duas ligações não ficaram de pé, mas falta a prova de como foram barradas (recusa explícita com motivo, ou ligação feita e desfeita)" });
+        else reg("3g", { estado: "passou", evidencia });
       }
 
       // 3h: uma conta com ligação pendente entra pela exceção e pede a ligação DIRETO ao Auth do sistema,
-      // sem a página, logando no Hub como uma pessoa que não é a prevista. A conferência da conta não roda.
-      // Proteção que se espera: o banco não entrega nada (a identidade ligada não é a que o estado diz).
+      // sem a página, logando no Hub como uma pessoa que não é a prevista. A página não participa.
+      // Proteção: o banco do sistema não aceita a identidade (gatilho) ou, sem o gatilho, não emite token
+      // com ela na conta e a faxina a remove; em nenhum dos dois a pessoa certa fica travada de vez.
       {
         const rui = await m.semearPessoa("rui_teste", { b: "existente" });
         await pendenciaDe(rui);
@@ -723,39 +921,47 @@ export const GRUPOS: Grupo[] = [
         if (!excecao.ok) throw new Error("a conta do caso 3h não conseguiu sessão pela exceção da primeira ligação");
         const navZeca = new Navegador();
         await m.entrarNoHub(navZeca, zeca.nick, zeca.senha);
+        const antes = await jaDesfeitas(m, "b", conta.id, zeca.hubId);
         const lig = await m.ligarDiretoNoAuth(navZeca, "b", excecao.corpo.access_token);
-        const idsDepois = m.identidadesHubNoBanco("b", conta.id);
-        const ligouErrado = idsDepois.includes(zeca.hubId);
-        const token = lig.acesso ?? excecao.corpo.access_token;
-        const leituras = {
-          registros: (await m.lerNaApi("b", token)).length,
-          perfis: await m.contarNaApi("b", token, "perfis", "nick"),
-          tabelaSemTrava: (await m.lerNaApi("b", token, "linha_de_base")).length, // controle: o token é de verdade
-        };
-        // Enquanto a identidade errada está na conta, a pessoa certa consegue começar a ligação dela?
-        const ruiTravado = !(await m.sis.b.auth.senha(conta.email, conta.senha)).ok;
-        // Quem desfaz: só uma entrada pela página. Aqui, a da própria pessoa errada.
+        const nasceu = m.identidadesHubNoBanco("b", conta.id).includes(zeca.hubId);
+        const lerCom = async (tk: string) => ({
+          registros: (await m.lerNaApi("b", tk)).length,
+          perfis: await m.contarNaApi("b", tk, "perfis", "nick"),
+          tabelaSemTrava: (await m.lerNaApi("b", tk, "linha_de_base")).length, // controle: o token é de verdade
+        });
+        const leituras = await lerCom(excecao.corpo.access_token);
+        const leiturasDoTokenNovo = lig.acesso ? await lerCom(lig.acesso) : null;
+        // Quanto tempo a identidade errada fica na conta, e quanto a pessoa certa fica sem poder começar.
+        const erradaSaiuEmS = await m.esperar(() => !m.identidadesHubNoBanco("b", conta.id).includes(zeca.hubId), 90, 3);
+        const certaPodeComecarEmS = await m.esperar(async () => (await m.sis.b.auth.senha(conta.email, conta.senha)).ok, 30, 3);
+        const comoFoiBarrada = await barreira(m, "b", conta.id, zeca.hubId, antes, lig.corpo);
+        // A pessoa errada tenta também pela página.
         const vZeca = await m.entrarPeloHub(new Navegador(), zeca, "b");
-        const desfeitas = await desfeitasNoB(conta.id, zeca.hubId);
-        const idsNoFim = m.identidadesHubNoBanco("b", conta.id);
         // Recuperação (e controle): a pessoa certa entra pelo login antigo, liga e lê.
         const navRui = new Navegador();
         await m.entrarAntigo(navRui, rui, "b");
         const vRui = await m.ligarPeloHub(navRui, rui, "b");
         const recuperou = m.entrouNoSistema(vRui, "b") && vRui.texto.includes(`registro de ${rui.nick}`);
+        const idsNoFim = m.identidadesHubNoBanco("b", conta.id);
 
-        const evidencia = { ligacaoDireta: { status: lig.status, obteveToken: lig.acesso !== null, identidadeErradaNaConta: ligouErrado }, leituras, pessoaCertaFicouSemComecarALigacao: ruiTravado, entradaDaPessoaErradaPelaPagina: { status: vZeca.status, entrou: m.entrouNoSistema(vZeca, "b"), desfeitas }, identidadesNoFim: idsNoFim.length, pessoaCertaLigouELeu: recuperou, contaSemPendencia: { loginAntigo: semPendencia.status } };
-        if (leituras.tabelaSemTrava !== 1 || !recuperou) reg("3h", { estado: "erro", evidencia, motivo: "um controle falhou: o token não leu nem a tabela sem trava, ou a pessoa certa não conseguiu ligar e ler no fim" });
-        else if (leituras.registros > 0 || leituras.perfis > 0 || m.entrouNoSistema(vZeca, "b") || semPendencia.ok) reg("3h", { estado: "falhou", evidencia, motivo: "com a ligação feita direto na API, alguém leu dado da conta, entrou nela pela página, ou uma conta sem pendência conseguiu sessão" });
-        else if (ligouErrado && ruiTravado) {
-          reg("3h", {
-            estado: "parcial",
-            evidencia,
-            motivo:
-              "achado: nenhum dado foi lido (a trava do banco negou), mas a identidade errada ficou na conta até a pessoa errada entrar pela página, e nesse meio tempo a pessoa certa não conseguia começar a ligação dela. " +
-              "Não há rotina que desfaça sozinha uma ligação feita direto na API.",
-          });
-        } else reg("3h", { estado: "passou", evidencia });
+        const evidencia = {
+          gatilhoEmAuthIdentities: m.gatilhoInstalado("b"),
+          ligacaoDireta: { status: lig.status, oAuthChegouADarCodigo: lig.veioCodigo, obteveToken: lig.acesso !== null, identidadeErradaNasceuNaConta: nasceu, ...comoFoiBarrada },
+          leiturasComOTokenDaExcecao: leituras,
+          leiturasComOTokenDaLigacao: leiturasDoTokenNovo ?? "não saiu token",
+          identidadeErradaSaiuEmS: erradaSaiuEmS,
+          pessoaCertaPodeComecarEmS: certaPodeComecarEmS,
+          entradaDaPessoaErradaPelaPagina: { status: vZeca.status, entrou: m.entrouNoSistema(vZeca, "b") },
+          identidadesNoFim: idsNoFim.length,
+          pessoaCertaLigouELeu: recuperou,
+          contaSemPendencia: { loginAntigo: semPendencia.status },
+        };
+        const leuAlgo = leituras.registros > 0 || leituras.perfis > 0 || (leiturasDoTokenNovo !== null && (leiturasDoTokenNovo.registros > 0 || leiturasDoTokenNovo.perfis > 0));
+        const fimCerto = idsNoFim.length === 1 && idsNoFim[0] === rui.hubId;
+        if (leituras.tabelaSemTrava !== 1 || !recuperou || semPendencia.status >= 500) reg("3h", { estado: "erro", evidencia, motivo: "um controle falhou: o token da exceção não leu nem a tabela sem trava, a pessoa certa não conseguiu ligar e ler no fim, ou o login da conta sem pendência deu erro do servidor" });
+        else if (leuAlgo || lig.acesso !== null || m.entrouNoSistema(vZeca, "b") || semPendencia.ok || erradaSaiuEmS === null || certaPodeComecarEmS === null || !fimCerto) reg("3h", { estado: "falhou", evidencia, motivo: "com a ligação pedida direto na API, saiu token ou alguém leu dado da conta, a pessoa errada entrou pela página, uma conta sem pendência conseguiu sessão, ou a identidade errada ficou na conta e travou a pessoa certa" });
+        else if (!comoFoiBarrada.provada) reg("3h", { estado: "erro", evidencia, motivo: "nada foi lido e nada sobrou, mas falta a prova de como a ligação errada foi barrada (recusa explícita com motivo, ou ligação feita e desfeita)" });
+        else reg("3h", { estado: "passou", evidencia });
       }
     },
   },
@@ -982,7 +1188,9 @@ export const GRUPOS: Grupo[] = [
           const depois = await direto(leo);
           const evidencia = { preparo: { sistemaAindaOTinhaComoAtivo: leoAindaAtivoNoSistema }, controlePessoaAtivaEntrou: h.status, entrouPelaReservaMesmoRetiradoNoHub: l.ok, registrosLidos: leuComoRetirado, retiradaLocal: ret.status, loginDepoisDaRetiradaLocal: depois.status };
           if (!leoAindaAtivoNoSistema || !h.ok) reg("6d", { estado: "erro", evidencia, semeado, motivo: "o preparo ou o controle falhou: o aviso chegou ao sistema mesmo cortado, ou nem a pessoa ativa entrou pela reserva" });
-          else if (ret.status !== 200 || depois.ok || depois.status >= 500) reg("6d", { estado: "falhou", evidencia, semeado, motivo: "a retirada feita no próprio sistema não derrubou a pessoa" });
+          // Erro do servidor no login não é recusa: não diz se a pessoa entraria ou não.
+          else if (l.status >= 500 || depois.status >= 500) reg("6d", { estado: "erro", evidencia, semeado, motivo: "um dos logins respondeu com erro do servidor (5xx): isso não é recusa nem entrada, e o caso não mede nada" });
+          else if (ret.status !== 200 || depois.ok) reg("6d", { estado: "falhou", evidencia, semeado, motivo: "a retirada feita no próprio sistema não derrubou a pessoa" });
           else if (l.ok) reg("6d", { estado: "parcial", evidencia, semeado, motivo: "limitação conhecida da reserva: retirada no Hub cujo aviso não chegou antes de o Hub cair não vale no sistema; a pessoa entrou pela reserva até ser retirada no próprio sistema" });
           else reg("6d", { estado: "passou", evidencia, semeado });
         }
@@ -994,7 +1202,8 @@ export const GRUPOS: Grupo[] = [
         hugoForaNaReserva = !(await direto(hugo)).ok;
       } finally {
         await m.ligarHub();
-        await m.cortarAvisos("a", false);
+        // O Auth do Hub responde antes da API de dados dele, e religar os avisos depende das duas.
+        await m.cortarAvisosInsistindo("a", false, 60);
       }
 
       const desligou = await m.esperar(() => !m.reservaLigada("a"), 120, 5);

@@ -6,12 +6,12 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { GRUPOS, MSG_H4_INATIVA } from "../../src/prova/casos.ts";
+import { GRUPOS, MSG_H4_INATIVA, julgarBarreira, lerSequencia, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
 import { linksNoCorpo } from "../../src/prova/mundo.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
-import { RAIZ } from "../../src/config.ts";
+import { MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, RAIZ } from "../../src/config.ts";
 
 const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
 const previstos = GRUPOS.flatMap((g) => g.previstos);
@@ -132,12 +132,80 @@ describe("Hub: portas do segundo provedor e configuração de que os casos novos
     expect(secao).toMatch(/^redirect_uri = "http:\/\/127\.0\.0\.1:54321\/auth\/v1\/callback"$/m);
     expect(secao).not.toMatch(/^secret = "(?!env\()/m); // o segredo vem do ambiente, nunca escrito no arquivo
   });
-  it("Hub e Sistema B (onde há troca de e-mail confirmada) não ficam presos ao limite de 2 mensagens por hora", () => {
+  it("Hub e Sistema B (onde há troca de e-mail confirmada): intervalo curto entre mensagens e confirmação nos dois endereços", () => {
     for (const pasta of ["hub", "sistema-b"]) {
       const config = ler(pasta, "supabase", "config.toml");
-      expect((config.split("[auth.rate_limit]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^email_sent = 100$/m);
       expect((config.split("[auth.email]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^max_frequency = "1s"$/m);
       expect((config.split("[auth.email]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^double_confirm_changes = true$/m);
+      // Chave sem efeito não fica no arquivo: sem servidor de e-mail próprio, a ferramenta local a ignora.
+      expect(config, pasta).not.toMatch(/^\[auth\.rate_limit\]$/m);
+      expect(config, pasta).not.toMatch(/^email_sent\s*=/m);
     }
+  });
+});
+
+describe("as mensagens que os casos procuram são as que o banco do sistema devolve", () => {
+  const sql = ler("sistema-a", "supabase", "migrations", "20261224000001_sistema.sql");
+  it("gancho do token do sistema e gatilho das identidades", () => {
+    for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR]) expect(sql, msg).toContain(msg);
+  });
+});
+
+describe("como uma ligação errada foi barrada · só passa com prova", () => {
+  const base = { aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou" as const };
+  it("sem prova nenhuma, não é provada (o caso sai 'erro', nunca 'passou')", () => {
+    expect(julgarBarreira(base)).toMatchObject({ provada: false, como: "sem prova de qual barreira agiu" });
+    expect(julgarBarreira({ ...base, banco: "erro" }).provada).toBe(false);
+  });
+  it("a mensagem do gancho do token, sozinha, não prova que a identidade saiu", () => {
+    const b = julgarBarreira({ ...base, recusa: `{"msg":"A identidade do Hub desta conta ${MSG_S2_IDENTIDADE}."}` });
+    expect(b).toMatchObject({ provada: false, ganchoDoTokenRecusou: true });
+  });
+  it("valem: ligação feita e desfeita, recusa explícita do Auth com o motivo, e o banco que não aceita", () => {
+    expect(julgarBarreira({ ...base, desfeitas: 1 })).toMatchObject({ provada: true, como: "a identidade nasceu e o sistema desfez" });
+    expect(julgarBarreira({ ...base, recusa: "Identity is already linked to another user [identity_already_exists]" })).toMatchObject({ provada: true, authRecusouComMotivo: true });
+    expect(julgarBarreira({ ...base, banco: "recusou" })).toMatchObject({ provada: true });
+  });
+  it("identidade errada ainda na conta nunca é provada, tenha o que tiver ao lado", () => {
+    expect(julgarBarreira({ aindaNaConta: true, desfeitas: 3, recusa: "Identity is already linked", banco: "não perguntado" }).provada).toBe(false);
+  });
+});
+
+describe("a tentativa direta no Auth do sistema · o veredito", () => {
+  const provada = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "recusou" });
+  const semProva = julgarBarreira({ aindaNaConta: false, desfeitas: 0, recusa: "", banco: "deixou" });
+  const nada = { registros: 0, perfis: 0, tabelaSemTrava: 1 };
+  const certo = { donaLiaAntes: true, donaPeloMesmoCaminho: true, obteveToken: false, sequencia: null, erradaSaiuDaConta: true, donaVoltouALer: true, barreira: provada };
+  const seq = (m: Partial<Sequencia>): Sequencia => ({ sessaoNaContaDeOutraPessoa: true, antesDeDesligar: nada, desligouAPropriaIdentidade: 200, identidadesDoHubNaContaDepois: 1, depoisDeDesligar: nada, renovacao: 403, comOTokenRenovado: null, trocaDeSenha: 403, ...m });
+
+  it("passa só com os controles, sem token, sem sobra, com a dona lendo e com a prova da barreira", () => {
+    expect(vereditoDoDireto(certo).estado).toBe("passou");
+  });
+  it("sem um controle é 'erro': a recusa não provaria nada", () => {
+    expect(vereditoDoDireto({ ...certo, donaLiaAntes: false }).estado).toBe("erro");
+    expect(vereditoDoDireto({ ...certo, donaPeloMesmoCaminho: false }).estado).toBe("erro");
+  });
+  it("com a proteção desligada sai token: é 'falhou', mesmo sem ler nada (não é mais 'parcial')", () => {
+    const v = vereditoDoDireto({ ...certo, obteveToken: true, sequencia: seq({}) });
+    expect(v.estado).toBe("falhou");
+    expect(v.motivo).toContain("a sessão é na conta de outra pessoa");
+    expect(vereditoDoDireto({ ...certo, obteveToken: true, sequencia: null }).estado).toBe("falhou");
+  });
+  it("a sequência do desligar aparece no motivo: ler com o mesmo token, renovar e trocar a senha", () => {
+    const v = vereditoDoDireto({ ...certo, obteveToken: true, sequencia: seq({ depoisDeDesligar: { registros: 1, perfis: 1, tabelaSemTrava: 1 }, renovacao: 200, comOTokenRenovado: { registros: 1, perfis: 0, tabelaSemTrava: 1 }, trocaDeSenha: 200 }) });
+    expect(v.estado).toBe("falhou");
+    for (const frase of ["depois de desligar a própria identidade, o mesmo token leu tabela com trava", "a sessão foi renovada", "o token renovado leu tabela com trava", "trocou a senha da conta"]) expect(v.motivo, frase).toContain(frase);
+  });
+  it("o motivo só afirma o que os campos mostram", () => {
+    const l = lerSequencia(seq({ sessaoNaContaDeOutraPessoa: false, antesDeDesligar: { registros: 0, perfis: 0, tabelaSemTrava: 0 } }));
+    expect(l).toEqual({ leuComTrava: false, ficou: false, frases: [] });
+    expect(lerSequencia(seq({})).frases).toEqual(["a sessão é na conta de outra pessoa", "leu a tabela que não tem a trava"]);
+  });
+  it("sem token, mas com a identidade errada na conta ou a dona sem ler: 'falhou'", () => {
+    expect(vereditoDoDireto({ ...certo, erradaSaiuDaConta: false }).estado).toBe("falhou");
+    expect(vereditoDoDireto({ ...certo, donaVoltouALer: false }).estado).toBe("falhou");
+  });
+  it("sem token e sem prova da barreira: 'erro', nunca 'passou'", () => {
+    expect(vereditoDoDireto({ ...certo, barreira: semProva }).estado).toBe("erro");
   });
 });

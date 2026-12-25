@@ -1,7 +1,7 @@
 // O "mundo" dos testes de integração: clientes, pessoas fictícias e os gestos que os casos repetem.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { HOST_INTERNO, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
+import { HOST_INTERNO, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
 import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
 import { enderecoInterno, novoPkce, segredoAleatorio } from "../lib/regras.ts";
 import { Navegador, type Visita } from "./navegador.ts";
@@ -146,6 +146,14 @@ export class Mundo {
         if (l.status !== 201) throw new Error(`ligação a_criar de ${nick} em ${s} falhou: ${JSON.stringify(l.corpo)}`);
       }
       if (!opcoes.semAcesso?.includes(s)) await this.conceder(p, s);
+      // O sistema só deixa entrar pelo Hub depois de saber, pelo aviso, qual pessoa o time confirmou para a
+      // conta. Sem esperar isso aqui, um caso que entra logo em seguida mediria a corrida, não a regra.
+      if (modo === "existente") {
+        const conta = p.conta[s]!.id;
+        if ((await this.esperar(() => this.sql(s, `select public.hub_sub_esperado(${Mundo.uuid(conta)})`)[0]?.[0] === p.hubId, 30, 1)) === null) {
+          throw new Error(`o aviso da ligação de ${nick} não chegou ao sistema ${s} em 30 s`);
+        }
+      }
     }
     return p;
   }
@@ -162,6 +170,24 @@ export class Mundo {
   async cortarAvisos(s: Sistema, cortado: boolean): Promise<void> {
     const r = await this.time<Record<string, boolean>>("/__teste/caminho", { sistema: s, cortado });
     if (r.status !== 200 || r.corpo[s] !== cortado) throw new Error(`não consegui ${cortado ? "cortar" : "religar"} os avisos para ${s} (${r.status})`);
+  }
+  /**
+   * O mesmo, insistindo por alguns segundos. Para logo depois de o Hub voltar: o Auth dele responde antes
+   * da API de dados, e a rota do time depende das duas. Se não der no prazo, o erro é o da última tentativa.
+   */
+  async cortarAvisosInsistindo(s: Sistema, cortado: boolean, limiteS = 60): Promise<number> {
+    let ultimo: unknown = null;
+    const em = await this.esperar(async () => {
+      try {
+        await this.cortarAvisos(s, cortado);
+        return true;
+      } catch (e) {
+        ultimo = e;
+        return false;
+      }
+    }, limiteS, 3);
+    if (em === null) throw ultimo instanceof Error ? ultimo : new Error(`não consegui mudar os avisos para ${s} em ${limiteS} s`);
+    return em;
   }
   /** Corta ou religa o caminho do sistema até o Hub (teste 6f). */
   async cortarCaminhoDoSistema(s: Sistema, cortado: boolean): Promise<void> {
@@ -368,27 +394,68 @@ export class Mundo {
    * código e o troca por token. O servidor do sistema, onde mora a conferência da conta, não participa.
    * `nav` precisa já ter sessão no Hub.
    */
-  async tokenDiretoNoAuth(nav: Navegador, s: Sistema): Promise<{ acesso: string | null; status: number; fim: string }> {
+  async tokenDiretoNoAuth(nav: Navegador, s: Sistema): Promise<TentativaDireta> {
     const pkce = novoPkce();
     const volta = `${urlWeb(s)}/auth/retorno`;
     const v = await nav.ir(this.sis[s].auth.urlProvedor(PROVEDOR_HUB, volta, pkce.desafio), { pararEm: (d) => d.startsWith(volta) });
-    const codigo = v.destino ? new URL(v.destino).searchParams.get("code") : null;
-    if (!codigo) return { acesso: null, status: v.status, fim: (v.destino ?? v.url).split("?")[0]! };
-    const t = await this.sis[s].auth.trocarCodigo(codigo, pkce.verificador);
-    return { acesso: t.ok ? t.corpo.access_token : null, status: t.status, fim: volta };
+    return this.fecharTentativa(s, v, volta, pkce.verificador);
   }
 
   /** O mesmo para ligar uma identidade: com um token do sistema em mãos, pede a ligação direto ao Auth. */
-  async ligarDiretoNoAuth(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<{ acesso: string | null; status: number; fim: string }> {
+  async ligarDiretoNoAuth(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<TentativaDireta> {
     const pkce = novoPkce();
     const volta = `${urlWeb(s)}/auth/retorno`;
     const pedido = await this.sis[s].auth.urlLigar(acessoDoSistema, PROVEDOR_HUB, volta, pkce.desafio);
-    if (!pedido.ok || !pedido.corpo.url) return { acesso: null, status: pedido.status, fim: "o Auth não devolveu o endereço da ligação" };
+    if (!pedido.ok || !pedido.corpo.url) return { acesso: null, renovacao: null, veioCodigo: false, status: pedido.status, corpo: JSON.stringify(pedido.corpo).slice(0, 300), fim: "o Auth não devolveu o endereço da ligação" };
     const v = await nav.ir(pedido.corpo.url, { pararEm: (d) => d.startsWith(volta) });
-    const codigo = v.destino ? new URL(v.destino).searchParams.get("code") : null;
-    if (!codigo) return { acesso: null, status: v.status, fim: (v.destino ?? v.url).split("?")[0]! };
-    const t = await this.sis[s].auth.trocarCodigo(codigo, pkce.verificador);
-    return { acesso: t.ok ? t.corpo.access_token : null, status: t.status, fim: volta };
+    return this.fecharTentativa(s, v, volta, pkce.verificador);
+  }
+
+  /** Fim comum das duas tentativas diretas: se veio código, troca por token; guarda o que o Auth respondeu. */
+  private async fecharTentativa(s: Sistema, v: Visita, volta: string, verificador: string): Promise<TentativaDireta> {
+    const destino = v.destino ? new URL(v.destino) : null;
+    const codigo = destino?.searchParams.get("code") ?? null;
+    if (!codigo) {
+      const recusa = destino ? `${destino.searchParams.get("error_code") ?? destino.searchParams.get("error") ?? ""}: ${destino.searchParams.get("error_description") ?? ""}` : v.texto.slice(0, 300);
+      return { acesso: null, renovacao: null, veioCodigo: false, status: v.status, corpo: recusa, fim: (v.destino ?? v.url).split("?")[0]! };
+    }
+    const t = await this.sis[s].auth.trocarCodigo(codigo, verificador);
+    return {
+      acesso: t.ok ? t.corpo.access_token : null,
+      renovacao: t.ok ? (t.corpo.refresh_token ?? null) : null,
+      veioCodigo: true,
+      status: t.status,
+      corpo: t.ok ? "" : JSON.stringify(t.corpo).slice(0, 300),
+      fim: volta,
+    };
+  }
+
+  /** O banco do sistema registrou que instalou o gatilho em auth.identities? (hub_instalacao) */
+  gatilhoInstalado(s: Sistema): { instalado: boolean; detalhe: string | null } {
+    const l = this.sql(s, "select instalado, coalesce(detalhe, '') from public.hub_instalacao where item = 'gatilho_identidades'")[0];
+    if (!l) throw new Error(`o banco do sistema ${s} não registrou a instalação do gatilho das identidades`);
+    return { instalado: l[0] === "t", detalhe: l[1] ? l[1] : null };
+  }
+
+  /**
+   * Pergunta ao banco do sistema, sem deixar rastro (a transação é desfeita): você aceitaria esta identidade
+   * do Hub nesta conta? "recusou" exige a mensagem do gatilho. Erro de outro tipo é "erro", nunca recusa.
+   */
+  bancoRecusaIdentidade(s: Sistema, conta: string, sub: string): "recusou" | "deixou" | "erro" {
+    const dados = JSON.stringify({ sub, email_verified: true });
+    try {
+      this.sql(
+        s,
+        `begin;
+         insert into auth.identities (provider_id, user_id, provider, identity_data, created_at, updated_at)
+           values (${Mundo.uuid(sub)}, ${Mundo.uuid(conta)}, ${Mundo.lit(PROVEDOR_HUB)}, ${Mundo.lit(dados)}::jsonb, now(), now());
+         rollback;`,
+      );
+      return "deixou";
+    } catch (e) {
+      const saida = `${(e as { stderr?: unknown }).stderr ?? ""} ${e instanceof Error ? e.message : String(e)}`;
+      return saida.includes(MSG_GATILHO_IDENTIDADE) ? "recusou" : "erro";
+    }
   }
 
   /** Quantas linhas um token lê de uma tabela qualquer do sistema. Só 200 é resposta; outro status é erro. */
@@ -462,6 +529,17 @@ export class Mundo {
     const voltou = await this.esperar(async () => (await this.hub.auth.saude().catch(() => ({ ok: false }))).ok, 120, 3);
     if (voltou === null) throw new Error("o Hub não voltou em 120 s");
   }
+}
+
+/** O que uma tentativa feita direto no Auth do sistema devolveu. `corpo`: a recusa, quando não saiu token. */
+export interface TentativaDireta {
+  acesso: string | null;
+  renovacao: string | null;
+  /** O Auth chegou a devolver um código (a recusa, se houve, foi na troca do código, onde roda o gancho). */
+  veioCodigo: boolean;
+  status: number;
+  corpo: string;
+  fim: string;
 }
 
 export interface LinkDeConfirmacao {

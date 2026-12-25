@@ -48,11 +48,9 @@ enable_signup = true
 enable_confirmations = true
 double_confirm_changes = true
 # O caso 3e pede trocas de e-mail seguidas e vai até a confirmação (caixa de teste local).
+# Só o intervalo mínimo entre mensagens precisa mudar. O limite de mensagens por hora não entra aqui:
+# sem servidor de e-mail próprio, a ferramenta local fixa esse limite bem alto e ignora auth.rate_limit.
 max_frequency = "1s"
-
-[auth.rate_limit]
-# O padrão local é de 2 mensagens por hora; cada troca de e-mail manda 2 (endereço antigo e novo).
-email_sent = 100
 
 [auth.hook.custom_access_token]
 enabled = true

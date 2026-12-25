@@ -85,7 +85,16 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
 | 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e |
 
-**Última execução completa** (antes dos casos acrescentados): perguntas 1, 2 e 5 "sim"; 3 "parcial e provisório"; 4 "provisório"; 6 "parcial e provisório". Foram 28 casos aprovados, 3 parciais (3c2, 3f e 6f) e 7 ainda não montados. Os sete estão montados agora e **ainda não rodaram contra os três Supabase**.
+**Última execução completa** (antes dos casos acrescentados e da mudança abaixo): perguntas 1, 2 e 5 "sim"; 3 "parcial e provisório"; 4 "provisório"; 6 "parcial e provisório". Foram 28 casos aprovados, 3 parciais (3c2, 3f e 6f) e 7 ainda não montados. Os sete estão montados agora e **ainda não rodaram contra os três Supabase**. A regra nova do banco do sistema também **nunca rodou contra o Auth de verdade**: até a próxima execução, o que se sabe dela vem só dos testes em memória.
+
+### Onde mora a conferência da conta
+
+Qualquer pessoa pode falar direto com o Auth de um sistema e com a API de dados dele, sem passar pela página. Por isso quem decide é o banco do sistema, e a página só confere de novo:
+
+- **O gancho do token do sistema** só emite e só renova quando a conta tem uma única identidade do Hub e ela é a que o time confirmou. Se o sistema ainda não recebeu a confirmação, nega. O token sai com a marca da pessoa.
+- **A trava do banco** só entrega dado quando a marca do token é a pessoa que o estado da conta diz. Vale para as tabelas que têm a trava; a tabela de controle `linha_de_base` não tem, de propósito, e continua legível por qualquer token válido da conta.
+- **Um gatilho em `auth.identities`** não deixa a identidade errada nascer, não deixa a pessoa desligar sozinha a identidade certa, e encerra as sessões quando uma identidade do Hub sai ou muda. É um cinto a mais: se o banco não deixar criar o gatilho, a migração segue e registra isso em `hub_instalacao`, e a execução mostra em qual dos dois mundos correu (caso 0.1).
+- **Uma faxina**, chamada pelo servidor do sistema a cada volta do vigia e quando uma entrada é recusada, tira identidade do Hub fora do previsto. Não protege dado; devolve a conta ao dono. Sem o gatilho, enquanto ela não passa (até uns 30 segundos), o dono da conta fica sem entrar e sem ler.
 
 ### Casos acrescentados depois dessa execução
 
@@ -93,9 +102,10 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 |---|---|---|
 | 3d (refeito) | Logada no Hub, a pessoa troca o próprio e-mail para o endereço de outra conta e **confirma** a troca pelos dois links da caixa de teste. O e-mail não pode mudar no banco | Outra pessoa, pelo mesmo caminho, troca para um endereço que o time autorizou, e a troca se completa |
 | 3e | O mesmo num sistema: troca para um endereço do domínio interno, confirmada, com a sessão da primeira ligação e com a sessão que entrou pelo Hub | Troca para um endereço comum, pelo mesmo caminho, que se completa |
-| 3g | Liga a identidade de outra pessoa do Hub numa conta já ligada; e tenta pôr a mesma identidade numa segunda conta | A dona da conta entra antes e depois; a pessoa certa liga a segunda conta pelo mesmo caminho |
-| 3h | Com a sessão da primeira ligação, pede a ligação direto na API do Auth, logando no Hub como a pessoa errada. A conferência do servidor não roda | O token lê a tabela sem trava; no fim a pessoa certa liga e lê |
-| 3c2 (completado) e 3c2.direto | A pessoa de nick igual faz o login pelo Hub direto no Auth do sistema, fica com o token e tenta ler **enquanto a ligação errada existe** | O mesmo token lê a tabela sem trava; a dona da conta lia antes e volta a ler depois |
+| 3g | Liga a identidade de outra pessoa do Hub numa conta já ligada; e tenta pôr a mesma identidade numa segunda conta. Só passa com a prova de como cada ligação foi barrada | A dona da conta entra antes e depois; a pessoa certa liga a segunda conta pelo mesmo caminho |
+| 3h | Com a sessão da primeira ligação, pede a ligação direto na API do Auth, logando no Hub como a pessoa errada. A página não participa. Não pode sair token, nada pode ser lido, e a identidade errada não pode travar a pessoa certa | O token da primeira ligação lê a tabela sem trava; no fim a pessoa certa liga e lê |
+| 3c2 (refeito) | A pessoa de nick igual tenta três vezes pela página (conta sem ligação, conta ativa, conta trocada) e uma vez sem ela. Não entra, não lê e não fica ligada; cada recusa precisa de prova | O dono lia antes, recebe token pelo mesmo caminho direto, e volta a entrar e ler |
+| 3c2.direto (refeito) | Só a tentativa sem a página: o login pelo Hub direto no Auth do sistema. **Qualquer token para a pessoa errada é falha.** Se sair, o caso mede até onde vai: ler, desligar a própria identidade, ler de novo com o mesmo token, renovar e trocar a senha | Pelo mesmo caminho direto, o dono da conta recebe token e lê o que é dele |
 | 4c | "Discord" falso cujo e-mail é o e-mail de contato de uma pessoa cadastrada, que não o ligou: não entra, não cria conta, não é ligado | A mesma conta do Discord falso funciona quando a própria pessoa, logada, a liga |
 | 4d | Uma segunda pessoa tenta ligar a conta do Google falso que já é de outra | Na mesma sessão, ela liga uma conta do Google falso que estava livre |
 | 5d (refeito) | Separa três coisas: entrada nova depois da retirada (quem recusa é o gancho); renovação de pessoa desativada com a sessão ainda viva (quem recusa é o gancho); renovação depois da retirada (recusada porque a sessão foi apagada, não pelo gancho) | A renovação funciona antes de qualquer mudança |
@@ -104,7 +114,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 
 ## O que não está montado, ou sai parcial por construção
 
-- **3c2.direto e 3h saem "parcial" quando o achado se confirma.** Fazendo o login (ou a ligação) direto no Auth do sistema, sem a página, a conferência da conta não roda: a pessoa errada fica com uma sessão válida na conta de outra, e a ligação errada fica de pé até alguém entrar pela página. O que impede a leitura é só a trava do banco, e só nas tabelas que a têm. É uma limitação do desenho, medida pelo teste.
+- **3c2.direto, 3h e 3g não têm mais saída "parcial".** Token para a pessoa errada, leitura de dado de outra conta ou identidade errada que fica na conta é **falhou**. Recusa sem prova de qual barreira agiu é **erro**. Vale como prova: o sistema registrou que a identidade nasceu e ele desfez; o Auth recusou dizendo que a identidade já é de outra conta; ou o banco, perguntado, não aceita aquela identidade naquela conta.
 - **3f** sai **parcial**: só o modo com a confirmação de e-mail ligada.
 - **6d e 6f** costumam sair **parcial**: o sistema só conhece o último estado que recebeu do Hub. Uma retirada feita no Hub que não chegou ao sistema só vale depois da retirada feita no próprio sistema.
 - **3d sem a proteção ligada** não roda aqui: que o caso falharia sem ela está provado só no SQL em memória.
@@ -116,7 +126,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 
 `npm run teste` usa dois substitutos:
 
-- **PGlite**, um Postgres em memória, com um esqueleto mínimo do que o Supabase traz pronto. Prova a lógica das funções e das permissões escritas aqui. **Não é o Supabase**: não prova que o Auth chama os ganchos com esse formato, nem as permissões reais do esquema `auth`, nem o comportamento da API de dados. Com uma conexão só, também não prova corrida entre duas transações.
+- **PGlite**, um Postgres em memória, com um esqueleto mínimo do que o Supabase traz pronto. Prova a lógica das funções e das permissões escritas aqui. **Não é o Supabase**: não prova que o Auth chama os ganchos com esse formato, nem as permissões reais do esquema `auth`, nem o comportamento da API de dados. Com uma conexão só, também não prova corrida entre duas transações. Sobre a regra nova, em particular, não prova: que o Auth aceita a marca que o gancho põe no token e que a API de dados a entrega à trava; que o gatilho em `auth.identities` pode ser criado e dispara; o que o Auth responde quando o gatilho recusa; se a recusa do gancho desfaz a ligação feita na mesma chamada; e que a faxina tem permissão para apagar em `auth.identities`.
 - **Um Supabase de mentira** nos testes das páginas e do porteiro. Prova que o código decide certo dado o que o Auth responde. Não prova que o Auth de verdade responde assim, nem que o túnel funciona, nem que a caixa de teste de e-mail responde como o código espera.
 
 Quem prova o resto é a execução com os três Supabase.
@@ -126,7 +136,9 @@ Quem prova o resto é a execução com os três Supabase.
 - O servidor web é mínimo (`node:http`, sessão em memória) e as chamadas ao Supabase são HTTP puro. Serve para o teste, não para uso.
 - Qualquer membro do time fictício cadastra pessoa com qualquer papel; os identificadores recebidos não são validados antes de entrar em filtros; o cookie de sessão não é trocado no login. Tudo isso teria de ser resolvido antes de qualquer uso real.
 - Um sistema ligado ao Hub consegue ler a conta da pessoa no Hub com o token que recebe (`GET /auth/v1/user`), inclusive as identidades que ela ligou. O teste 4h mede isso.
-- A conferência da conta mora no servidor do sistema. Quem fala direto com o Auth do sistema não passa por ela (casos 3h e 3c2.direto).
+- A conferência da conta mora no banco do sistema (ver "Onde mora a conferência da conta"); a do servidor é a segunda. O que continua só no servidor do sistema ou do Hub, e pode ser pulado por quem fala direto com o Auth: a página de consentimento (quem barra é o gancho do token do Hub), a checagem de colisão ao cadastrar e ao confirmar conta (quem barra é o banco do sistema), a renovação da conferência a cada 60 segundos (sem ela a trava fecha sozinha em 240) e a faxina.
+- Quem tem sessão válida na PRÓPRIA conta troca a própria senha direto no Auth. E sessão aberta antes de a regra nova entrar não carrega a marca: numa instalação real, todas as sessões dos sistemas teriam de ser encerradas na virada.
+- A tabela de controle `linha_de_base` não tem a trava, de propósito. Numa instalação real, toda tabela com dado precisa dela.
 - As telas e regras reais do Google e do Discord, carga, custo e entrega de e-mail de verdade não são testados.
 
 ## Segredos e registros públicos
