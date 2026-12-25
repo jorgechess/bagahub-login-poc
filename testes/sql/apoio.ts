@@ -89,11 +89,12 @@ export async function como<T>(
 export const evento = (userId: string, extra: Record<string, unknown> = {}) =>
   JSON.stringify({ user_id: userId, claims: { sub: userId, role: "authenticated" }, ...extra });
 
-export async function gancho(db: PGlite, ev: string): Promise<{ deixou: boolean; mensagem: string | null }> {
-  const r = await db.query<{ g: { claims?: unknown; error?: { message: string } } }>(
+/** `marca`: a pessoa do Hub que o gancho do sistema escreveu no token (declaração hub_sub), ou null. */
+export async function gancho(db: PGlite, ev: string): Promise<{ deixou: boolean; mensagem: string | null; marca: string | null }> {
+  const r = await db.query<{ g: { claims?: { hub_sub?: string }; error?: { message: string } } }>(
     "select public.gancho_token($1::jsonb) as g",
     [ev],
   );
   const g = r.rows[0]!.g;
-  return { deixou: g.claims !== undefined && g.error === undefined, mensagem: g.error?.message ?? null };
+  return { deixou: g.claims !== undefined && g.error === undefined, mensagem: g.error?.message ?? null, marca: g.claims?.hub_sub ?? null };
 }

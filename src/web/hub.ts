@@ -220,12 +220,13 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // ----------------------------------------------------------------------------------------------- equipe
 
-  async function existeNoSistema(sistema: Sistema, nick: string, email: string): Promise<boolean | null> {
+  /** `exceto`: a conta prevista para a pessoa; com ela, a pergunta é se OUTRA conta tem o endereço dela. */
+  async function existeNoSistema(sistema: Sistema, nick: string, email: string, exceto?: string): Promise<boolean | null> {
     try {
       const r = await fetch(`${cfg.webDoSistema[sistema]}/api/hub/existe`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[sistema]}` },
-        body: JSON.stringify({ nick, email }),
+        body: JSON.stringify(exceto ? { nick, email, exceto } : { nick, email }),
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return null;
@@ -273,7 +274,10 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, 201, { id: u.corpo.id, nick, email });
   });
 
-  // Ligação "pessoa do Hub = conta no sistema". Com a_criar, checa colisão de nick e de endereço no sistema.
+  // Ligação "pessoa do Hub = conta no sistema". Checa colisão no sistema nos dois casos: com a_criar, de
+  // nick e de endereço, contra qualquer conta; com conta_ref, de endereço, contra qualquer OUTRA conta (é
+  // nela que o Auth do sistema ligaria a pessoa pelo endereço, em vez da conta que o time confirmou).
+  // É um aviso cedo para o time. Quem barra de fato a ligação errada é o banco do sistema.
   app.post("/equipe/ligacoes", async (c) => {
     const quem = await exigirEquipe(c);
     if (!quem) return;
@@ -284,13 +288,19 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!["a", "b"].includes(sistema)) return json(c.res, 400, { erro: "sistema desconhecido" });
     if (!aCriar && typeof f.conta_ref !== "string") return json(c.res, 400, { erro: "informe conta_ref ou a_criar" });
 
-    if (aCriar && !(cfg.modoTeste && f.pular_colisao === true)) {
+    if (!(cfg.modoTeste && f.pular_colisao === true)) {
       const p = await banco.ler<Pessoa>("pessoas", `select=id,nick&id=eq.${pessoaId}`);
       const u = await buscarUsuario(cfg.api, cfg.servico, pessoaId);
       if (!p.corpo[0] || !u?.email) return json(c.res, 404, { erro: "pessoa não encontrada" });
-      const existe = await existeNoSistema(sistema, p.corpo[0].nick, u.email);
+      const existe = await existeNoSistema(sistema, p.corpo[0].nick, u.email, aCriar ? undefined : String(f.conta_ref));
       if (existe === null) return json(c.res, 503, { erro: "não consegui checar a colisão no sistema; nada gravado" });
-      if (existe) return json(c.res, 409, { erro: "colisão: já existe conta com esse nick ou endereço no sistema" });
+      if (existe) {
+        return json(c.res, 409, {
+          erro: aCriar
+            ? "colisão: já existe conta com esse nick ou endereço no sistema"
+            : "colisão: outra conta do sistema tem o endereço desta pessoa; nada gravado",
+        });
+      }
     }
     const r = await banco.gravar(
       "contas_ligadas",

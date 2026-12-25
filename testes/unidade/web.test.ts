@@ -438,6 +438,115 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta", p_sub: "SUB-X" });
     expect((sb.teve("PATCH", "/rest/v1/hub_reserva")[0]!.corpo as { ligado: boolean }).ligado).toBe(false);
   });
+  it("faxina: roda quando a troca do código é recusada e a cada volta do vigia, e o que ela tira fica registrado", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => {
+      if (c.caminho.includes("/rpc/limpar_identidades_estranhas")) return [200, { ok: true, removidas: [{ conta: "conta-9", hub_sub: "SUB-Z" }] }];
+      if (c.metodo === "POST" && c.caminho.includes("grant_type=pkce")) return [403, { msg: "A identidade do Hub desta conta não é a que o time confirmou." }];
+      return antes(c);
+    };
+    const chave = { "x-chave-local": "chave-a" };
+    const registradas = async () =>
+      (JSON.parse((await new Navegador().ir(`${web}/__teste/desfeitas`, { cabecalhos: chave })).texto) as { desfeitas: { conta: string }[] }).desfeitas.filter((d) => d.conta === "conta-9").length;
+    const antesDeTudo = await registradas();
+    const v = await entrar();
+    expect(v.status).toBe(403);
+    expect(v.texto).toContain("não é a que o time confirmou");
+    expect(gravouEstado().length).toBe(0); // sem token, a conferência da página nem roda: quem barrou foi o banco
+    expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(1);
+    await new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: chave });
+    expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(2);
+    expect((await registradas()) - antesDeTudo).toBe(2);
+  });
+  it("faxina que o banco não consegue fazer não derruba a entrada nem o vigia", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => (c.caminho.includes("/rpc/limpar_identidades_estranhas") ? [200, { ok: false, removidas: [], erro: "permission denied" }] : antes(c));
+    const v = await new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: { "x-chave-local": "chave-a" } });
+    expect(v.status).toBe(200);
+    expect((await entrar()).status).toBe(302);
+  });
+  it("checagem de colisão: repassa ao banco a conta prevista, para ele perguntar só pelas outras", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => (c.caminho.includes("/rpc/existe_conta") ? [200, true] : antes(c));
+    const perguntar = (corpo: unknown) => new Navegador().ir(`${web}/api/hub/existe`, { metodo: "POST", json: corpo, cabecalhos: { authorization: "Bearer do-hub" } });
+    expect((await perguntar({ nick: "n_teste", email: "e@exemplo.test", exceto: "conta-1" })).texto).toContain('"existe":true');
+    expect((await perguntar({ nick: "n_teste", email: "e@exemplo.test" })).status).toBe(200);
+    const corpos = sb.teve("POST", "/rpc/existe_conta").map((c) => (c.corpo as { p_exceto: string | null }).p_exceto);
+    expect(corpos).toEqual(["conta-1", null]);
+  });
+});
+
+// ------------------------------------------------------------------- Hub: colisão ao confirmar uma conta
+
+describe("Hub: a checagem de colisão vale também quando o time confirma uma conta que já existe", () => {
+  const sb = new Mentira();
+  const sistema = new Mentira();
+  let hub: ReturnType<typeof criarHub>;
+  let web = "";
+  let outraContaTem = false;
+
+  beforeAll(async () => {
+    await sb.ligar();
+    await sistema.ligar();
+    hub = criarHub({ api: sb.base, web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: sistema.base, b: sistema.base }, modoTeste: false });
+    web = await escutar(hub.servidor);
+  });
+  afterAll(async () => {
+    hub.parar();
+    hub.servidor.close();
+    await sb.desligar();
+    await sistema.desligar();
+  });
+  beforeEach(() => {
+    outraContaTem = false;
+    sb.chamadas = [];
+    sistema.chamadas = [];
+    sistema.responder = (c) => (c.caminho === "/api/hub/existe" ? [200, { existe: outraContaTem }] : undefined);
+    sb.responder = (c) => {
+      if (c.metodo === "POST" && c.caminho.includes("/token?grant_type=password")) return [200, { access_token: "tok-time", refresh_token: "r" }];
+      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "u-time", email: enderecoInterno("time_teste") }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: "u-x", email: enderecoInterno("xis_teste") }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/pessoas")) {
+        if (c.caminho.includes("id=eq.u-x")) return [200, [{ id: "u-x", nick: "xis_teste" }]];
+        if (c.caminho.includes("nick=ilike.")) return [200, [{ id: "u-time", nick: "time_teste", ativo: true }]];
+        return [200, [{ id: "u-time", nick: "time_teste", papel_hub: "equipe", ativo: true, trocar_senha: false }]];
+      }
+      if (c.metodo === "POST" && c.caminho.startsWith("/rest/v1/contas_ligadas")) return [201, [{}]];
+      return undefined;
+    };
+  });
+
+  const confirmar = async (corpo: Record<string, unknown>) => {
+    const nav = new Navegador();
+    await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "time_teste", senha: "certa", next: "/" } });
+    return nav.ir(`${web}/equipe/ligacoes`, { metodo: "POST", json: { pessoa_id: "u-x", sistema: "a", ...corpo } });
+  };
+  const gravou = () => sb.teve("POST", "/rest/v1/contas_ligadas").length;
+
+  it("outra conta do sistema tem o nick ou o endereço da pessoa: para com 409 e nada é gravado", async () => {
+    outraContaTem = true;
+    const v = await confirmar({ conta_ref: "conta-certa" });
+    expect(v.status).toBe(409);
+    expect(gravou()).toBe(0);
+    expect(sistema.teve("POST", "/api/hub/existe")[0]!.corpo).toEqual({ nick: "xis_teste", email: enderecoInterno("xis_teste"), exceto: "conta-certa" });
+  });
+  it("sem colisão, grava; e o atalho de pular a checagem não existe fora do modo de teste", async () => {
+    expect((await confirmar({ conta_ref: "conta-certa" })).status).toBe(201);
+    expect(gravou()).toBe(1);
+    outraContaTem = true;
+    expect((await confirmar({ conta_ref: "conta-certa", pular_colisao: true })).status).toBe(409);
+    expect(gravou()).toBe(1);
+  });
+  it("sistema mudo: não grava (não dá para saber se há colisão)", async () => {
+    sistema.responder = () => [500, {}];
+    expect((await confirmar({ conta_ref: "conta-certa" })).status).toBe(503);
+    expect(gravou()).toBe(0);
+  });
+  it("pessoa nova (a_criar) continua perguntando por qualquer conta, sem exceção", async () => {
+    outraContaTem = true;
+    expect((await confirmar({ a_criar: true })).status).toBe(409);
+    expect(sistema.teve("POST", "/api/hub/existe")[0]!.corpo).toEqual({ nick: "xis_teste", email: enderecoInterno("xis_teste") });
+  });
 });
 
 // ------------------------------------------------------------------------- provedor falso e navegador

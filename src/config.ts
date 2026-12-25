@@ -45,6 +45,11 @@ export const retornoDoSistema = (s: Sistema) => `${urlApi(s)}/auth/v1/callback`;
 /** Mensagens do gancho do token do Hub. Os testes exigem vê-las para afirmar que foi o gancho que recusou. */
 export const MSG_H4_SEM_ACESSO = "Sem acesso a este sistema";
 export const MSG_H4_TROCAR_SENHA = "Troque a senha no Hub";
+/** Mensagens do gancho do token dos sistemas e do gatilho das identidades (migração do sistema). */
+export const MSG_S2_IDENTIDADE = "não é a que o time confirmou";
+export const MSG_S2_SEM_CONFIRMACAO = "ainda não confirmada pelo time";
+export const MSG_GATILHO_IDENTIDADE = "não prevista para esta conta";
+export const MSG_GATILHO_DESLIGAR = "Só o time desliga a identidade do Hub";
 
 export const JANELA_CONSULTA_S = 60;
 export const JANELA_BANCO_S = 240;

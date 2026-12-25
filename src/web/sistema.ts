@@ -1,6 +1,10 @@
 // Servidor de um sistema (A ou B): entrada pelo Hub, conferência da conta (passo 9), consulta, aviso,
 // login antigo (reserva e primeira ligação), retirada local e vigia da reserva.
 //
+// O que este servidor confere é a SEGUNDA conferência. Quem decide se sai token e se o banco entrega dado
+// é o banco do sistema (gancho do token e trava), porque qualquer pessoa pode falar direto com o Auth e
+// com a API de dados sem passar por aqui.
+//
 // Regra de gravação: o servidor NÃO lê o estado para decidir e depois grava por cima. Quem decide é o banco,
 // numa transação só (gravar_estado_do_hub, retirar_local, liberar_retirada_local). Erro de leitura ou de
 // gravação interrompe e é devolvido; nunca vira "pode gravar".
@@ -88,6 +92,28 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const r = await banco.rpc<string[]>("identidades_hub", { p_user: userId });
     if (!r.ok || !Array.isArray(r.corpo)) throw new Error(`não consegui ler as identidades (${r.status})`);
     return r.corpo;
+  }
+
+  /**
+   * Faxina: manda o banco tirar toda identidade do Hub que não é a que o time confirmou para a conta.
+   * Não é o que protege os dados (o gancho do token e a trava do banco fazem isso sem o servidor): é o que
+   * devolve a conta ao dono quando uma identidade errada nasceu por fora da página. Falha não derruba nada;
+   * fica registrada e a próxima volta tenta de novo.
+   */
+  async function faxina(): Promise<void> {
+    try {
+      const r = await banco.rpc<{ ok: boolean; removidas?: { conta: string; hub_sub: string }[]; erro?: string }>("limpar_identidades_estranhas", {});
+      if (!r.ok || !r.corpo || r.corpo.ok !== true) {
+        console.error(`[sistema ${cfg.sistema}] faxina das identidades não rodou (${r.status}${r.corpo?.erro ? `: ${r.corpo.erro}` : ""})`);
+        return;
+      }
+      for (const d of r.corpo.removidas ?? []) {
+        desfeitas.push({ conta: d.conta, hub_sub: d.hub_sub, quando: new Date().toISOString() });
+        console.error(`[sistema ${cfg.sistema}] identidade do Hub fora do previsto removida da conta ${d.conta}`);
+      }
+    } catch (e) {
+      console.error(`[sistema ${cfg.sistema}] faxina das identidades falhou: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /**
@@ -267,10 +293,21 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   app.get("/auth/retorno", async (c) => {
     const codigo = c.url.searchParams.get("code");
     const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
-    if (!codigo || !c.sessao.verificador) return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}</p>`);
+    const codigoDoErro = c.url.searchParams.get("error_code");
+    if (!codigo || !c.sessao.verificador) {
+      // O Auth recusou antes de dar o código (por exemplo, o banco não aceitou a identidade). Mostra o
+      // motivo que ele deu, com o código do erro, e passa a faxina.
+      if (!codigo) await faxina();
+      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}${codigoDoErro ? ` [${texto(codigoDoErro)}]` : ""}</p>`);
+    }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
-    if (!r.ok) return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!r.ok) {
+      // O gancho do token recusou (ou o código não valia). Se a recusa foi por identidade errada na conta,
+      // ela sai agora, sem esperar a volta do vigia.
+      await faxina();
+      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    }
     // O token do Hub que veio junto permite ler a conta da pessoa no Hub (GET /user), com as identidades
     // que ela ligou: não é guardado.
     const tokens: Tokens = { access_token: r.corpo.access_token, refresh_token: r.corpo.refresh_token };
@@ -325,7 +362,10 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   app.post("/api/hub/existe", async (c) => {
     if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
     const f = await c.json();
-    const r = await banco.rpc<boolean>("existe_conta", { p_nick: String(f.nick ?? ""), p_email: String(f.email ?? "") });
+    // `exceto`: a conta que o time quer confirmar para a pessoa. A pergunta passa a ser "OUTRA conta tem
+    // esse endereço?", que é a conta em que o Auth ligaria a pessoa em vez da confirmada.
+    const exceto = typeof f.exceto === "string" && f.exceto !== "" ? f.exceto : null;
+    const r = await banco.rpc<boolean>("existe_conta", { p_nick: String(f.nick ?? ""), p_email: String(f.email ?? ""), p_exceto: exceto });
     if (!r.ok || typeof r.corpo !== "boolean") return json(c.res, 500, { erro: "não consegui checar" });
     json(c.res, 200, { existe: r.corpo });
   });
@@ -381,6 +421,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   let armouNestaQueda = false;
 
   async function vigiar(): Promise<void> {
+    await faxina(); // não depende do Hub estar no ar
     let respondeu = false;
     if (!hubCortado) {
       try {

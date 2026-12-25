@@ -2,7 +2,10 @@
 -- Só dados fictícios; não usar em produção.
 -- Tem: uma imitação mínima do que o sistema já tinha (perfis, registros) e o que o Hub acrescenta:
 -- o estado de cada conta segundo o Hub, a reserva para quando o Hub cai, a trava no banco, o gancho do
--- token do sistema e a retirada local feita pelo time.
+-- token do sistema, a retirada local feita pelo time e a guarda das identidades do Hub.
+--
+-- Regra de fundo: o que decide quem entra e quem lê mora AQUI, no banco. A página do sistema confere de
+-- novo, mas quem fala direto com o Auth ou com a API de dados não passa por ela.
 
 -- 1. O que o sistema já tinha (imitação mínima) ---------------------------------------------------------
 
@@ -55,9 +58,29 @@ create table public.hub_ligacao_pendente (
   criado_em timestamptz not null default now()
 );
 
+-- O que o banco conseguiu instalar fora do esquema public (hoje: o gatilho em auth.identities).
+-- A rodada lê esta tabela para dizer em qual dos dois mundos a prova correu.
+create table public.hub_instalacao (
+  item      text primary key,
+  instalado boolean not null,
+  detalhe   text
+);
+
 -- 3. A trava no banco ------------------------------------------------------------------------------------
 -- Mesmo com token válido, o banco só entrega dado a quem o Hub confirmou há menos de 240 segundos
--- (ou com a reserva ligada), e só se a conta tem a identidade do Hub que o estado diz, e nenhuma outra.
+-- (ou com a reserva ligada), só se a conta tem a identidade do Hub que o estado diz, e nenhuma outra,
+-- e só se o TOKEN foi emitido para essa mesma pessoa (a marca hub_sub, escrita pelo gancho do token).
+
+-- A pessoa do Hub que o time confirmou para a conta, do jeito que este sistema ficou sabendo: pelo estado
+-- (aviso, consulta ou entrada conferida) ou pela pendência da primeira ligação. Nulo = o sistema ainda
+-- não sabe; quem usa esta função trata nulo como "negar".
+create function public.hub_sub_esperado(p_user uuid) returns uuid
+language sql stable security definer set search_path = public as $$
+  select coalesce(
+    (select e.hub_sub from hub_estado e where e.user_id = p_user),
+    (select p.hub_sub from hub_ligacao_pendente p where p.user_id = p_user)
+  );
+$$;
 
 create function public.reserva_ligada() returns boolean
 language sql stable security definer set search_path = public as $$
@@ -70,6 +93,8 @@ language sql stable security definer set search_path = public as $$
     select 1 from hub_estado e
     where e.user_id = auth.uid()
       and e.ativo
+      and e.hub_sub is not null
+      and (auth.jwt() ->> 'hub_sub') = e.hub_sub::text
       and (e.conferido_em > now() - interval '240 seconds' or reserva_ligada())
       and exists (select 1 from auth.identities i where i.user_id = e.user_id
                   and i.provider = 'custom:hub' and i.provider_id = e.hub_sub::text)
@@ -84,6 +109,7 @@ alter table public.linha_de_base        enable row level security;
 alter table public.hub_estado           enable row level security;
 alter table public.hub_reserva          enable row level security;
 alter table public.hub_ligacao_pendente enable row level security;
+alter table public.hub_instalacao       enable row level security;
 
 create policy perfis_ler on public.perfis for select to authenticated using (id = auth.uid());
 create policy perfis_trava on public.perfis as restrictive for all to authenticated using (public.acesso_valido());
@@ -91,17 +117,21 @@ create policy registros_ler on public.registros for select to authenticated usin
 create policy registros_trava on public.registros as restrictive for all to authenticated using (public.acesso_valido());
 create policy linha_de_base_ler on public.linha_de_base for select to authenticated using (dono = auth.uid());
 create policy hub_estado_ler on public.hub_estado for select to authenticated using (user_id = auth.uid());
--- hub_reserva e hub_ligacao_pendente: sem política. Só o servidor.
+-- hub_reserva, hub_ligacao_pendente e hub_instalacao: sem política. Só o servidor.
 
 revoke all on all tables in schema public from anon, authenticated;
 revoke all on all sequences in schema public from anon, authenticated;
 alter default privileges in schema public revoke all on tables from anon, authenticated;
 alter default privileges in schema public revoke all on sequences from anon, authenticated;
 grant select on public.perfis, public.registros, public.linha_de_base, public.hub_estado to authenticated;
-grant all on all tables in schema public to service_role;
+grant all on all tables in schema public to service_role;  -- inclui hub_instalacao, criada acima
 grant all on all sequences in schema public to service_role;
 
 -- 4. Gancho do token de acesso do sistema ----------------------------------------------------------------
+-- Roda em TODA emissão e em TODA renovação de token, venha o pedido da página ou direto do Auth.
+-- Só sai token com a marca da pessoa (hub_sub) quando a conta tem UMA identidade do Hub e ela é exatamente
+-- a que o time confirmou. A única sessão sem marca é a da exceção da primeira ligação, que não lê nada.
+-- O gancho não enxerga qual identidade abriu a sessão; por isso exige que só exista a certa na conta.
 
 create function public.nega(mensagem text) returns jsonb
 language sql immutable as $$
@@ -116,8 +146,11 @@ declare
   e         hub_estado%rowtype;
   tem       boolean;
   pendente  boolean;
-  tem_ident boolean;
-  deixa     jsonb := jsonb_build_object('claims', event -> 'claims');
+  esperado  uuid;
+  n_ident   int;
+  confere   boolean;
+  sem_marca jsonb;
+  com_marca jsonb;
 begin
   select * into e from hub_estado where user_id = uid;
   tem := found;
@@ -127,26 +160,43 @@ begin
     return nega('Acesso retirado neste sistema. Fale com o time.');
   end if;
 
-  -- Entrada pelo Hub: o gancho do Hub acabou de conferir; o servidor do sistema acerta o estado em seguida.
+  pendente := exists (select 1 from hub_ligacao_pendente where user_id = uid);
+  esperado := hub_sub_esperado(uid);
+  select count(*) into n_ident from auth.identities where user_id = uid and provider = 'custom:hub';
+  confere  := esperado is not null and n_ident = 1
+              and exists (select 1 from auth.identities where user_id = uid and provider = 'custom:hub'
+                          and provider_id = esperado::text);
+
+  sem_marca := jsonb_build_object('claims', (event -> 'claims') - 'hub_sub');
+  com_marca := jsonb_build_object('claims', ((event -> 'claims') - 'hub_sub') || jsonb_build_object('hub_sub', esperado::text));
+
+  -- Entrada pelo Hub (e a volta de uma ligação): o gancho do Hub acabou de conferir o acesso; aqui se
+  -- confere a CONTA. Vale também para quem o Hub tinha retirado: é o que permite devolver o acesso, e a
+  -- trava do banco segue fechada até o estado voltar.
   if metodo = 'oauth' then
-    return deixa;
+    if confere then return com_marca; end if;
+    if esperado is null then
+      return nega('Conta ainda não confirmada pelo time para este sistema.');
+    end if;
+    return nega('A identidade do Hub desta conta não é a que o time confirmou.');
   end if;
 
-  pendente  := exists (select 1 from hub_ligacao_pendente where user_id = uid);
-  tem_ident := exists (select 1 from auth.identities where user_id = uid and provider = 'custom:hub');
-
   if metodo = 'token_refresh' then
-    if tem and e.ativo then return deixa; end if;
-    if not tem and pendente and not tem_ident then return deixa; end if;
+    if tem and not e.ativo then
+      return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
+    end if;
+    if tem and confere then return com_marca; end if;
+    -- Sessão da exceção da primeira ligação, enquanto a conta ainda não tem identidade do Hub.
+    if pendente and n_ident = 0 then return sem_marca; end if;
     return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
   end if;
 
   if metodo in ('password', 'magiclink', 'otp') then
     -- Exceção da primeira ligação: o time já confirmou a conta e ela ainda não tem a identidade do Hub.
-    -- A sessão só serve para ligar a conta ao Hub: sem a identidade, a trava do banco não entrega dado.
-    if pendente and not tem_ident and (not tem or e.ativo) then return deixa; end if;
-    -- Reserva: só com a reserva ligada e só para quem estava ativo.
-    if tem and e.ativo and reserva_ligada() then return deixa; end if;
+    -- A sessão só serve para ligar a conta ao Hub: sem a marca e sem a identidade, a trava não entrega dado.
+    if pendente and n_ident = 0 and (not tem or e.ativo) then return sem_marca; end if;
+    -- Reserva: só com a reserva ligada e só para quem estava ativo e com a identidade certa.
+    if tem and e.ativo and confere and reserva_ligada() then return com_marca; end if;
     return nega('Entre pelo Hub.');
   end if;
 
@@ -253,8 +303,8 @@ end $$;
 --   'gravado'        estado gravado (e a pendência da primeira ligação acertada)
 --   'retirada_local' a conta tem retirada local: nada mudou
 --   'outra_pessoa'   a conta já pertence a outra pessoa do Hub: nada mudou
--- Ao gravar, limpa o estado e a pendência que aquele hub_sub tinha em OUTRA conta (troca de conta feita
--- pelo time), sem apagar retirada local.
+-- Ao gravar, limpa o estado, a pendência e a identidade que aquele hub_sub tinha em OUTRA conta (troca de
+-- conta feita pelo time), sem apagar retirada local.
 create function public.gravar_estado_do_hub(
   p_user uuid, p_sub uuid, p_ativo boolean, p_papel text, p_nivel text, p_origem text, p_confirmada boolean
 ) returns text
@@ -262,6 +312,7 @@ language plpgsql security definer set search_path = public as $$
 declare
   atual hub_estado%rowtype;
   ant   hub_estado%rowtype;
+  outra uuid;
 begin
   if p_origem not in ('entrada', 'aviso', 'consulta') then
     raise exception 'origem invalida' using errcode = 'check_violation';
@@ -284,6 +335,13 @@ begin
     end if;
   end loop;
   delete from hub_ligacao_pendente where hub_sub = p_sub and user_id <> p_user;
+  -- A identidade dessa pessoa sai de qualquer outra conta: a mesma identidade não cabe em duas, e sem
+  -- isto a conta certa não conseguiria ligar.
+  for outra in select distinct i.user_id from auth.identities i
+               where i.provider = 'custom:hub' and i.provider_id = p_sub::text and i.user_id <> p_user loop
+    delete from auth.identities where user_id = outra and provider = 'custom:hub' and provider_id = p_sub::text;
+    perform encerrar_sessoes(outra);
+  end loop;
 
   -- Se uma retirada local entrou entre a leitura acima e esta gravação, o gatilho recusa e tudo é desfeito.
   insert into hub_estado (user_id, hub_sub, ativo, papel, nivel, conferido_em, origem)
@@ -337,20 +395,106 @@ language sql stable security definer set search_path = public as $$
   select provider_id from auth.identities where user_id = p_user and provider = 'custom:hub';
 $$;
 
-create function public.existe_conta(p_nick text, p_email text) returns boolean
+-- Checagem de colisão pedida pelo Hub.
+-- Sem p_exceto (pessoa nova, conta a criar): existe conta com esse nick OU com esse endereço?
+-- Com p_exceto (o time confirma uma conta que já existe): OUTRA conta tem esse endereço? É por endereço
+-- que o Auth liga quem entra pelo Hub; nick igual em outra conta, sozinho, não liga ninguém, e barrar por
+-- ele impediria o time de corrigir uma ligação feita na conta errada.
+create function public.existe_conta(p_nick text, p_email text, p_exceto uuid default null) returns boolean
 language sql stable security definer set search_path = public as $$
-  select exists (select 1 from perfis where lower(nick) = lower(p_nick))
-      or exists (select 1 from auth.users where lower(email) = lower(p_email));
+  select case
+    when p_exceto is null then
+      exists (select 1 from perfis where lower(nick) = lower(p_nick))
+      or exists (select 1 from auth.users where lower(email) = lower(p_email))
+    else
+      exists (select 1 from auth.users where lower(email) = lower(p_email) and id <> p_exceto)
+  end;
 $$;
+
+-- 7. A guarda das identidades do Hub --------------------------------------------------------------------
+-- Uma conta só pode ter a identidade do Hub que o time confirmou para ela (hub_sub_esperado).
+
+-- 7a. A faxina: tira toda identidade do Hub que não é a esperada e encerra as sessões da conta.
+-- O servidor do sistema chama a cada volta do vigia e quando uma entrada é recusada. Não é o que protege
+-- os dados (isso é o gancho e a trava); é o que devolve a conta ao dono quando uma identidade errada nasceu.
+create function public.limpar_identidades_estranhas() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  r      record;
+  feitas jsonb := '[]'::jsonb;
+begin
+  for r in
+    select i.id, i.user_id, i.provider_id from auth.identities i
+    where i.provider = 'custom:hub'
+      and i.provider_id is distinct from hub_sub_esperado(i.user_id)::text
+    order by i.user_id, i.provider_id
+  loop
+    delete from auth.identities where id = r.id;
+    delete from auth.sessions where user_id = r.user_id;
+    feitas := feitas || jsonb_build_object('conta', r.user_id, 'hub_sub', r.provider_id);
+  end loop;
+  return jsonb_build_object('ok', true, 'removidas', feitas);
+exception when others then
+  return jsonb_build_object('ok', false, 'removidas', '[]'::jsonb, 'erro', sqlerrm);
+end $$;
+
+-- 7b. O gatilho: a identidade errada nem nasce, a pessoa não desliga sozinha a identidade certa, e toda
+-- identidade do Hub que sai ou muda encerra as sessões da conta.
+-- É um cinto a mais. Se o banco não deixar criar gatilho em auth.identities, a migração segue, o registro
+-- fica em hub_instalacao e a segurança continua no gancho e na trava.
+create function public.vigiar_identidades() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  esperado uuid;
+begin
+  if tg_op = 'DELETE' then
+    if old.provider = 'custom:hub'
+       and coalesce(current_setting('hub.liberando', true), '') <> '1'
+       and exists (select 1 from auth.users where id = old.user_id)        -- apagar a conta leva tudo
+       and old.provider_id = hub_sub_esperado(old.user_id)::text then
+      raise exception 'Só o time desliga a identidade do Hub.' using errcode = 'check_violation';
+    end if;
+    return old;
+  end if;
+  if new.provider = 'custom:hub' then
+    esperado := hub_sub_esperado(new.user_id);
+    if esperado is null or new.provider_id is distinct from esperado::text then
+      raise exception 'Identidade do Hub não prevista para esta conta.' using errcode = 'check_violation';
+    end if;
+  end if;
+  return new;
+end $$;
+
+create function public.identidade_mudou() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if old.provider = 'custom:hub'
+     and (tg_op = 'DELETE' or new.provider_id is distinct from old.provider_id or new.user_id is distinct from old.user_id) then
+    delete from auth.sessions where user_id = old.user_id;
+  end if;
+  return null;
+end $$;
+
+do $$
+begin
+  create trigger hub_vigiar_identidades before insert or update or delete on auth.identities
+    for each row execute function public.vigiar_identidades();
+  create trigger hub_identidade_mudou after update or delete on auth.identities
+    for each row execute function public.identidade_mudou();
+  insert into public.hub_instalacao (item, instalado, detalhe) values ('gatilho_identidades', true, null);
+exception when others then
+  insert into public.hub_instalacao (item, instalado, detalhe) values ('gatilho_identidades', false, sqlerrm);
+end $$;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
 alter default privileges in schema public revoke execute on functions from public, anon, authenticated;
 
 grant usage on schema public to supabase_auth_admin;
-grant execute on function public.gancho_token(jsonb), public.gancho_antes_de_criar(jsonb), public.nega(text)
-  to supabase_auth_admin;
+grant execute on function public.gancho_token(jsonb), public.gancho_antes_de_criar(jsonb), public.nega(text),
+  public.vigiar_identidades(), public.identidade_mudou() to supabase_auth_admin;
 grant execute on function public.acesso_valido(), public.reserva_ligada() to authenticated;
 grant execute on function public.encerrar_sessoes(uuid), public.remover_identidade_hub(uuid, text),
-  public.identidades_hub(uuid), public.existe_conta(text, text), public.retirar_local(uuid),
+  public.identidades_hub(uuid), public.existe_conta(text, text, uuid), public.retirar_local(uuid),
+  public.limpar_identidades_estranhas(),
   public.liberar_retirada_local(uuid), public.limpar_hub_sub(uuid),
   public.gravar_estado_do_hub(uuid, uuid, boolean, text, text, text, boolean) to service_role;
