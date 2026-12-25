@@ -361,6 +361,92 @@ export class Mundo {
     return { status: r.status, texto: await r.text() };
   }
 
+  // ------------------------------------------------------------------------- sem passar pelo servidor do sistema
+
+  /**
+   * O login pelo Hub feito direto no Auth do sistema, como qualquer navegador pode fazer: o teste fica com o
+   * código e o troca por token. O servidor do sistema, onde mora a conferência da conta, não participa.
+   * `nav` precisa já ter sessão no Hub.
+   */
+  async tokenDiretoNoAuth(nav: Navegador, s: Sistema): Promise<{ acesso: string | null; status: number; fim: string }> {
+    const pkce = novoPkce();
+    const volta = `${urlWeb(s)}/auth/retorno`;
+    const v = await nav.ir(this.sis[s].auth.urlProvedor(PROVEDOR_HUB, volta, pkce.desafio), { pararEm: (d) => d.startsWith(volta) });
+    const codigo = v.destino ? new URL(v.destino).searchParams.get("code") : null;
+    if (!codigo) return { acesso: null, status: v.status, fim: (v.destino ?? v.url).split("?")[0]! };
+    const t = await this.sis[s].auth.trocarCodigo(codigo, pkce.verificador);
+    return { acesso: t.ok ? t.corpo.access_token : null, status: t.status, fim: volta };
+  }
+
+  /** O mesmo para ligar uma identidade: com um token do sistema em mãos, pede a ligação direto ao Auth. */
+  async ligarDiretoNoAuth(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<{ acesso: string | null; status: number; fim: string }> {
+    const pkce = novoPkce();
+    const volta = `${urlWeb(s)}/auth/retorno`;
+    const pedido = await this.sis[s].auth.urlLigar(acessoDoSistema, PROVEDOR_HUB, volta, pkce.desafio);
+    if (!pedido.ok || !pedido.corpo.url) return { acesso: null, status: pedido.status, fim: "o Auth não devolveu o endereço da ligação" };
+    const v = await nav.ir(pedido.corpo.url, { pararEm: (d) => d.startsWith(volta) });
+    const codigo = v.destino ? new URL(v.destino).searchParams.get("code") : null;
+    if (!codigo) return { acesso: null, status: v.status, fim: (v.destino ?? v.url).split("?")[0]! };
+    const t = await this.sis[s].auth.trocarCodigo(codigo, pkce.verificador);
+    return { acesso: t.ok ? t.corpo.access_token : null, status: t.status, fim: volta };
+  }
+
+  /** Quantas linhas um token lê de uma tabela qualquer do sistema. Só 200 é resposta; outro status é erro. */
+  async contarNaApi(s: Sistema, acesso: string, tabela: string, coluna: string): Promise<number> {
+    const r = await new Dados(urlApi(s), this.amb.chaves[s].anon, acesso).ler(tabela, `select=${coluna}`);
+    if (r.status !== 200 || !Array.isArray(r.corpo)) throw new Error(`leitura de ${tabela} do sistema ${s} respondeu ${r.status}: isso é erro, não negativa`);
+    return r.corpo.length;
+  }
+
+  // ------------------------------------------------------------------------------ troca de e-mail até o fim
+
+  /** A caixa de teste local do Supabase (guarda todo e-mail que o Auth manda). Porta: a da API + 3. */
+  private caixa = (p: Papel) => `http://127.0.0.1:${PORTAS[p].api + 3}`;
+
+  /** Links de confirmação que chegaram para um endereço. Espera um pouco, porque o envio não é imediato. */
+  async linksDeConfirmacao(p: Papel, endereco: string, esperaS = 15): Promise<LinkDeConfirmacao[]> {
+    const alvo = endereco.toLowerCase();
+    const inicio = Date.now();
+    for (;;) {
+      const lista = await fetch(`${this.caixa(p)}/api/v1/messages?limit=200`, { signal: AbortSignal.timeout(8000) });
+      if (!lista.ok) throw new Error(`a caixa de teste de "${p}" respondeu ${lista.status}`);
+      const mensagens = ((await lista.json()) as { messages?: { ID: string; To?: { Address?: string }[] }[] }).messages ?? [];
+      const achados: LinkDeConfirmacao[] = [];
+      for (const msg of mensagens.filter((x) => (x.To ?? []).some((t) => (t.Address ?? "").toLowerCase() === alvo))) {
+        const r = await fetch(`${this.caixa(p)}/api/v1/message/${msg.ID}`, { signal: AbortSignal.timeout(8000) });
+        if (!r.ok) throw new Error(`a caixa de teste de "${p}" respondeu ${r.status} ao abrir a mensagem`);
+        const corpo = (await r.json()) as { Text?: string; HTML?: string };
+        achados.push(...linksNoCorpo(`${corpo.Text ?? ""}\n${corpo.HTML ?? ""}`));
+      }
+      const unicos = achados.filter((l, i) => achados.findIndex((o) => o.token === l.token) === i);
+      if (unicos.length > 0 || (Date.now() - inicio) / 1000 > esperaS) return unicos;
+      await dormir(1);
+    }
+  }
+
+  /** Abre um link de confirmação no Auth local, qualquer que seja o endereço escrito no e-mail. */
+  async confirmar(p: Papel, link: LinkDeConfirmacao): Promise<{ status: number; comErro: boolean }> {
+    const q = new URLSearchParams({ token: link.token, type: link.tipo, redirect_to: urlWeb(p) });
+    const r = await fetch(`${urlApi(p)}/auth/v1/verify?${q}`, { headers: { apikey: this.amb.chaves[p].anon }, redirect: "manual", signal: AbortSignal.timeout(10000) });
+    const destino = r.headers.get("location") ?? "";
+    await r.arrayBuffer();
+    return { status: r.status, comErro: r.status >= 400 || /[?#&]error(_code|_description)?=/.test(destino) };
+  }
+
+  /**
+   * Pede a troca do próprio e-mail e vai até o fim: abre os links que chegaram ao endereço antigo e ao novo.
+   * Sem isso, "a API respondeu 200" não diz nada: o e-mail só muda depois da confirmação.
+   */
+  async trocarEmail(p: Papel, acesso: string, antigo: string, novo: string): Promise<{ pedido: number; linksRecebidos: number; confirmacoes: { status: number; comErro: boolean }[] }> {
+    const auth = p === "hub" ? this.hub.auth : this.sis[p].auth;
+    const pedido = await auth.atualizar(acesso, { email: novo });
+    if (!pedido.ok) return { pedido: pedido.status, linksRecebidos: 0, confirmacoes: [] };
+    const links = [...(await this.linksDeConfirmacao(p, antigo)), ...(await this.linksDeConfirmacao(p, novo))].filter((l) => l.tipo === "email_change");
+    const confirmacoes: { status: number; comErro: boolean }[] = [];
+    for (const l of links) confirmacoes.push(await this.confirmar(p, l));
+    return { pedido: pedido.status, linksRecebidos: links.length, confirmacoes };
+  }
+
   // --------------------------------------------------------------------------------------------- Hub fora
 
   private conteineresDoHub(): string[] {
@@ -376,6 +462,20 @@ export class Mundo {
     const voltou = await this.esperar(async () => (await this.hub.auth.saude().catch(() => ({ ok: false }))).ok, 120, 3);
     if (voltou === null) throw new Error("o Hub não voltou em 120 s");
   }
+}
+
+export interface LinkDeConfirmacao {
+  token: string;
+  tipo: string;
+}
+
+/** Acha os links de confirmação do Auth no corpo de um e-mail (texto ou HTML, com "&" ou "&amp;"). */
+export function linksNoCorpo(corpo: string): LinkDeConfirmacao[] {
+  const achados: LinkDeConfirmacao[] = [];
+  for (const m of corpo.matchAll(/\/verify\?token=([A-Za-z0-9_-]+)(?:&amp;|&)type=([a-z_]+)/g)) {
+    if (!achados.some((l) => l.token === m[1])) achados.push({ token: m[1]!, tipo: m[2]! });
+  }
+  return achados;
 }
 
 /** Só 200 com lista é resposta do banco. Lista vazia = o banco negou. Outro status = erro, não negativa. */

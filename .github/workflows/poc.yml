@@ -22,9 +22,10 @@ concurrency:
 jobs:
   prova:
     runs-on: ubuntu-latest
-    # A prova sozinha leva perto de 30 min (as esperas da reserva e da janela de 240 s do banco); com a
-    # subida dos três Supabase, uns 40. O limite tem folga para não cortar o teste 6 no meio.
-    timeout-minutes: 70
+    # As execuções completas levaram de 16 a 17 minutos (a maior parte são as esperas da reserva e da janela
+    # de 240 s do banco). Com os casos acrescentados depois, a conta é de até 20. O limite tem folga para
+    # não cortar o teste 6 no meio, sem deixar um trabalho travado rodar por mais de uma hora.
+    timeout-minutes: 45
     env:
       POC_TESTE: "1"
       CLOUDFLARED_VERSAO: "2026.12.2"

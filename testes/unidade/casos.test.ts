@@ -1,0 +1,143 @@
+// O que dá para conferir dos casos de integração sem os três Supabase: a lista de casos, as peças novas
+// (segundo provedor falso, leitura dos links de confirmação) e a configuração de que eles dependem.
+// Os casos em si só rodam no GitHub Actions.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { GRUPOS, MSG_H4_INATIVA } from "../../src/prova/casos.ts";
+import { linksNoCorpo } from "../../src/prova/mundo.ts";
+import { Navegador } from "../../src/prova/navegador.ts";
+import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
+import { criarHub } from "../../src/web/hub.ts";
+import { RAIZ } from "../../src/config.ts";
+
+const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
+const previstos = GRUPOS.flatMap((g) => g.previstos);
+
+describe("lista de casos", () => {
+  it("nenhum identificador se repete", () => {
+    const ids = previstos.map((p) => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+  it("todo grupo está montado: não sobra caso 'previsto e ainda não montado'", () => {
+    expect(GRUPOS.filter((g) => !g.rodar).map((g) => g.nome)).toEqual([]);
+  });
+  it("os sete casos que faltavam e o caso do achado estão na lista, como casos de segurança", () => {
+    for (const id of ["3e", "3g", "3h", "4c", "4d", "6d", "6e", "3c2.direto"]) {
+      const p = previstos.find((x) => x.id === id);
+      expect(p, id).toBeDefined();
+      expect(p!.nucleo, id).toBe(false);
+    }
+  });
+  it("os casos refeitos continuam onde estavam", () => {
+    expect(previstos.find((p) => p.id === "3d")).toMatchObject({ pergunta: 3, nucleo: false });
+    expect(previstos.find((p) => p.id === "5d")).toMatchObject({ pergunta: 5, nucleo: true });
+    expect(previstos.find((p) => p.id === "3c2")).toMatchObject({ pergunta: 3, nucleo: true });
+  });
+  it("toda pergunta de 0 a 6 tem caso de núcleo", () => {
+    for (const n of [0, 1, 2, 3, 4, 5, 6]) expect(previstos.some((p) => p.pergunta === n && p.nucleo), String(n)).toBe(true);
+  });
+  it("a mensagem que o 5d procura na renovação recusada é a que o gancho do Hub devolve", () => {
+    expect(ler("hub", "supabase", "migrations", "20261224000001_hub.sql")).toContain(`nega('${MSG_H4_INATIVA}`);
+  });
+});
+
+describe("links de confirmação no corpo do e-mail", () => {
+  const texto = "Abra: http://127.0.0.1:54321/auth/v1/verify?token=abcDEF123_-xyz&type=email_change&redirect_to=http://127.0.0.1:3100";
+  const html = '<a href="https://qualquer.exemplo.test/auth/v1/verify?token=abcDEF123_-xyz&amp;type=email_change&amp;redirect_to=x">Trocar</a>';
+
+  it("acha o token e o tipo, no texto e no HTML, sem depender do endereço escrito no e-mail", () => {
+    expect(linksNoCorpo(texto)).toEqual([{ token: "abcDEF123_-xyz", tipo: "email_change" }]);
+    expect(linksNoCorpo(html)).toEqual([{ token: "abcDEF123_-xyz", tipo: "email_change" }]);
+  });
+  it("o mesmo link em texto e em HTML conta uma vez; links diferentes contam os dois", () => {
+    expect(linksNoCorpo(`${texto}\n${html}`).length).toBe(1);
+    expect(linksNoCorpo(`${texto}\n${texto.replace("abcDEF123_-xyz", "outroToken99")}`).map((l) => l.token)).toEqual(["abcDEF123_-xyz", "outroToken99"]);
+  });
+  it("e-mail sem link de confirmação não devolve nada", () => {
+    expect(linksNoCorpo("Olá. Nada para confirmar aqui. /verify sem token")).toEqual([]);
+  });
+});
+
+describe("provedor falso: o segundo provedor ('Discord')", () => {
+  let base = "";
+  let servidor: Server;
+  beforeAll(async () => {
+    servidor = criarFalso("cliente", "segredo-de-teste");
+    await new Promise<void>((ok) => servidor.listen(0, "127.0.0.1", () => ok()));
+    base = `http://127.0.0.1:${(servidor.address() as AddressInfo).port}`;
+  });
+  afterAll(() => void servidor.close());
+  const comecar = (caminho: string) => `${base}${caminho}?client_id=cliente&redirect_uri=${encodeURIComponent("http://volta.invalid/cb")}&state=s1`;
+  const basico = { authorization: `Basic ${Buffer.from("cliente:segredo-de-teste").toString("base64")}` };
+
+  it("fluxo completo nos caminhos que o provedor embutido espera", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${base}/escolher?quem=discord_da_nina`);
+    const v = await nav.ir(comecar("/discord/oauth/authorize"), { pararEm: () => true });
+    const codigo = new URL(v.destino!).searchParams.get("code")!;
+    expect(new URL(v.destino!).searchParams.get("state")).toBe("s1");
+    const t = (await (await fetch(`${base}/discord/oauth/token`, { method: "POST", headers: basico, body: new URLSearchParams({ grant_type: "authorization_code", code: codigo }) })).json()) as { access_token: string };
+    const bearer = { authorization: `Bearer ${t.access_token}` };
+    const pessoa = (await (await fetch(`${base}/discord/api/v4/user`, { headers: bearer })).json()) as Record<string, unknown>;
+    expect(pessoa).toMatchObject({ id: DISCORD.discord_da_nina!.id, email: DISCORD.discord_da_nina!.email });
+    expect(typeof pessoa.id).toBe("number");
+    expect(pessoa.confirmed_at).toBeTruthy(); // é o que faz o Auth tratar o e-mail como confirmado
+    expect(await (await fetch(`${base}/discord/api/v4/user/emails`, { headers: bearer })).json()).toEqual([]);
+    expect((await fetch(`${base}/google/protocol/openid-connect/userinfo`, { headers: bearer })).status).toBe(401);
+  });
+  it("identidade de um provedor não serve no outro, e o código de um não é trocado no outro", async () => {
+    const nav = new Navegador();
+    await nav.ir(`${base}/escolher?quem=discord_da_nina`);
+    expect((await nav.ir(comecar("/google/protocol/openid-connect/auth"), { pararEm: () => true })).status).toBe(401);
+    const nav2 = new Navegador();
+    await nav2.ir(`${base}/escolher?quem=google_da_ana`);
+    expect((await nav2.ir(comecar("/discord/oauth/authorize"), { pararEm: () => true })).status).toBe(401);
+    const codigoGoogle = new URL((await nav2.ir(comecar("/google/protocol/openid-connect/auth"), { pararEm: () => true })).destino!).searchParams.get("code")!;
+    const troca = await fetch(`${base}/discord/oauth/token`, { method: "POST", headers: basico, body: new URLSearchParams({ grant_type: "authorization_code", code: codigoGoogle }) });
+    expect(troca.status).toBe(400);
+  });
+  it("as identidades dos casos existem e não se confundem", () => {
+    expect(IDENTIDADES.google_do_dani).toBeDefined();
+    expect(IDENTIDADES.google_do_dani!.sub).not.toBe(IDENTIDADES.google_da_ana!.sub);
+    const emails = [...Object.values(IDENTIDADES).map((i) => i.email), ...Object.values(DISCORD).map((i) => i.email)];
+    for (const e of emails) expect(e, e).toMatch(/@exemplo\.test$/);
+  });
+});
+
+describe("Hub: portas do segundo provedor e configuração de que os casos novos dependem", () => {
+  it("as páginas do Discord falso usam o provedor embutido gitlab, com PKCE", async () => {
+    const hub = criarHub({ api: "http://supabase.invalid", web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: "http://127.0.0.1:1", b: "http://127.0.0.1:1" }, modoTeste: false });
+    await new Promise<void>((ok) => hub.servidor.listen(0, "127.0.0.1", () => ok()));
+    const web = `http://127.0.0.1:${(hub.servidor.address() as AddressInfo).port}`;
+    try {
+      const v = await new Navegador().ir(`${web}/login/discord`, { pararEm: () => true });
+      const u = new URL(v.destino!);
+      expect(u.pathname).toBe("/auth/v1/authorize");
+      expect(u.searchParams.get("provider")).toBe("gitlab");
+      expect(u.searchParams.get("code_challenge")).toBeTruthy();
+      const semSessao = await new Navegador().ir(`${web}/conta/ligar/discord`, { pararEm: () => true });
+      expect(semSessao.destino).toContain("/login"); // ligar exige estar logada
+    } finally {
+      hub.parar();
+      hub.servidor.close();
+    }
+  });
+  it("o provedor gitlab do Hub aponta para o falso e volta direto ao Hub local, como o keycloak", () => {
+    const secao = ler("hub", "supabase", "config.toml").split("[auth.external.gitlab]")[1] ?? "";
+    expect(secao).toMatch(/^enabled = true$/m);
+    expect(secao).toMatch(/^url = "http:\/\/host\.docker\.internal:3200\/discord"$/m);
+    expect(secao).toMatch(/^redirect_uri = "http:\/\/127\.0\.0\.1:54321\/auth\/v1\/callback"$/m);
+    expect(secao).not.toMatch(/^secret = "(?!env\()/m); // o segredo vem do ambiente, nunca escrito no arquivo
+  });
+  it("Hub e Sistema B (onde há troca de e-mail confirmada) não ficam presos ao limite de 2 mensagens por hora", () => {
+    for (const pasta of ["hub", "sistema-b"]) {
+      const config = ler(pasta, "supabase", "config.toml");
+      expect((config.split("[auth.rate_limit]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^email_sent = 100$/m);
+      expect((config.split("[auth.email]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^max_frequency = "1s"$/m);
+      expect((config.split("[auth.email]")[1] ?? "").split("\n[")[0], pasta).toMatch(/^double_confirm_changes = true$/m);
+    }
+  });
+});

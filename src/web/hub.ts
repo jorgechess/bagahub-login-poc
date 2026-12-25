@@ -196,6 +196,28 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     redirecionar(c.res, r.corpo.url);
   });
 
+  // "Discord" falso: um segundo provedor (o gitlab embutido do Supabase, que aceita endereço próprio).
+  // Mesmas duas portas do Google: entrar com ele e ligá-lo à conta que está logada.
+  const PROVEDOR_DISCORD_FALSO = "gitlab";
+
+  app.get("/login/discord", (c) => {
+    const pkce = novoPkce();
+    c.sessao.verificador = pkce.verificador;
+    c.sessao.depois = destinoSeguro(c.url.searchParams.get("next"));
+    c.sessao.fluxo = "entrar";
+    redirecionar(c.res, auth.urlProvedor(PROVEDOR_DISCORD_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio));
+  });
+
+  app.get("/conta/ligar/discord", async (c) => {
+    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
+    const pkce = novoPkce();
+    const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_DISCORD_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
+    if (!r.ok || !r.corpo.url) return html(c.res, 400, "Não ligou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    c.sessao.verificador = pkce.verificador;
+    c.sessao.fluxo = "ligar";
+    redirecionar(c.res, r.corpo.url);
+  });
+
   // ----------------------------------------------------------------------------------------------- equipe
 
   async function existeNoSistema(sistema: Sistema, nick: string, email: string): Promise<boolean | null> {

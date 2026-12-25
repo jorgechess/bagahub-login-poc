@@ -53,6 +53,12 @@ enable_signup = true
 # Ligado: e-mail não confirmado não liga conta, e troca de e-mail exige confirmação.
 enable_confirmations = true
 double_confirm_changes = true
+# O caso 3d pede duas trocas de e-mail seguidas e vai até a confirmação (caixa de teste local).
+max_frequency = "1s"
+
+[auth.rate_limit]
+# O padrão local é de 2 mensagens por hora; cada troca de e-mail manda 2 (endereço antigo e novo).
+email_sent = 100
 
 [auth.oauth_server]
 enabled = true
@@ -77,4 +83,13 @@ secret = "env(POC_SEGREDO_GOOGLE_FALSO)"
 url = "http://host.docker.internal:3200/google"
 # Sem esta linha, a CLI monta a volta a partir do jwt_issuer, que na prova é o endereço temporário: a volta
 # cairia no porteiro, que a mantém fechada. O navegador do teste está na mesma máquina e volta direto ao Hub.
+redirect_uri = "http://127.0.0.1:54321/auth/v1/callback"
+
+# "Discord" falso: um segundo provedor embutido que aceita endereço próprio (o gitlab). O provedor falso
+# responde nos caminhos que ele espera. Serve para o caso 4c; não imita as regras do Discord de verdade.
+[auth.external.gitlab]
+enabled = true
+client_id = "hub-teste"
+secret = "env(POC_SEGREDO_GOOGLE_FALSO)"
+url = "http://host.docker.internal:3200/discord"
 redirect_uri = "http://127.0.0.1:54321/auth/v1/callback"
