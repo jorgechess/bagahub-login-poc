@@ -1340,6 +1340,11 @@ export const GRUPOS: Grupo[] = [
         return { deuToken: t.acesso !== null, status: t.status, recusa: t.corpo, leu: t.acesso ? await m.bancoEntrega("b", t.acesso) : false };
       };
       const antes = await entrar(); // controle
+      // Controle da primeira ligação: com a proteção de pé, o login antigo desta conta é aceito. A pendência só
+      // nasce com o aviso da concessão; sem esperar por ela, a recusa lá embaixo seria a comum ("Entre pelo Hub").
+      if ((await m.esperar(() => m.temPendencia("b", conta.id), 20)) === null) throw new Error("a pendência da primeira ligação de yara_teste não nasceu");
+      const primeiraAntes = await m.sis.b.auth.senha(conta.email, conta.senha);
+      if (primeiraAntes.ok) await m.sis.b.auth.sair(primeiraAntes.corpo.access_token);
       const dentro = await m.sessaoNoSistema(bia, "b");
       const situacao: Record<string, string> = {};
       let desligado: Record<string, unknown> = {};
@@ -1380,9 +1385,9 @@ export const GRUPOS: Grupo[] = [
       }
       situacao.noFim = m.medirModo("b").situacao;
       const depois = await entrar(); // controle: a mesma entrada volta a funcionar
-      const evidencia = { controleAntes: antes, situacao, ...desligado, oVigiaRegistrouAVoltaEmS: voltou, controleDepois: depois, relogioAdiantado: "os 6 minutos de espera depois da volta foram adiantados pelo teste" };
+      const evidencia = { controleAntes: antes, primeiraLigacaoAntes: primeiraAntes.status, situacao, ...desligado, oVigiaRegistrouAVoltaEmS: voltou, controleDepois: depois, relogioAdiantado: "os 6 minutos de espera depois da volta foram adiantados pelo teste" };
       if (recusas.some((r) => r.deuToken)) reg("3.fecha", { estado: "falhou", evidencia, motivo: "com a proteção desligada ou recém-voltada, saiu token pela entrada do Hub ou pela primeira ligação" });
-      else if (!antes.leu || !depois.leu) reg("3.fecha", { estado: "erro", evidencia, motivo: "um controle falhou: a mesma entrada não funcionava antes, ou não voltou a funcionar com a proteção de pé" });
+      else if (!antes.leu || !primeiraAntes.ok || !depois.leu) reg("3.fecha", { estado: "erro", evidencia, motivo: "um controle falhou: a mesma entrada não funcionava antes, ou não voltou a funcionar com a proteção de pé" });
       else if (recusas.length < 5 || recusas.some((r) => r.status >= 500 || !r.recusa.includes(MSG_S2_SEM_PROTECAO))) reg("3.fecha", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas alguma recusa não traz a mensagem do gancho: não dá para afirmar que foi o falhar fechado" });
       else if (!dentroLe || !dentroRenova || !reservaAbre || voltou === null) reg("3.fecha", { estado: "falhou", evidencia, motivo: "a entrada parou, mas quem estava dentro caiu, a reserva não abriu, ou o sistema não percebeu a volta dos gatilhos" });
       else reg("3.fecha", { estado: "passou", evidencia });
