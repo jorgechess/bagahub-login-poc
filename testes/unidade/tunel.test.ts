@@ -53,6 +53,13 @@ describe("emissor no config.toml do Hub", () => {
     const diferentes = novo.split("\n").filter((l, i) => l !== config.split("\n")[i]);
     expect(diferentes).toEqual([`jwt_issuer = "${EMISSOR}"`]);
   });
+  it("a volta do Google falso vai para o Hub local, também depois da troca, porque o porteiro a mantém fechada", () => {
+    for (const texto of [config, comEmissor(config, EMISSOR)]) {
+      const secao = texto.split("[auth.external.keycloak]")[1] ?? "";
+      expect(secao).toMatch(/^redirect_uri = "http:\/\/127\.0\.0\.1:54321\/auth\/v1\/callback"$/m);
+    }
+    expect(rotaAberta("GET", "/auth/v1/callback")).toBe(false);
+  });
   it("falha se a linha sumir ou duplicar, em vez de subir o Hub com o emissor errado", () => {
     expect(() => comEmissor("[auth]\nenabled = true\n", EMISSOR)).toThrow(/achei 0/);
     expect(() => comEmissor('jwt_issuer = "a"\njwt_issuer = "b"\n', EMISSOR)).toThrow(/achei 2/);

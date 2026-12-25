@@ -75,3 +75,6 @@ enabled = true
 client_id = "hub-teste"
 secret = "env(POC_SEGREDO_GOOGLE_FALSO)"
 url = "http://host.docker.internal:3200/google"
+# Sem esta linha, a CLI monta a volta a partir do jwt_issuer, que na prova é o endereço temporário: a volta
+# cairia no porteiro, que a mantém fechada. O navegador do teste está na mesma máquina e volta direto ao Hub.
+redirect_uri = "http://127.0.0.1:54321/auth/v1/callback"
