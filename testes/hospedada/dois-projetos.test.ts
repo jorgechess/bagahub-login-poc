@@ -125,13 +125,146 @@ describe("passo esquecido no painel é 'erro', com o motivo; nunca 'passou' nem 
   }, T);
 });
 
+const troca = (db: PGlite, funcao: string, de: string | RegExp, para: string) =>
+  db.query<{ d: string }>("select pg_get_functiondef($1::regproc) as d", [funcao]).then(async (r) => {
+    const nova = lf(r.rows[0]!.d).replace(de, () => para);
+    expect(nova, "a troca não achou o trecho").not.toBe(lf(r.rows[0]!.d));
+    await db.exec(nova);
+  });
+const resp = (status: number, msg = "tropeço plantado") => new Response(JSON.stringify({ code: status, msg }), { status });
+const pede = (url: URL, init: RequestInit, tipo: string, email = "") => url.origin === SISTEMA && url.searchParams.get("grant_type") === tipo && String(init.body).includes(email);
+const B3 = "b3.outro_sistema_e_token_de_identidade";
+
+describe("tropeço do serviço é 'erro', nunca 'passou' nem 'falhou'", () => {
+  it.each([[503, "indisponível"], [429, "muitos pedidos"], [403, "outra recusa"], [503, "Sessão encerrada: sem acesso confirmado pelo Hub."]])("f1: a renovação depois da retirada responde %i (%s)", async (status, msg) => {
+    let renovacoes = 0; // a primeira é o controle, antes de o time tirar o acesso
+    const { linhas, texto } = await ensaiar({ antesDe: { retirada: ({ rede }) => void (rede.tropeco = (u, i) => (pede(u, i, "refresh_token") && ++renovacoes === 2 ? resp(status, msg) : null)) } });
+    expect(linhas["f1.retirada_chega"], texto).toBe("erro");
+    expect(texto).toContain(msg);
+  }, T);
+  it.each([429, 503, 400])("g2 e g3: o login pela reserva responde %i; repetida a etapa, os dois passam e o motivo fica à vista", async (status) => {
+    const { linhas, texto, repeticoes } = await ensaiar({ antesDe: { reserva: async ({ rede, sistema }, rodar) => {
+      rede.tropeco = (u, i) => (pede(u, i, "password") ? resp(status, "motivo do tropeço") : null);
+      await rodar("reserva");
+      const r = await sistema.db.query<{ estado: string }>("select estado from prova_resultado where item like 'g2%' or item like 'g3%'");
+      expect(r.rows.map((l) => l.estado)).toEqual(["erro", "erro"]);
+      rede.tropeco = null;
+    } } });
+    expect(naoPassou(linhas), texto).toEqual([]);
+    expect(repeticoes["g2.ativa_entra_pela_reserva"]).toBe("rodou 2 vezes, 1 com erro");
+    expect(texto).toContain("motivo do tropeço"); // o motivo do erro de um item continua no resumo
+  }, T);
+  it("g2: saiu token, mas nem a tabela sem trava foi lida: 'erro'", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { reserva: ({ rede }) => void (rede.tropeco = (u) => (/\/rest\/v1\/(registros|linha_de_base)$/.test(u.pathname) ? new Response("[]") : null)) } });
+    expect(linhas["g2.ativa_entra_pela_reserva"], texto).toBe("erro");
+  }, T);
+  it("g1: a reserva não chegou a ligar: 'erro'", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { sumiu: ({ rede }) => void (rede.tropeco = (u, i) => (u.pathname.endsWith("/hub_reserva") && i.method === "PATCH" ? new Response(null, { status: 204 }) : null)) } });
+    expect(linhas["g1.reserva_mantem_quem_esta_dentro"], texto).toBe("erro");
+  }, T);
+  it("g3: recusada, mas o sistema ainda a tem como ativa: o motivo é outro, e é 'erro'", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { reserva: async ({ rede, sistema }) => {
+      await sistema.db.exec("update hub_estado set ativo = true where not ativo");
+      rede.tropeco = (u, i) => (pede(u, i, "password", "ana_prova") ? resp(403, "Entre pelo Hub.") : null);
+    } } });
+    expect(linhas["g3.retirada_nao_entra"], texto).toBe("erro");
+  }, T);
+  const semConferir: [string, (m: { rede: Rede; hub: HubDeMentira }) => void, string][] = [
+    ["a busca das chaves dá 503", ({ rede }) => void (rede.tropeco = (u) => (u.pathname.endsWith("/jwks.json") ? resp(503) : null)), "as chaves do Hub não vieram (503)"],
+    ["a chave do token não está publicada", ({ hub }) => void (hub.cabecalho = { alg: "ES256", kid: "outra" }), "não está entre as publicadas"],
+    ["o token veio em outro algoritmo", ({ hub }) => void (hub.cabecalho = { alg: "HS256", kid: "k1" }), "assinado em HS256"],
+    ["não veio token de identidade", ({ rede, hub }) => void (rede.tropeco = (u, i) => ((hub.semIdentidade = u.pathname.endsWith("/comando") && String(i.body).includes('"cliente":"b"') ? true : hub.semIdentidade), null)), "não veio token de identidade"],
+  ];
+  it.each(semConferir)("b3: %s", async (_nome, plantar, motivo) => {
+    const { linhas, texto } = await ensaiar({ antesDe: { entrada: plantar } });
+    expect(linhas[B3], texto).toBe("erro");
+    expect(texto).toContain(motivo);
+  }, T);
+  it("d2 e f2: o Hub tropeça, mesmo com a mensagem certa no corpo: 'erro'", async () => {
+    const plantar = ({ rede }: { rede: Rede }) => void (rede.tropeco = (u) => (u.origin === HUB && u.pathname.endsWith("/oauth/token") ? resp(503, "Sem acesso a este sistema.") : null));
+    const { linhas, texto } = await ensaiar({ antesDe: { recusas: plantar, correcao: ({ rede }) => void (rede.tropeco = null), retirada: plantar } });
+    expect([linhas["d2.sem_acesso"], linhas["f2.nao_entra_de_novo"]], texto).toEqual(["erro", "erro"]);
+  }, T);
+  it("c1: a etapa repetida sozinha, com a conta já ligada ou o consentimento já dado, não vira 'falhou'", async () => {
+    const { linhas, texto, repeticoes } = await ensaiar({ antesDe: {
+      ligacao: async ({ hub }, rodar) => {
+        await hub.db.exec("insert into auth.oauth_consents (user_id, client_id) select u.id, s.client_id from auth.users u, sistemas s where u.email = 'beto_real@contas.interno.test' and s.id = 'a'");
+        await rodar("ligacao"); // o consentimento já tinha sido dado: o "não" nem é perguntado, e a conta se liga
+        await rodar("preparar"); // o que o roteiro manda fazer
+        await rodar("entrada");
+      },
+      recusas: (_, rodar) => rodar("ligacao"), // a conta já está ligada
+    } });
+    expect(repeticoes["etapa.ligacao"], texto).toBe("rodou 3 vezes, 2 com erro");
+    expect(texto).toContain("já está ligada, de uma vez anterior");
+    expect(texto).toContain("nem foi perguntado");
+    expect(Object.values(linhas), texto).not.toContain("falhou");
+  }, T);
+  it("um tropeço em qualquer chamada, de qualquer etapa, nunca vira 'falhou'", async () => {
+    // Um ambiente só. Para cada etapa e cada chamada dela: tudo de novo até ali, e um 503 naquela chamada.
+    let falhas: unknown[] = [];
+    let varridas = 0;
+    const varrer = async ({ rede, sistema }: { rede: Rede; sistema: SistemaDeMentira }, rodar: (e: Etapa) => Promise<void>, etapas: Etapa[], antes: (e: Etapa) => Etapa[]) => {
+      for (const e of etapas) {
+        for (let n = 1; ; n++) {
+          for (const a of antes(e)) await rodar(a);
+          let vez = 0;
+          rede.tropeco = (u) => (u.pathname.endsWith("/prova_resultado") || u.pathname.endsWith("/prova_controle") || ++vez !== n ? null : resp(n % 2 ? 503 : 429));
+          await rodar(e);
+          rede.tropeco = null;
+          if (vez < n) break;
+          varridas++;
+        }
+      }
+      falhas = falhas.concat((await sistema.db.query("select item, visto from prova_resultado where estado = 'falhou'")).rows);
+    };
+    await ensaiar({ antesDe: {
+      sumiu: async (m, rodar) => {
+        m.rede.hubNoAr = true;
+        await varrer(m, rodar, ETAPAS.slice(0, 6), (e) => ETAPAS.slice(0, ETAPAS.indexOf(e)));
+        for (const e of ETAPAS.slice(0, 6)) await rodar(e);
+        m.rede.hubNoAr = false;
+        await varrer(m, rodar, ["sumiu"], () => []);
+      },
+      reserva: (m, rodar) => varrer(m, rodar, ["reserva"], () => []),
+    } });
+    expect(falhas).toEqual([]);
+    expect(varridas).toBeGreaterThan(100);
+  }, 600_000);
+});
+
 describe("proteção desligada é 'falhou'", () => {
-  const troca = (db: PGlite, funcao: string, de: string | RegExp, para: string) =>
-    db.query<{ d: string }>("select pg_get_functiondef($1::regproc) as d", [funcao]).then(async (r) => {
-      const nova = lf(r.rows[0]!.d).replace(de, () => para);
-      expect(nova, "a troca não achou o trecho").not.toBe(lf(r.rows[0]!.d));
-      await db.exec(nova);
+  it("f1: a sessão de quem perdeu o acesso renova", async () => {
+    const { linhas, texto } = await ensaiar({ mexer: ({ sistema }) => troca(sistema.db, "public.gancho_token", "if metodo = 'token_refresh' then", "if metodo = 'token_refresh' then return com_marca;") });
+    expect(linhas["f1.retirada_chega"], texto).toBe("falhou");
+  }, T);
+  it("g2: o gancho recusa a pessoa ativa; ou ela entra e a trava não a deixa ler", async () => {
+    const recusada = await ensaiar({ antesDe: { reserva: ({ sistema }) => sistema.db.exec("update hub_estado set ativo = false") } });
+    expect(recusada.linhas["g2.ativa_entra_pela_reserva"], recusada.texto).toBe("falhou");
+    const naoLe = await ensaiar({ antesDe: { reserva: ({ sistema }) => sistema.db.exec("create or replace function public.acesso_valido() returns boolean language sql stable as $$ select false $$") } });
+    expect(naoLe.linhas["g2.ativa_entra_pela_reserva"], naoLe.texto).toBe("falhou");
+  }, T);
+  it("g1: com a reserva ligada, a trava não deixa ler", async () => {
+    const { linhas, texto } = await ensaiar({ antesDe: { sumiu: ({ sistema }) => sistema.db.exec("create or replace function public.acesso_valido() returns boolean language sql stable as $$ select false $$") } });
+    expect(linhas["g1.reserva_mantem_quem_esta_dentro"], texto).toBe("falhou");
+  }, T);
+  it("d2 e f2: o Hub dá token a quem não tem acesso, mesmo sem token de identidade", async () => {
+    const { linhas, texto } = await ensaiar({
+      mexer: ({ hub }) => troca(hub.db, "public.gancho_token", "return nega('Sem acesso a este sistema.');", "null;"),
+      antesDe: { recusas: ({ hub }) => void (hub.semIdentidade = true), correcao: ({ hub }) => void (hub.semIdentidade = false), retirada: ({ hub }) => void (hub.semIdentidade = true) },
     });
+    expect([linhas["d2.sem_acesso"], linhas["f2.nao_entra_de_novo"]], texto).toEqual(["falhou", "falhou"]);
+    expect(texto).toContain("sem token de identidade");
+  }, T);
+  it("o banco do Hub não consegue revogar o consentimento: f2 segue 'passou', com o aviso à vista", async () => {
+    const boa = await ensaiar();
+    expect(boa.texto).not.toContain("ATENCAO");
+    const { linhas, texto } = await ensaiar({ mexer: ({ hub }) => troca(hub.db, "public.revogar_consentimento", /update auth\.oauth_consents/, "raise exception 'sem permissão'; update auth.oauth_consents") });
+    expect(linhas["f2.nao_entra_de_novo"], texto).toBe("passou");
+    expect(texto).toContain("ATENCAO");
+    expect(texto).toMatch(/"consentimentoPedidoDeNovo": false/);
+    expect(texto).toMatch(/"oBancoDoHubConsegueRevogar": false/);
+  }, T);
   it("o gancho do Hub não olha o acesso: d2 e f2", async () => {
     const { linhas, texto } = await ensaiar({ mexer: ({ hub }) => troca(hub.db, "public.gancho_token", "return nega('Sem acesso a este sistema.');", "null;") });
     expect([linhas["d2.sem_acesso"], linhas["f2.nao_entra_de_novo"]], texto).toEqual(["falhou", "falhou"]);

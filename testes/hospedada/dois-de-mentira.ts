@@ -33,8 +33,12 @@ export class Rede {
   hubNoAr = true;
   chamadasDeFuncao = 0;
   readonly passou: string[] = [];
+  /** Tropeço plantado: se devolver uma resposta, ela vale no lugar da verdadeira. */
+  tropeco: ((url: URL, init: RequestInit) => Response | null) | null = null;
   buscar = async (endereco: string, init: RequestInit = {}): Promise<Response> => {
     const url = new URL(endereco);
+    const plantada = this.tropeco?.(url, init);
+    if (plantada) return plantada;
     const alvo = url.origin === HUB ? this.hub : url.origin === SISTEMA ? this.sistema : null;
     if (!alvo || (alvo === this.hub && !this.hubNoAr)) throw new TypeError("fetch failed");
     if (!url.pathname.startsWith("/functions/v1/")) return alvo.buscar(endereco, init);
@@ -50,6 +54,10 @@ export class HubDeMentira extends SupabaseDeMentira {
   assimetrica = true;
   /** Defeito plantado: o token de identidade sai assinado com outra chave. */
   assinaturaErrada = false;
+  /** O que o token de identidade diz de si: com que algoritmo e com qual chave foi assinado. */
+  cabecalho = { alg: "ES256", kid: "k1" };
+  /** Defeito plantado: o Hub entrega o token, mas sem o token de identidade. */
+  semIdentidade = false;
   private readonly clientes = new Map<string, { segredo: string; voltas: string[] }>();
   private readonly pedidos = new Map<string, Autorizacao>();
   private par?: webcrypto.CryptoKeyPair;
@@ -137,7 +145,8 @@ export class HubDeMentira extends SupabaseDeMentira {
       if (e) return resposta(e.http_code, { code: e.http_code, msg: e.message });
     }
     const email = (await this.db.query<{ email: string }>("select email from auth.users where id = $1", [a.usuario])).rows[0]!.email;
-    const texto = `${b64(JSON.stringify({ alg: "ES256", kid: "k1" }))}.${b64(JSON.stringify({ iss: `${HUB}/auth/v1`, aud: id, sub: a.usuario, email, email_verified: true, ...(a.nonce ? { nonce: a.nonce } : {}) }))}`;
+    if (this.semIdentidade) return resposta(200, { access_token: "x" });
+    const texto = `${b64(JSON.stringify(this.cabecalho))}.${b64(JSON.stringify({ iss: `${HUB}/auth/v1`, aud: id, sub: a.usuario, email, email_verified: true, ...(a.nonce ? { nonce: a.nonce } : {}) }))}`;
     const chave = this.assinaturaErrada ? ((await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as webcrypto.CryptoKeyPair) : await this.chaves();
     const s = await webcrypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, chave.privateKey, Buffer.from(texto));
     return resposta(200, { access_token: "x", id_token: `${texto}.${b64(new Uint8Array(s))}` });
@@ -177,7 +186,8 @@ export class SistemaDeMentira extends SupabaseDeMentira {
     const ida = this.idas.get(q.get("state")!)!;
     if (q.get("error")) return erro(q.get("error")!, q.get("error_description") ?? "");
     const t = await this.rede.buscar(`${HUB}/auth/v1/oauth/token`, { method: "POST", headers: { authorization: `Basic ${Buffer.from(`${String(this.provedor!.client_id)}:${String(this.provedor!.client_secret)}`).toString("base64")}` }, body: new URLSearchParams({ grant_type: "authorization_code", code: q.get("code")! }).toString() });
-    const pessoa = t.ok ? (JSON.parse(Buffer.from(((await t.json()) as { id_token: string }).id_token.split(".")[1]!, "base64url").toString()) as { sub: string; email: string }) : null;
+    const identidade = t.ok ? ((await t.json()) as { id_token?: string }).id_token : undefined;
+    const pessoa = identidade ? (JSON.parse(Buffer.from(identidade.split(".")[1]!, "base64url").toString()) as { sub: string; email: string }) : null;
     if (!pessoa || pessoa.email === this.trocaFalhaPara) return erro("unexpected_failure", "Unable to exchange external code");
     let usuario = (await this.db.query<{ user_id: string }>("select user_id from auth.identities where provider = 'custom:hub' and provider_id = $1", [pessoa.sub])).rows[0]?.user_id;
     if (!usuario) {

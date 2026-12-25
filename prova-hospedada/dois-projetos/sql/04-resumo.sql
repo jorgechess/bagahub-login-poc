@@ -1,7 +1,7 @@
 -- O resultado, no SISTEMA: 18 itens. Item que não rodou aparece como "não rodou" e nunca vale como passou.
 -- Repetição: "falhou" fica para sempre. "erro" cede ao resultado da última vez, mas NUNCA some: a coluna
--- "repeticao" conta quantos erros houve em cada item, e toda etapa que já deu erro aparece no fim, com o motivo,
--- mesmo depois de repetida com sucesso.
+-- "repeticao" conta quantos erros houve em cada item, "motivos_dos_erros" diz cada motivo, e toda etapa que já deu
+-- erro ganha uma linha, mesmo depois de repetida com sucesso.
 with previstos (item, o_que_responde) as (values
   ('i1.protecoes_de_pe',                     'os gatilhos do sistema foram criados e estão ligados'),
   ('a1.hub_publica_descoberta',              'o Hub hospedado publica descoberta e chave assimétrica'),
@@ -32,13 +32,14 @@ with previstos (item, o_que_responde) as (values
          case when vezes > 1 then format('rodou %s vezes, %s com erro', vezes, erros) end as repeticao
   from ordenado where lugar = 1
 ), motivos as (
-  select item, jsonb_agg(visto -> 'motivo' order by id) as motivos from public.prova_resultado
-  where estado = 'erro' and item like 'etapa.%' group by item
+  -- o motivo escrito; quando o item não tem um, tudo o que ele viu na vez do erro
+  select item, jsonb_agg(coalesce(visto -> 'motivo', visto) order by id) as motivos from public.prova_resultado
+  where estado = 'erro' group by item
 )
-select p.item, p.o_que_responde, coalesce(v.estado, 'não rodou') as estado, v.repeticao, v.visto
-from previstos p left join vale v using (item)
+select p.item, p.o_que_responde, coalesce(v.estado, 'não rodou') as estado, v.repeticao, m.motivos as motivos_dos_erros, v.visto
+from previstos p left join vale v using (item) left join motivos m using (item)
 union all
 select v.item, case when v.estado = 'passou' then 'esta etapa deu erro e foi repetida até o fim' else 'a etapa parou no meio' end,
-       v.estado, v.repeticao, jsonb_build_object('motivosDosErros', m.motivos)
-from vale v join motivos m using (item) where v.erros > 0
+       v.estado, v.repeticao, m.motivos, null
+from vale v join motivos m using (item) where v.item like 'etapa.%'
 order by 1;

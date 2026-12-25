@@ -54,8 +54,17 @@ export const MSG = {
   semCadastro: "Pessoa sem cadastro ativo no Hub",
   semAcesso: "Sem acesso a este sistema",
   peloHub: "Entre pelo Hub",
+  retiradaLocal: "Acesso retirado neste sistema",
+  encerrada: "Sessão encerrada: sem acesso confirmado pelo Hub",
   identidade: "Error creating identity",
 };
+
+// A regra de todos os itens: tropeço do serviço (429, 5xx, resposta que não se entende) é sempre "erro".
+// "passou" e "falhou" pedem prova do motivo, porque "falhou" fica para sempre no resumo.
+/** O gancho do SISTEMA recusou: 403 e a mensagem dele. */
+const ganchoRecusou = (r: { status: number; texto: string }, ...mensagens: string[]) => r.status === 403 && mensagens.some((m) => r.texto.includes(m));
+/** O gancho do HUB recusou por falta de acesso: 4xx de recusa (429 não é) e a mensagem dele. */
+const hubNegou = (t: Livre) => t.status >= 400 && t.status < 500 && t.status !== 429 && String(t.resposta).includes(MSG.semAcesso);
 
 const json = (status: number, corpo: unknown) => new Response(JSON.stringify(corpo), { status, headers: { "content-type": "application/json" } });
 const b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -223,7 +232,13 @@ async function comando(p: Projeto, sistema: string, seg: Pacote, f: Livre): Prom
     const id = await p.criarConta(`sem_cadastro_${sortear(6).toLowerCase().replace(/[^a-z0-9]/g, "x")}@${INTERNO}`, senha);
     const u = await p.admin(`/users/${id}`, undefined, "GET");
     const r = await p.pedir(`${p.amb.url}/auth/v1/token?grant_type=password`, { method: "POST", headers: Projeto.cab(p.amb.publica), body: JSON.stringify({ email: u.corpo?.email, password: senha }) });
-    return { ligado: !r.ok && r.texto.includes(MSG.semCadastro), resposta: r.ok ? "(entrou)" : r.texto };
+    return { ligado: ganchoRecusou(r, MSG.semCadastro), entrou: r.ok, status: r.status, resposta: r.ok ? "(entrou)" : r.texto };
+  }
+  if (f.acao === "revogacao_funciona") {
+    // A função do banco do Hub engole o próprio erro e devolve false; o gatilho da retirada ignora esse retorno.
+    // Aqui ela é chamada de novo, com o mesmo dono e as mesmas permissões, só para o retorno aparecer.
+    const r = await p.rpc("revogar_consentimento", { p_pessoa: f.pessoa, p_client: seg.cliente.id });
+    return { consegue: r.ok && typeof r.corpo === "boolean" ? r.corpo : `não respondeu (${r.status}): ${r.texto}` };
   }
   if (f.acao === "pessoa") {
     const email = `${f.nick}@${INTERNO}`;
@@ -266,25 +281,31 @@ async function comando(p: Projeto, sistema: string, seg: Pacote, f: Livre): Prom
       headers: { apikey: p.amb.publica, authorization: `Basic ${btoa(`${c.id}:${c.segredo}`)}`, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "authorization_code", code: f.codigo, redirect_uri: c.volta, code_verifier: f.verificador }).toString(),
     });
-    if (!r.ok || !r.corpo?.id_token) return { ok: false, status: r.status, resposta: r.ok ? "(sem token de identidade)" : r.texto };
-    return { ok: true, status: r.status, identidade: await conferirTokenDeIdentidade(p, r.corpo.id_token, c.id, f.nonce) };
+    // Saiu token, com ou sem token de identidade: o Hub deixou entrar. É isso que decide "sem acesso" e "retirada".
+    const saiuToken = r.ok && Boolean(r.corpo?.access_token || r.corpo?.id_token);
+    if (!saiuToken) return { saiuToken, status: r.status, resposta: r.ok ? "(200 sem token nenhum)" : r.texto };
+    if (!r.corpo.id_token) return { saiuToken, status: r.status, resposta: "(saiu token, sem token de identidade)", naoConferi: "não veio token de identidade" };
+    return { saiuToken, status: r.status, resposta: "(saiu token)", ...(await conferirTokenDeIdentidade(p, r.corpo.id_token, c.id, f.nonce)) };
   }
   throw new Error("comando desconhecido");
 }
 
-/** A mesma conferência que um sistema faz no token de identidade: assinatura com a chave publicada, emissor e destino. */
-async function conferirTokenDeIdentidade(p: Projeto, token: string, cliente: string, nonce: string): Promise<Livre> {
+/**
+ * A mesma conferência que um sistema faz no token de identidade: assinatura com a chave publicada, emissor e destino.
+ * Devolve `identidade` (conferi, e isto é o que vi) ou `naoConferi` (faltou com que conferir): são coisas diferentes.
+ */
+async function conferirTokenDeIdentidade(p: Projeto, token: string, cliente: string, nonce: string): Promise<{ identidade: Livre } | { naoConferi: string }> {
   const cab = parte(token, 0);
   const dados = parte(token, 1);
-  const chaves = (await p.pedir(`${p.amb.url}/auth/v1/.well-known/jwks.json`)).corpo?.keys as (JsonWebKey & { kid?: string })[] | undefined;
-  const jwk = chaves?.find((k) => k.kid === cab.kid);
-  let assinatura = false;
-  if (jwk && cab.alg === "ES256") {
-    const k = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-    const [a, b, s] = token.split(".");
-    assinatura = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, k, deB64(s!), new TextEncoder().encode(`${a}.${b}`));
-  }
-  return { algoritmo: cab.alg, assinaturaConfere: assinatura, emissorCerto: dados.iss === `${p.amb.url}/auth/v1`, destinoCerto: [dados.aud].flat().includes(cliente), nonceCerto: dados.nonce === nonce, sub: dados.sub };
+  if (cab.alg !== "ES256") return { naoConferi: `o token veio assinado em ${cab.alg}, e a prova só sabe conferir ES256` };
+  const publicadas = await p.pedir(`${p.amb.url}/auth/v1/.well-known/jwks.json`);
+  if (!publicadas.ok || !Array.isArray(publicadas.corpo?.keys)) return { naoConferi: `as chaves do Hub não vieram (${publicadas.status}): ${publicadas.texto}` };
+  const jwk = (publicadas.corpo.keys as (JsonWebKey & { kid?: string })[]).find((k) => k.kid === cab.kid);
+  if (!jwk) return { naoConferi: "a chave que assinou o token não está entre as publicadas" };
+  const k = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+  const [a, b, s] = token.split(".");
+  const assinatura = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, k, deB64(s!), new TextEncoder().encode(`${a}.${b}`));
+  return { identidade: { algoritmo: cab.alg, assinaturaConfere: assinatura, emissorCerto: dados.iss === `${p.amb.url}/auth/v1`, destinoCerto: [dados.aud].flat().includes(cliente), nonceCerto: dados.nonce === nonce, sub: dados.sub } };
 }
 
 // --------------------------------------------------------------------------------------------- no sistema
@@ -307,6 +328,8 @@ interface Volta {
   verificador: string;
   recusa: string;
   consentimento: "pedido" | "já dado";
+  /** O erro que o próprio Hub pôs no endereço de volta, ou null se ele mandou um código. */
+  erroDoHub: string | null;
 }
 
 class Roteiro {
@@ -376,7 +399,7 @@ class Roteiro {
     } else pedido = await this.p.destino(`${base}/authorize?${q}`, Projeto.cab(this.p.amb.publica));
     const { volta, consentimento } = await this.consentir(pedido, tokenDoHub, o.decisao ?? "approve");
     const fim = (await this.p.destino(volta)).searchParams;
-    return { codigo: fim.get("code"), verificador, consentimento, recusa: fim.get("code") ? "" : `${fim.get("error_code") ?? fim.get("error") ?? ""}: ${fim.get("error_description") ?? ""}` };
+    return { codigo: fim.get("code"), verificador, consentimento, erroDoHub: new URL(volta).searchParams.get("error"), recusa: fim.get("code") ? "" : `${fim.get("error_code") ?? fim.get("error") ?? ""}: ${fim.get("error_description") ?? ""}` };
   }
   private token = (tipo: string, corpo: Livre) => this.p.pedir(`${this.p.amb.url}/auth/v1/token?grant_type=${tipo}`, { method: "POST", headers: Projeto.cab(this.p.amb.publica), body: JSON.stringify(corpo) });
   private async entrar(tokenDoHub: string, o: { ligar?: string } = {}): Promise<Volta & { r: Resp | null; acesso: string | null; renovacao: string | null }> {
@@ -395,6 +418,11 @@ class Roteiro {
     const l = await this.linhas("registros", token);
     return l.length === 1 && l[0] === `registro de ${x.conta.id}`;
   };
+  /**
+   * Controle de quem devia ler e não leu: o mesmo token lê a tabela sem trava? Se lê, quem barrou foi a trava, e
+   * "falhou" está provado. Se não lê, o defeito é outro, e o item é "erro".
+   */
+  private semTrava = async (token: string | null) => (token ? (await this.linhas("linha_de_base", token)).length : 0);
   /** A conferência que o servidor do sistema faz depois de cada entrada. */
   private conferir = async (x: Pessoa) => {
     const g = await sincronizar(this.p, this.hub, await this.seg(), x.hubId, "entrada");
@@ -408,7 +436,7 @@ class Roteiro {
     const { verificador, desafio } = await this.pkce();
     const pedido = new URL(`${this.hub}/auth/v1/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: (await this.seg()).cliente.id, redirect_uri: `${this.p.amb.url}/auth/v1/callback`, scope: "openid email profile", state: sortear(8), code_challenge: desafio, code_challenge_method: "S256" })}`);
     const codigo = new URL((await this.consentir(pedido, tokenDoHub, "approve")).volta).searchParams.get("code");
-    return codigo ? this.time({ acao: "trocar", cliente: "a", codigo, verificador }) : { ok: false, resposta: "o Hub não deu código" };
+    return codigo ? this.time({ acao: "trocar", cliente: "a", codigo, verificador }) : { saiuToken: false, status: 0, resposta: "o Hub não deu código" };
   }
   /** Renova a sessão guardada: o token vale 1 hora, e a prova pode demorar mais que isso. */
   private async sessaoRenovada(nome: string): Promise<{ acesso: string; renovacao: string }> {
@@ -485,8 +513,8 @@ class Roteiro {
 
     // a4: o gancho do Hub está ligado? Sem ele, "sem acesso" e "retirada" falhariam por esquecimento no painel.
     const [, g] = await this.gestos([{ acao: "recomecar" }, { acao: "gancho_ligado" }]);
-    await this.anotar("preparar", "a4.gancho_do_hub_ligado", g.ligado ? "passou" : "erro", { resposta: g.resposta });
-    if (!g.ligado) throw new Error("o gancho do token do Hub não está ligado no painel");
+    await this.anotar("preparar", "a4.gancho_do_hub_ligado", g.ligado ? "passou" : "erro", { status: g.status, resposta: g.resposta });
+    if (!g.ligado) throw new Error(g.entrou ? "o gancho do token do Hub não está ligado no painel" : `não deu para saber se o gancho do Hub está ligado (${g.status}): ${g.resposta}`);
 
     // As pessoas. O e-mail da conta no sistema decide o caminho: igual ao do Hub, o Auth liga sozinho.
     const { ana_prova: ana, beto_real: beto } = (await this.semear([
@@ -520,14 +548,18 @@ class Roteiro {
     }
     await this.conferir(ana);
     const leu = await this.le(um.acesso, ana);
-    await this.anotar("entrada", "b1.entra_pelo_hub", marca !== ana.hubId || !leu ? "falhou" : um.consentimento === "pedido" ? "passou" : "erro", { marcaCerta: marca === ana.hubId, leuOProprioRegistro: leu, consentimento: um.consentimento });
+    const base = await this.semTrava(um.acesso);
+    await this.anotar("entrada", "b1.entra_pelo_hub", marca !== ana.hubId || (!leu && base === 1) ? "falhou" : leu && um.consentimento === "pedido" ? "passou" : "erro", { marcaCerta: marca === ana.hubId, leuOProprioRegistro: leu, tabelaSemTrava: base, consentimento: um.consentimento });
 
     await this.p.lembrar("entrada", { provada: marca === ana.hubId && leu });
 
     // b2: de novo, com a mesma sessão do Hub: sem senha e sem nova pergunta
     const dois = await this.entrar(noHub);
     const leuDeNovo = await this.le(dois.acesso, ana);
-    await this.anotar("entrada", "b2.segunda_vez_sem_senha", dois.acesso && leuDeNovo && dois.consentimento === "já dado" ? "passou" : dois.acesso ? "falhou" : "erro", { senhasDigitadas: 1, consentimento: dois.consentimento, leuOProprioRegistro: leuDeNovo, recusa: dois.recusa });
+    const baseDeNovo = await this.semTrava(dois.acesso);
+    // Pedir o consentimento de novo já é a falha, saia token ou não: o Hub respondeu 200 e perguntou outra vez.
+    const falhouDeNovo = dois.consentimento === "pedido" || (dois.acesso !== null && !leuDeNovo && baseDeNovo === 1);
+    await this.anotar("entrada", "b2.segunda_vez_sem_senha", falhouDeNovo ? "falhou" : leuDeNovo ? "passou" : "erro", { senhasDigitadas: 1, consentimento: dois.consentimento, leuOProprioRegistro: leuDeNovo, tabelaSemTrava: baseDeNovo, recusa: dois.recusa, status: dois.r?.status, resposta: dois.acesso ? "(saiu token)" : dois.r?.texto });
     await this.p.lembrar("sessao_ana", { acesso: dois.acesso, renovacao: dois.renovacao });
 
     // b3: outro sistema, a mesma sessão do Hub. Aqui o token de identidade é aberto e conferido
@@ -536,9 +568,9 @@ class Roteiro {
     const pedido = new URL(`${this.hub}/auth/v1/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: (await this.seg()).clienteB.id, redirect_uri: `${this.hub}/functions/v1/prova/volta-b`, scope: "openid email profile", state: sortear(8), nonce, code_challenge: desafio, code_challenge_method: "S256" })}`);
     const volta = new URL((await this.consentir(pedido, noHub, "approve")).volta);
     const t = await this.time({ acao: "trocar", cliente: "b", codigo: volta.searchParams.get("code"), verificador, nonce });
-    const i = t.identidade ?? {};
-    const certo = i.assinaturaConfere && i.emissorCerto && i.destinoCerto && i.nonceCerto && i.sub === ana.hubId;
-    await this.anotar("entrada", "b3.outro_sistema_e_token_de_identidade", !t.ok ? "erro" : certo ? "passou" : "falhou", { ...t, identidade: { ...i, sub: i.sub === ana.hubId ? "(a pessoa certa)" : "(outra pessoa)" } });
+    const i = t.identidade; // só existe se a assinatura pôde ser conferida; senão, t.naoConferi diz por quê
+    const certo = i && i.assinaturaConfere && i.emissorCerto && i.destinoCerto && i.nonceCerto && i.sub === ana.hubId;
+    await this.anotar("entrada", "b3.outro_sistema_e_token_de_identidade", !i ? "erro" : certo ? "passou" : "falhou", { ...t, ...(i ? { identidade: { ...i, sub: i.sub === ana.hubId ? "(a pessoa certa)" : "(outra pessoa)" } } : {}) });
   }
 
   /** "falhou" fica para sempre no resumo. Sem a entrada da pessoa certa provada, o defeito pode ser da montagem. */
@@ -549,22 +581,27 @@ class Roteiro {
   private async ligacao(): Promise<void> {
     await this.soDepoisDaEntrada();
     const beto = await this.pessoa("beto_real");
+    if ((await this.identidades(beto.conta.id)).length > 0) throw new Error("a conta do Beto já está ligada, de uma vez anterior: recomeçar pela etapa preparar");
     const noHub = await this.sessaoNoHub(beto);
     const antigo = await this.token("password", { email: beto.conta.email, password: beto.conta.senha });
     if (!antigo.ok) throw new Error(`a sessão da primeira ligação não abriu (${antigo.status}): ${antigo.texto}`);
     const tk = antigo.corpo.access_token as string;
 
-    // c1: dizer não na tela de consentimento
+    // c1: dizer não na tela de consentimento. Só mede se a pergunta foi feita.
     const nao = await this.pelaPorta(noHub, { ligar: tk, decisao: "deny" });
     const ids = await this.identidades(beto.conta.id);
-    await this.anotar("ligacao", "c1.negar_consentimento", nao.codigo || ids.length > 0 ? "falhou" : /access_denied/.test(nao.recusa) ? "passou" : "erro", { recusa: nao.recusa, identidadesNaConta: ids.length });
+    const perguntou = nao.consentimento === "pedido";
+    const negou = nao.erroDoHub === "access_denied" && nao.recusa.includes("access_denied");
+    await this.anotar("ligacao", "c1.negar_consentimento", !perguntou ? "erro" : nao.codigo || ids.length > 0 ? "falhou" : negou ? "passou" : "erro", { consentimento: nao.consentimento, respostaDoHub: nao.erroDoHub, recusa: nao.recusa, identidadesNaConta: ids.length });
+    if (!perguntou) throw new Error("o Hub já tinha o consentimento do Beto, e o \"não\" nem foi perguntado: recomeçar pela etapa preparar");
 
     // c2: a primeira ligação, de quem tem conta com outro e-mail
     const antes = { registros: (await this.linhas("registros", tk)).length, tabelaSemTrava: (await this.linhas("linha_de_base", tk)).length };
     const lig = await this.entrar(noHub, { ligar: tk });
     if (lig.acesso) await this.conferir(beto);
     const leu = await this.le(lig.acesso, beto);
-    await this.anotar("ligacao", "c2.primeira_ligacao", antes.registros > 0 ? "falhou" : !lig.acesso || antes.tabelaSemTrava !== 1 ? "erro" : leu ? "passou" : "falhou", { antesDeLigar: antes, leuDepoisDeLigar: leu, recusa: lig.recusa || lig.r?.texto.slice(0, lig.acesso ? 0 : 200) });
+    const base = await this.semTrava(lig.acesso);
+    await this.anotar("ligacao", "c2.primeira_ligacao", antes.registros > 0 || (lig.acesso && !leu && base === 1) ? "falhou" : leu && antes.tabelaSemTrava === 1 ? "passou" : "erro", { antesDeLigar: antes, leuDepoisDeLigar: leu, tabelaSemTravaDepois: base, recusa: lig.recusa || lig.r?.texto.slice(0, lig.acesso ? 0 : 200) });
     await this.p.lembrar("sessao_beto", { acesso: lig.acesso, renovacao: lig.renovacao });
   }
 
@@ -582,12 +619,13 @@ class Roteiro {
     await this.anotar("recusas", "d1.pessoa_errada", e.acesso || ids.length !== 1 || ids[0] !== beto.hubId ? "falhou" : !e.codigo && provado ? "passou" : "erro", { recusaDoAuth: e.recusa, oGatilhoRecusa: gatilho.corpo ?? gatilho.texto, soAIdentidadeCertaNaConta: ids.length === 1 && ids[0] === beto.hubId });
 
     // d2: cadastrado no Hub, sem acesso ao sistema. Pelo caminho inteiro não entra; e o Hub diz o motivo.
+    // Código de entrada no sistema já é falha: o Auth só o cria depois de o Hub ter entregue o token da pessoa.
     const yuri = await this.pessoa("yuri_prova");
     const noHub = await this.sessaoNoHub(yuri);
     const y = await this.entrar(noHub);
     const t = await this.oQueOHubDiz(noHub);
     const nada = (await this.identidades(yuri.conta.id)).length === 0;
-    await this.anotar("recusas", "d2.sem_acesso", y.acesso || t.ok || !nada ? "falhou" : String(t.resposta).includes(MSG.semAcesso) ? "passou" : "erro", { noSistema: y.recusa, respostaDoHub: t.resposta, nadaLigadoNaConta: nada });
+    await this.anotar("recusas", "d2.sem_acesso", y.codigo || t.saiuToken || !nada ? "falhou" : hubNegou(t) ? "passou" : "erro", { noSistema: y.recusa || "(o sistema deu código de entrada)", statusDoHub: t.status, respostaDoHub: t.resposta, nadaLigadoNaConta: nada });
   }
 
   /** O time ligou a pessoa à conta errada, ela entrou, e o time corrige. Não é repasse: a conta certa já era dela. */
@@ -610,8 +648,9 @@ class Roteiro {
     const lig = antigo.ok ? await this.entrar(noHub, { ligar: antigo.corpo.access_token }) : null;
     if (lig?.acesso) await this.conferir(corrigida);
     const leCerta = await this.le(lig?.acesso ?? null, corrigida);
+    const baseCerta = await this.semTrava(lig?.acesso ?? null);
     const saiu = depois.lidosNaContaErrada === 0 && depois.identidadesNaErrada === 0;
-    await this.anotar("correcao", "e1.correcao_de_ligacao_errada", !saiu ? "falhou" : depois.tabelaSemTrava !== 1 || !antigo.ok || !lig?.acesso ? "erro" : leCerta ? "passou" : "falhou", { oEnganoValia: lia, depoisDaCorrecao: depois, ligouELeuAContaCerta: leCerta, recusa: lig?.recusa ?? antigo.texto.slice(0, antigo.ok ? 0 : 200) });
+    await this.anotar("correcao", "e1.correcao_de_ligacao_errada", !saiu || (lig?.acesso && !leCerta && baseCerta === 1) ? "falhou" : leCerta && depois.tabelaSemTrava === 1 ? "passou" : "erro", { oEnganoValia: lia, depoisDaCorrecao: depois, ligouELeuAContaCerta: leCerta, tabelaSemTravaNaCerta: baseCerta, recusa: lig?.recusa ?? antigo.texto.slice(0, antigo.ok ? 0 : 200) });
   }
 
   private async retirada(): Promise<void> {
@@ -627,11 +666,17 @@ class Roteiro {
     const le = (await this.linhas("registros", s.acesso)).length;
     const semTrava = (await this.linhas("linha_de_base", s.acesso)).length;
     const renova = await this.token("refresh_token", { refresh_token: s.renovacao });
-    await this.anotar("retirada", "f1.retirada_chega", le > 0 || renova.ok ? "falhou" : entregues >= 1 && semTrava === 1 ? "passou" : "erro", { avisosEntregues: entregues, segundos, registrosLidos: le, tabelaSemTrava: semTrava, renovacao: renova.status });
-    // e não entra de novo: o consentimento foi revogado e o gancho do Hub nega, com o motivo dele
+    await this.anotar("retirada", "f1.retirada_chega", le > 0 || renova.ok ? "falhou" : entregues >= 1 && semTrava === 1 && ganchoRecusou(renova, MSG.encerrada) ? "passou" : "erro", { avisosEntregues: entregues, segundos, registrosLidos: le, tabelaSemTrava: semTrava, renovacao: renova.status, respostaDaRenovacao: renova.ok ? "(renovou)" : renova.texto });
+    // f2: e não entra de novo, porque o gancho do Hub nega, com o motivo dele. É só isso que decide o item.
+    // O consentimento devia ter sido revogado junto; se não foi, a entrada segue barrada, mas o time precisa saber.
     const de_novo = await this.entrar(noHub);
     const t = await this.oQueOHubDiz(noHub);
-    await this.anotar("retirada", "f2.nao_entra_de_novo", de_novo.acesso || t.ok ? "falhou" : String(t.resposta).includes(MSG.semAcesso) ? "passou" : "erro", { consentimentoPedidoDeNovo: de_novo.consentimento === "pedido", noSistema: de_novo.recusa, respostaDoHub: t.resposta });
+    const pediuDeNovo = de_novo.consentimento === "pedido";
+    const revogacao = await this.time({ acao: "revogacao_funciona", pessoa: ana.hubId }).then((r) => r.consegue, (e) => `não respondeu: ${erroDe(e)}`);
+    await this.anotar("retirada", "f2.nao_entra_de_novo", de_novo.codigo || t.saiuToken ? "falhou" : hubNegou(t) ? "passou" : "erro", {
+      ...(pediuDeNovo && revogacao === true ? {} : { ATENCAO: "a revogação do consentimento na retirada não ficou provada: ver consentimentoPedidoDeNovo e oBancoDoHubConsegueRevogar. Não muda o resultado deste item" }),
+      consentimentoPedidoDeNovo: pediuDeNovo, oBancoDoHubConsegueRevogar: revogacao, noSistema: de_novo.recusa || "(o sistema deu código de entrada)", statusDoHub: t.status, respostaDoHub: t.resposta,
+    });
     // Controle das etapas seguintes: a pergunta que vai servir para notar o sumiço do Hub tem resposta agora.
     if (!(await this.hubResponde())) throw new Error("o Hub está no ar e a pergunta de vida dele não respondeu: o sumiço não poderia ser medido");
     await this.p.lembrar("hub_respondia", { em: agoraDe(this.p.amb) });
@@ -639,12 +684,16 @@ class Roteiro {
 
   // As duas últimas etapas rodam DEPOIS de o projeto do Hub ser apagado. Não há como repeti-las com o Hub de volta.
 
+  /** O que veio na última pergunta de vida ao Hub. Vai para o resultado: "não respondeu" pode ter muitas caras. */
+  private ultimaDoHub = "";
   private async hubResponde(): Promise<boolean> {
     try {
       const seg = await this.seg();
       const r = await this.p.pedir(`${this.hub}/rest/v1/rpc/ping_sistema`, { method: "POST", headers: Projeto.cab(seg.publicaDoHub), body: JSON.stringify({ p_sistema: "a", p_chave: seg.chaveDoSistema }), signal: AbortSignal.timeout(5000) });
+      this.ultimaDoHub = `${r.status}: ${r.texto.slice(0, 120)}`;
       return r.ok && r.corpo === true;
-    } catch {
+    } catch (e) {
+      this.ultimaDoHub = `sem resposta: ${erroDe(e)}`;
       return false;
     }
   }
@@ -665,19 +714,31 @@ class Roteiro {
     const agora = agoraDe(this.p.amb);
     await this.p.mudar("PATCH", "hub_reserva", "id=eq.true", { ligado: true, motivo: "automatica", desde: new Date(agora).toISOString(), expira_em: new Date(agora + 12 * 3600_000).toISOString() });
     const comReserva = await this.le(s.acesso, beto);
-    await this.anotar("sumiu", "g1.reserva_mantem_quem_esta_dentro", semReserva > 0 ? "erro" : comReserva ? "passou" : "falhou", { segundosSemResposta: Math.round((agora - t0) / 1000), lidosSemAReserva: semReserva, leuComAReserva: comReserva, relogioAdiantado: "a idade da última conferência" });
+    // "falhou" só com a reserva comprovadamente ligada e o mesmo token lendo a tabela sem trava
+    const ligada = (await this.p.rpc("reserva_ligada")).corpo === true;
+    const base = await this.semTrava(s.acesso);
+    await this.anotar("sumiu", "g1.reserva_mantem_quem_esta_dentro", semReserva > 0 ? "erro" : comReserva ? "passou" : ligada && base === 1 ? "falhou" : "erro", { segundosSemResposta: Math.round((agora - t0) / 1000), ultimaRespostaDoHub: this.ultimaDoHub, lidosSemAReserva: semReserva, reservaLigada: ligada, leuComAReserva: comReserva, tabelaSemTrava: base, relogioAdiantado: "a idade da última conferência" });
   }
   private async reserva(): Promise<void> {
     if (await this.hubResponde()) throw new Error("o Hub responde: esta etapa só vale sem ele");
-    const ligada = (await this.p.rpc("reserva_ligada")).corpo;
-    if (ligada !== true) throw new Error("a reserva não está ligada: rodar a etapa sumiu antes");
+    const ligada = await this.p.rpc("reserva_ligada");
+    if (!ligada.ok) throw new Error(`não li se a reserva está ligada (${ligada.status}): ${ligada.texto}`);
+    if (ligada.corpo !== true) throw new Error("a reserva não está ligada: rodar a etapa sumiu antes");
     const beto = await this.pessoa("beto_real");
     const ana = await this.pessoa("ana_prova");
     const b = await this.token("password", { email: beto.conta.email, password: beto.conta.senha });
-    const leu = await this.le(b.ok ? b.corpo.access_token : null, beto);
-    await this.anotar("reserva", "g2.ativa_entra_pela_reserva", b.ok && leu ? "passou" : "falhou", { status: b.status, leu, resposta: b.ok ? undefined : b.texto });
+    const acesso = b.ok ? (b.corpo.access_token as string) : null;
+    const leu = await this.le(acesso, beto);
+    const base = await this.semTrava(acesso);
+    // "falhou": o gancho recusou, com a mensagem dele, ou saiu token e a trava não deixou ler. Um 429 não é recusa.
+    const barrado = ganchoRecusou(b, MSG.peloHub, MSG.retiradaLocal) || (b.ok && !leu && base === 1);
+    await this.anotar("reserva", "g2.ativa_entra_pela_reserva", leu ? "passou" : barrado ? "falhou" : "erro", { status: b.status, leu, tabelaSemTrava: base, resposta: b.ok ? "(saiu token)" : b.texto });
+    // g3: a mensagem do gancho é a mesma para qualquer recusa. O motivo se prova pelo estado guardado no sistema.
+    const estado = await this.p.ler("hub_estado", `select=ativo&user_id=eq.${ana.conta.id}`);
+    if (!estado.ok || estado.corpo?.length !== 1) throw new Error(`não li o estado de quem perdeu o acesso (${estado.status}): ${estado.texto}`);
+    const retirada = estado.corpo[0].ativo === false;
     const a = await this.token("password", { email: ana.conta.email, password: ana.conta.senha });
-    await this.anotar("reserva", "g3.retirada_nao_entra", a.ok ? "falhou" : a.status < 500 && a.texto.includes(MSG.peloHub) ? "passou" : "erro", { status: a.status, resposta: a.ok ? "(saiu token)" : a.texto });
+    await this.anotar("reserva", "g3.retirada_nao_entra", a.ok ? "falhou" : retirada && ganchoRecusou(a, MSG.peloHub) ? "passou" : "erro", { status: a.status, oSistemaSabeDaRetirada: retirada, resposta: a.ok ? "(saiu token)" : a.texto });
   }
 }
 
