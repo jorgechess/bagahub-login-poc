@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { criarHub } from "../../src/web/hub.ts";
+import { criarHub, depoisDaTentativa } from "../../src/web/hub.ts";
 import { criarSistema } from "../../src/web/sistema.ts";
 import { criarFalso } from "../../src/falso/servidor.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
@@ -305,13 +305,34 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     expect((await entrar()).status).toBe(403);
     expect(removidasPeloBanco()).toEqual(["SUB-INTRUSA"]);
   });
-  it("o aviso que encontra a conta com outra pessoa do Hub não conta como entregue (500: volta para a fila)", async () => {
+  it("o aviso que encontra a conta com outra pessoa, com a ligação confirmada: 409, não conta como entregue", async () => {
     respostaDoBanco = [200, "outra_pessoa"];
     const v = await aviso();
-    expect(v.status).toBe(500);
+    expect(v.status).toBe(409);
+    expect(sb.teve("POST", "/rpc/limpar_hub_sub").length).toBe(0);
     respostaDoBanco = [200, "antigo"]; // resposta atrasada sobre a mesma pessoa: nada a fazer, entregue
     expect((await aviso()).status).toBe(200);
     respostaDoBanco = [200, "gravado"];
+  });
+  it("o time deu a conta e recusou antes de o aviso chegar: nada a gravar, entregue, sem laço", async () => {
+    respostaDoBanco = [200, "outra_pessoa"];
+    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "recusada", versao: 9 }] : undefined);
+    expect((await aviso()).status).toBe(200); // antes: 500 para sempre
+    expect(sb.teve("POST", "/rpc/limpar_hub_sub").map((c) => (c.corpo as { p_sub: string }).p_sub)).toEqual(["SUB-X"]);
+    respostaDaLimpeza = [500, {}];
+    expect((await aviso()).status).toBe(500); // limpeza que falhou não conta como entregue
+  });
+  it("a volta do vigia manda limpar as sessões antigas uma vez por hora, não a cada volta", async () => {
+    const outro = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", modoTeste: true, vigiaS: 3600 });
+    const base = await escutar(outro.servidor);
+    try {
+      for (let i = 0; i < 3; i++) await new Navegador().ir(`${base}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: { "x-chave-local": "chave-a" } });
+      expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(3);
+      expect(sb.teve("POST", "/rpc/limpar_sessoes_antigas").length).toBe(1);
+    } finally {
+      outro.parar();
+      outro.servidor.close();
+    }
   });
   it("o número da ligação que o Hub manda segue para o banco, no aviso e na entrada", async () => {
     hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: "conta-1", estado_da_ligacao: "confirmada", versao: 42 }] : c.caminho.includes("/rpc/avisar_ligacao") ? [200, true] : undefined);
@@ -565,6 +586,71 @@ describe("Hub: a checagem de colisão vale também quando o time confirma uma co
     expect((await confirmar({ a_criar: true })).status).toBe(409);
     expect(sistema.teve("POST", "/api/hub/existe")[0]!.corpo).toEqual({ nick: "xis_teste", email: enderecoInterno("xis_teste") });
   });
+});
+
+// ------------------------------------------------------------------------------------- a fila de avisos
+
+describe("fila de avisos do Hub: insiste, espera cada vez mais, e não trava", () => {
+  const agora = new Date("2026-01-01T00:00:00Z");
+  const espera = (status: number, tentativas: number) => {
+    const p = depoisDaTentativa(status, "falhou", tentativas, agora);
+    return p.proxima_em ? (Date.parse(String(p.proxima_em)) - agora.getTime()) / 1000 : null;
+  };
+  it("a espera cresce e tem teto: 1 minuto se o sistema não respondeu, 10 se respondeu com erro", () => {
+    expect([1, 2, 3, 4].map((n) => espera(500, n))).toEqual([4, 8, 16, 32]);
+    expect(espera(500, 1000)).toBe(600);
+    expect(espera(0, 1000)).toBe(60);
+  });
+  it("conta com outra pessoa (409): tenta algumas vezes e desiste; os outros erros não desistem", () => {
+    expect(espera(409, 4)).toBe(32);
+    expect(depoisDaTentativa(409, "falhou", 5, agora)).toEqual({ tentativas: 5, ultimo_erro: "falhou", desistiu_em: agora.toISOString() });
+    for (const s of [0, 500, 503]) expect(depoisDaTentativa(s, "falhou", 500, agora).desistiu_em, String(s)).toBeUndefined();
+  });
+
+  /** Uma fila de mentira que obedece aos filtros da consulta, como a API de dados faria. */
+  interface Linha { id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; entregue_em: string | null; desistiu_em: string | null; proxima_em: string }
+  it("50 avisos que falham sempre não seguram o 51º, e um sistema fora do ar não segura o outro", async () => {
+    const sb = new Mentira();
+    const sisA = new Mentira();
+    const fila: Linha[] = [];
+    const por = (id: number, sistema_id: string, pessoa_id: string) => fila.push({ id, sistema_id, pessoa_id, tipo: "mudanca", tentativas: 0, entregue_em: null, desistiu_em: null, proxima_em: new Date(Date.now() - 1000).toISOString() });
+    for (let i = 1; i <= 50; i++) por(i, "a", "ruim");
+    por(51, "a", "boa");
+    por(52, "b", "do-outro");
+    sb.responder = (c) => {
+      const u = new URL(c.caminho, "http://x.invalid");
+      if (!u.pathname.endsWith("/fila_avisos")) return undefined;
+      if (c.metodo === "PATCH") {
+        const l = fila.find((x) => `eq.${x.id}` === u.searchParams.get("id"))!;
+        Object.assign(l, c.corpo);
+        return [200, [l]];
+      }
+      const ate = (u.searchParams.get("proxima_em") ?? "lte.9999").slice(4);
+      const s = u.searchParams.get("sistema_id");
+      const saida = fila
+        .filter((l) => !l.entregue_em && (!u.searchParams.has("desistiu_em") || !l.desistiu_em) && l.proxima_em <= ate && (!s || s === `eq.${l.sistema_id}`))
+        .sort((x, y) => x.proxima_em.localeCompare(y.proxima_em) || x.id - y.id)
+        .slice(0, Number(u.searchParams.get("limit")));
+      return [200, saida];
+    };
+    sisA.responder = (c) => ((c.corpo as { hub_sub: string }).hub_sub === "ruim" ? [409, { erro: "conflito" }] : [200, {}]);
+    await sb.ligar();
+    await sisA.ligar();
+    // o sistema B está fora do ar: ninguém escuta na porta 1
+    const hub = criarHub({ api: sb.base, web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: sisA.base, b: "http://127.0.0.1:1" }, modoTeste: false });
+    try {
+      for (let i = 0; i < 60 && !fila[50]!.entregue_em; i++) await new Promise((ok) => setTimeout(ok, 100));
+      expect(fila[50]!.entregue_em).toBeTruthy(); // na segunda volta: os 50 foram para trás
+      expect(fila[0]).toMatchObject({ tentativas: 1, entregue_em: null });
+      expect(fila[51]!.entregue_em).toBeNull();
+      expect(fila[51]!.tentativas).toBeGreaterThanOrEqual(1);
+    } finally {
+      hub.parar();
+      hub.servidor.close();
+      await sb.desligar();
+      await sisA.desligar();
+    }
+  }, 10_000);
 });
 
 // ------------------------------------------------------------------------- provedor falso e navegador

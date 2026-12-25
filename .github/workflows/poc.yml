@@ -11,6 +11,15 @@ name: Prova do login central
 
 on:
   workflow_dispatch:
+    inputs:
+      # Um modo por execução: os dois juntos passariam perto do limite de 45 minutos.
+      modo:
+        description: "com-gatilho = o sistema como se instala. sem-gatilho = só para teste: exercita as defesas de trás"
+        type: choice
+        options:
+          - com-gatilho
+          - sem-gatilho
+        default: com-gatilho
 
 permissions:
   contents: read
@@ -22,12 +31,14 @@ concurrency:
 jobs:
   prova:
     runs-on: ubuntu-latest
-    # As execuções completas levaram de 16 a 17 minutos (a maior parte são as esperas da reserva e da janela
-    # de 240 s do banco). Com os casos acrescentados depois, a conta é de até 20. O limite tem folga para
-    # não cortar o teste 6 no meio, sem deixar um trabalho travado rodar por mais de uma hora.
+    # Modo com-gatilho: a última execução completa levou uns 20 minutos (a maior parte são as esperas da
+    # reserva e da janela de 240 s do banco); os casos novos somam de 1 a 3. Modo sem-gatilho: só as perguntas 0 e 3,
+    # mas cada identidade errada suspende a conta por 90 s; a conta é de 15 a 25. O limite tem folga para não
+    # cortar um caso no meio, sem deixar um trabalho travado rodar por mais de uma hora.
     timeout-minutes: 45
     env:
       POC_TESTE: "1"
+      POC_MODO: ${{ inputs.modo }}
       CLOUDFLARED_VERSAO: "2026.12.2"
       CLOUDFLARED_SHA256: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     steps:
@@ -55,6 +66,7 @@ jobs:
         run: |
           mkdir -p resultados
           {
+            echo "## Modo da prova"; echo "$POC_MODO"
             echo "## CLI"; supabase --version
             echo "## Máquina"; nproc; free -m
             echo "## Docker"; docker version --format '{{.Server.Version}}'

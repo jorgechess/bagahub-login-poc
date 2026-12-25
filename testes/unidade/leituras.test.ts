@@ -56,6 +56,13 @@ describe("resumo: parcial e provisório aparecem juntos", () => {
     expect(tambemProvisorio([caso("a", 6, true, "parcial"), caso("b", 6, false, "passou")])).toBe(false);
     expect(tambemProvisorio([caso("a", 6, true, "passou"), caso("b", 6, false, "nao_respondido")])).toBe(false); // esse já é "provisório"
   });
+  it("caso de segurança que rodou e saiu parcial é 'parcial', não 'provisório'; com erro, continua provisório", () => {
+    const ultimaRodada = [caso("6a", 6, true, "passou"), caso("6d", 6, false, "parcial"), caso("6f", 6, true, "parcial")];
+    expect(tambemProvisorio(ultimaRodada)).toBe(false);
+    expect(relatorio(ultimaRodada).resumo.pergunta_6).toBe("parcial");
+    expect(tambemProvisorio([...ultimaRodada, caso("6e", 6, false, "erro")])).toBe(true);
+    expect(relatorio([caso("6a", 6, true, "passou"), caso("6d", 6, false, "parcial")]).resumo.pergunta_6).toBe("parcial"); // nunca "sim"
+  });
   it("o relatório escreve os dois", () => {
     const rel = relatorio([caso("6f", 6, true, "parcial"), caso("6d", 6, false, "nao_respondido"), caso("5", 5, true, "parcial")]);
     expect(rel.resumo.pergunta_6).toBe("parcial e provisorio");
@@ -63,7 +70,8 @@ describe("resumo: parcial e provisório aparecem juntos", () => {
     expect(rel.texto).toContain("**parcial e provisorio**");
   });
   it("o alto do relatório diz se o gatilho existe em A e em B, e avisa quando falta ou não foi medido", () => {
-    const com = (a?: boolean, b?: boolean) => relatorio([{ ...caso("0.1", 0, true, "passou"), evidencia: { gatilhoEmAuthIdentities: { a: { instalado: a }, b: { instalado: b } } } }]).texto;
+    const modoMedidoNoBanco = { a: "com-gatilho", b: "com-gatilho" };
+    const com = (a?: boolean, b?: boolean) => relatorio([{ ...caso("0.1", 0, true, "passou"), evidencia: { modoMedidoNoBanco, gatilhoEmAuthIdentities: { a: { instalado: a }, b: { instalado: b } } } }]).texto;
     const alto = (t: string) => t.split("| Pergunta | Resultado |")[0]!;
     expect(alto(com(true, true))).toContain("Sistema A instalado; Sistema B instalado");
     expect(alto(com(true, true))).not.toContain("Atenção");

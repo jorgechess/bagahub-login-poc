@@ -5,7 +5,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PASTA_RESULTADOS } from "../config.ts";
 import { aplicarProvisorio, codigoDeSaida, completar, resumo, tambemProvisorio, type CasoPrevisto, type ResultadoCaso } from "../lib/veredito.ts";
-import { GRUPOS, semear, type Grupo } from "./casos.ts";
+import { gruposDoModo, semear, type Grupo } from "./casos.ts";
+import { lerModo, type Modo } from "./modo.ts";
 import { Mundo } from "./mundo.ts";
 
 const PERGUNTAS: Record<string, string> = {
@@ -66,22 +67,39 @@ export async function rodarGrupos(grupos: Grupo[], criarMundo: () => Promise<Mun
   return completar(previstos, resultados);
 }
 
-export function relatorio(casos: ResultadoCaso[]): { resumo: Record<string, string>; texto: string; saida: number } {
-  const r = aplicarProvisorio(resumo(casos), casos);
+export function relatorio(casos: ResultadoCaso[], modo: Modo = "com-gatilho"): { resumo: Record<string, string>; texto: string; saida: number } {
+  const tudo = aplicarProvisorio(resumo(casos), casos);
+  // No modo sem-gatilho só parte das perguntas roda. As outras aparecem escritas como "não roda neste modo", e
+  // não contam na saída do processo. As que rodam seguem as mesmas regras de sempre.
+  const doModo = new Set(gruposDoModo(modo).flatMap((g) => g.previstos.map((p) => `pergunta_${p.pergunta}`)));
+  for (const cso of casos) doModo.add(`pergunta_${cso.pergunta}`);
+  const r = Object.fromEntries(Object.entries(tudo).filter(([k]) => doModo.has(k)));
   // "parcial" e "provisório" juntos, quando valem os dois.
   const mostrado: Record<string, string> = {};
-  for (const [k, v] of Object.entries(r)) {
+  for (const k of Object.keys(tudo)) {
+    const v = r[k];
     const n = Number(k.replace("pergunta_", ""));
-    mostrado[k] = v === "parcial" && tambemProvisorio(casos.filter((cso) => cso.pergunta === n)) ? "parcial e provisorio" : v;
+    mostrado[k] = v === undefined ? "não roda neste modo" : v === "parcial" && tambemProvisorio(casos.filter((cso) => cso.pergunta === n)) ? "parcial e provisorio" : v;
   }
   const linhas = ["# Resultado da prova", "", "| Pergunta | Resultado |", "|---|---|"];
   for (const [k, v] of Object.entries(mostrado)) linhas.push(`| ${PERGUNTAS[k]} | **${v.replace("_", " ")}** |`);
-  linhas.splice(2, 0, avisoDoGatilho(casos), "");
+  linhas.splice(2, 0, avisoDoModo(casos, modo), "", avisoDoGatilho(casos), "");
   linhas.push("", "| Caso | Núcleo | Estado | Observação |", "|---|---|---|---|");
   for (const cso of casos) {
     linhas.push(`| ${cso.id} · ${cso.titulo} | ${cso.nucleo ? "sim" : "não"} | ${cso.estado.replace("_", " ")}${cso.semeado ? " (ligação semeada)" : ""} | ${cso.motivo ?? ""} |`);
   }
   return { resumo: mostrado, texto: linhas.join("\n") + "\n", saida: codigoDeSaida(r) };
+}
+
+/** O modo pedido e o que o banco dos sistemas mostrou. Se os dois não batem, o resumo diz em voz alta. */
+export function avisoDoModo(casos: ResultadoCaso[], modo: Modo): string {
+  const medido = (casos.find((c) => c.id === "0.1")?.evidencia as { modoMedidoNoBanco?: Record<string, string> } | undefined)?.modoMedidoNoBanco;
+  const linha =
+    modo === "com-gatilho"
+      ? "**Modo: com-gatilho.** O sistema como ele se instala."
+      : "**Modo: sem-gatilho, SÓ PARA TESTE.** Os gatilhos foram desligados e o \"falhar fechado\" foi anulado, para as defesas de trás trabalharem. Não é o sistema como ele se instala.";
+  if (medido && medido.a === modo && medido.b === modo) return `${linha} Conferido no banco dos dois sistemas.`;
+  return `${linha} **Atenção: ${medido ? `o banco mostrou outro modo (Sistema A: ${medido.a}; Sistema B: ${medido.b})` : "o modo não foi conferido no banco"}.**`;
 }
 
 /** Em qual dos dois mundos a prova correu. "Passou" sem o gatilho vale menos: há um caminho aberto conhecido. */
@@ -99,14 +117,17 @@ export function avisoDoGatilho(casos: ResultadoCaso[]): string {
 
 if (process.argv[1]?.endsWith("rodar.ts")) {
   mkdirSync(PASTA_RESULTADOS, { recursive: true });
-  const casos = await rodarGrupos(GRUPOS, async () => {
+  const modo = lerModo(process.env);
+  console.log(`Modo da prova: ${modo}`);
+  const casos = await rodarGrupos(gruposDoModo(modo), async () => {
     const m = new Mundo();
+    m.prepararModo(modo); // antes de existir qualquer pessoa ou conta
     await semear(m);
     return m;
   });
-  const rel = relatorio(casos);
+  const rel = relatorio(casos, modo);
   writeFileSync(join(PASTA_RESULTADOS, "casos.json"), JSON.stringify(casos, null, 2));
-  writeFileSync(join(PASTA_RESULTADOS, "resumo.json"), JSON.stringify(rel.resumo, null, 2));
+  writeFileSync(join(PASTA_RESULTADOS, "resumo.json"), JSON.stringify({ modo, ...rel.resumo }, null, 2));
   writeFileSync(join(PASTA_RESULTADOS, "resumo.md"), rel.texto);
   console.log(`\n${rel.texto}`);
   if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, rel.texto, { flag: "a" });

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PGlite } from "@electric-sql/pglite";
-import { como, evento, gancho, novoBanco, novoUsuario } from "./apoio.ts";
+import { como, evento, gancho, gatilhosDasIdentidades, novoBanco, novoUsuario } from "./apoio.ts";
 import { RAIZ } from "../../src/config.ts";
 
 // O que este arquivo prova: a lógica do SQL do sistema, num Postgres em memória com um esqueleto do Auth.
@@ -42,11 +42,11 @@ const identidade = (user: string, sub: string) =>
   db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [user, sub]);
 /** Põe a identidade na conta SEM os gatilhos: é o mundo em que o gatilho não pôde ser instalado. */
 async function forcada(user: string, sub: string) {
-  await db.exec("alter table auth.identities disable trigger user");
+  await gatilhosDasIdentidades(db, false);
   try {
     await identidade(user, sub);
   } finally {
-    await db.exec("alter table auth.identities enable trigger user");
+    await gatilhosDasIdentidades(db, true);
   }
 }
 const identidadesDe = async (user: string) =>
@@ -91,9 +91,9 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await db.exec("alter table auth.identities disable trigger user");
+  await gatilhosDasIdentidades(db, false);
   await semTrava("delete from hub_estado; delete from hub_ligacao_pendente; delete from auth.identities; delete from auth.sessions; delete from auth.flow_state; delete from hub_sessao; delete from hub_quarentena");
-  await db.exec("alter table auth.identities enable trigger user");
+  await gatilhosDasIdentidades(db, true);
   await reserva(false);
 });
 
@@ -320,7 +320,7 @@ describe("acesso_valido() · a trava no banco", () => {
     const w = await como(db, "authenticated", { sub: caio }, "update hub_estado set ativo = true where user_id = $1", [caio]);
     expect(w.erro).toMatch(/permission denied/);
     expect((await como(db, "authenticated", { sub: caio }, "select * from hub_reserva")).erro).toMatch(/permission denied/);
-    expect((await como(db, "authenticated", { sub: caio }, "select * from hub_instalacao")).erro).toMatch(/permission denied/);
+    for (const t of ["hub_protecao", "hub_credencial"]) expect((await como(db, "authenticated", { sub: caio }, `select * from ${t}`)).erro, t).toMatch(/permission denied/);
     expect((await como(db, "anon", {}, "select * from registros")).erro).toMatch(/permission denied/);
   });
 });
@@ -490,9 +490,9 @@ describe("a sequência do desligar · a pessoa errada desliga a própria identid
     await identidade(caio, SUB_CAIO);
     const s = await nasceERenova(caio, "oauth");
     expect((await s.renovar()).deixou).toBe(true); // controle
-    await db.exec("alter table auth.identities disable trigger user"); // mundo sem o gatilho: o Auth deixa desligar
+    await gatilhosDasIdentidades(db, false); // mundo sem o gatilho: o Auth deixa desligar
     await db.query("delete from auth.identities where user_id = $1", [caio]);
-    await db.exec("alter table auth.identities enable trigger user");
+    await gatilhosDasIdentidades(db, true);
     expect((await s.renovar()).deixou).toBe(false);
     expect((await g(caio, "password")).deixou).toBe(false);
     expect((await ler(caio, SUB_CAIO)).linhas).toEqual([]);
@@ -527,10 +527,6 @@ describe("furo 2 · identidade errada numa conta com a primeira ligação penden
 });
 
 describe("o gatilho em auth.identities", () => {
-  it("o banco registra se conseguiu instalar o gatilho", async () => {
-    const r = await db.query<{ instalado: boolean; detalhe: string | null }>("select instalado, detalhe from hub_instalacao where item = 'gatilho_identidades'");
-    expect(r.rows).toEqual([{ instalado: true, detalhe: null }]);
-  });
   it("a identidade errada nem nasce: conta sem confirmação, conta de outra pessoa e segunda identidade", async () => {
     await expect(identidade(solta, SUB_TERCEIRA)).rejects.toThrow(/não prevista para esta conta/);
     await estado(caio, SUB_CAIO, true, "entrada");
@@ -631,10 +627,10 @@ describe("os caminhos que não podem quebrar", () => {
 // O caminho que fica aberto nesse mundo (alguém com sessão na conta desliga a identidade errada direto na
 // API do Auth, antes da faxina) está descrito no README; o último caso abaixo o mostra.
 describe("o mundo sem o gatilho em auth.identities", () => {
-  beforeAll(() => db.exec("alter table auth.identities disable trigger user"));
-  afterAll(() => db.exec("alter table auth.identities enable trigger user"));
+  beforeAll(() => gatilhosDasIdentidades(db, false));
+  afterAll(() => gatilhosDasIdentidades(db, true));
   // o beforeEach de cima religa o gatilho; aqui ele é desligado de novo antes de cada caso
-  beforeEach(() => db.exec("alter table auth.identities disable trigger user"));
+  beforeEach(() => gatilhosDasIdentidades(db, false));
 
   it("a identidade errada nasce, mas não vira sessão, não lê, e a dona fica parada só até a faxina", async () => {
     await estado(caio, SUB_CAIO, true, "entrada");
@@ -664,6 +660,7 @@ describe("o mundo sem o gatilho em auth.identities", () => {
     const troca = await g(caio, "oauth");
     expect(troca.deixou).toBe(true); // é o furo que resta; com o gatilho, o mesmo passo suspende a entrada (caso acima)
     expect((await db.query("select 1 from hub_quarentena where user_id = $1", [caio])).rows.length).toBe(0);
+    // Aqui o "falhar fechado" está anulado de propósito. No sistema instalado, o gancho nega: protecoes.test.ts.
   });
 });
 

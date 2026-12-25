@@ -59,6 +59,7 @@ create table public.hub_sessao (
   criada_em  timestamptz not null default now()
 );
 create index hub_sessao_da_conta on public.hub_sessao (user_id);
+create index hub_sessao_por_idade on public.hub_sessao (criada_em);
 
 -- Conta com a entrada pelo Hub suspensa por um tempo. Nasce quando uma identidade do Hub sai da conta:
 -- um código de entrada pedido ANTES da saída continua valendo no Auth por até 5 minutos, e trocado depois
@@ -74,7 +75,9 @@ create table public.hub_reserva (
   ligado    boolean not null default false,
   desde     timestamptz,
   expira_em timestamptz,
-  motivo    text
+  motivo    text,
+  -- Quando a reserva deixou de valer pela última vez (posto por gatilho; usado na seção 5).
+  encerrada_em timestamptz
 );
 insert into public.hub_reserva (id) values (true);
 
@@ -84,12 +87,20 @@ create table public.hub_ligacao_pendente (
   criado_em timestamptz not null default now()
 );
 
--- O que o banco conseguiu instalar fora do esquema public (hoje: o gatilho em auth.identities).
--- A rodada lê esta tabela para dizer em qual dos dois mundos a prova correu.
-create table public.hub_instalacao (
-  item      text primary key,
-  instalado boolean not null,
-  detalhe   text
+-- Conta com a senha e o e-mail travados por um tempo curto, depois que uma sessão do login antigo acabou
+-- (seção 5): um pedido de troca que já estava em curso no Auth não pode passar.
+create table public.hub_credencial (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  ate     timestamptz not null
+);
+
+-- As proteções que moram nas tabelas do Auth (gatilhos), do jeito que foram vistas de pé pela última vez.
+-- NÃO é o que decide: quem decide é o catálogo do banco, lido a cada entrada (seção 3b). Isto só permite
+-- perceber que um gatilho foi desligado e religado, e desde quando está de volta.
+create table public.hub_protecao (
+  id            boolean primary key default true check (id),
+  assinatura    text not null,
+  valendo_desde timestamptz not null
 );
 
 -- 3. A trava no banco ------------------------------------------------------------------------------------
@@ -140,7 +151,8 @@ alter table public.linha_de_base        enable row level security;
 alter table public.hub_estado           enable row level security;
 alter table public.hub_reserva          enable row level security;
 alter table public.hub_ligacao_pendente enable row level security;
-alter table public.hub_instalacao       enable row level security;
+alter table public.hub_protecao         enable row level security;
+alter table public.hub_credencial       enable row level security;
 alter table public.hub_sessao           enable row level security;
 alter table public.hub_quarentena       enable row level security;
 
@@ -150,16 +162,78 @@ create policy registros_ler on public.registros for select to authenticated usin
 create policy registros_trava on public.registros as restrictive for all to authenticated using (public.acesso_valido());
 create policy linha_de_base_ler on public.linha_de_base for select to authenticated using (dono = auth.uid());
 create policy hub_estado_ler on public.hub_estado for select to authenticated using (user_id = auth.uid());
--- hub_reserva, hub_ligacao_pendente, hub_instalacao, hub_sessao e hub_quarentena: sem política. Só o
--- servidor e as funções do banco.
+-- hub_reserva, hub_ligacao_pendente, hub_protecao, hub_credencial, hub_sessao e hub_quarentena: sem
+-- política. Só o servidor e as funções do banco.
 
 revoke all on all tables in schema public from anon, authenticated;
 revoke all on all sequences in schema public from anon, authenticated;
 alter default privileges in schema public revoke all on tables from anon, authenticated;
 alter default privileges in schema public revoke all on sequences from anon, authenticated;
 grant select on public.perfis, public.registros, public.linha_de_base, public.hub_estado to authenticated;
-grant all on all tables in schema public to service_role;  -- inclui hub_instalacao, criada acima
+grant all on all tables in schema public to service_role;
 grant all on all sequences in schema public to service_role;
+
+-- 3b. As proteções estão de pé AGORA? --------------------------------------------------------------------
+-- Três gatilhos em tabelas do Auth são obrigatórios: dois em auth.identities (seção 7) e um em auth.users
+-- (seção 5). Sem eles há caminho para entrar na conta de outra pessoa ou trancar o dono. Por isso a
+-- resposta vem do catálogo do banco, no momento da entrada, e não de um registro feito na instalação.
+
+-- A assinatura dos três gatilhos, ou nulo se algum não existe, está desligado, está em outra tabela, chama
+-- outra função, só vale para parte das linhas ou dos eventos, ou se esta conexão ignora gatilhos.
+-- Leva o número da linha e o da transação que a escreveu por último no catálogo: desligar e religar um
+-- gatilho muda a assinatura, mesmo que ninguém tenha olhado no meio.
+-- Tipo do gatilho (soma do Postgres): por linha 1, antes 2, inserir 4, apagar 8, mudar 16.
+create function public.assinatura_das_protecoes() returns text
+language sql stable security definer set search_path = public as $$
+  select case when count(*) = 3 then string_agg(t.oid::text || ':' || t.xmin::text, ',' order by p.nome) end
+  from (values
+    ('hub_vigiar_identidades', 'auth.identities', 'public.vigiar_identidades()', 31),
+    ('hub_identidade_mudou',   'auth.identities', 'public.identidade_mudou()',   25),
+    ('hub_guardar_credencial', 'auth.users',      'public.guardar_credencial()', 19)
+  ) p (nome, tabela, funcao, tipo)
+  join pg_catalog.pg_trigger t
+    on t.tgname = p.nome
+   and t.tgrelid = to_regclass(p.tabela)
+   and t.tgfoid = to_regprocedure(p.funcao)
+   and t.tgtype = p.tipo
+   and t.tgenabled in ('O', 'A')
+   and t.tgqual is null
+   and t.tgattr::text = ''
+  where current_setting('session_replication_role') <> 'replica';
+$$;
+
+--   'de_pe'            os três valem, e são os mesmos vistos há mais de 6 minutos
+--   'caida'            falta algum
+--   'mudou'            os três valem, mas algum foi religado ou recriado e a volta ainda não foi registrada
+--   'voltou_ha_pouco'  registrada há menos de 6 minutos. O código de entrada vale 5 no Auth: um código
+--                      conseguido enquanto a proteção estava caída tem de morrer antes de a entrada reabrir
+-- Se o tempo de vida do código no Auth (flow_state_expiry_duration) passar de 5 minutos, este prazo sobe junto.
+create function public.situacao_das_protecoes() returns text
+language sql stable security definer set search_path = public as $$
+  select case
+    when a.v is null then 'caida'
+    when not exists (select 1 from hub_protecao h where h.assinatura = a.v) then 'mudou'
+    when exists (select 1 from hub_protecao h where h.valendo_desde > now() - interval '6 minutes') then 'voltou_ha_pouco'
+    else 'de_pe'
+  end
+  from (select assinatura_das_protecoes() as v) a;
+$$;
+
+-- Registra a volta das proteções. Quem chama é a faxina (a cada volta do vigia do servidor): o sistema se
+-- recupera sozinho, cerca de 6 minutos depois de os gatilhos voltarem.
+create function public.registrar_protecoes() returns text
+language plpgsql security definer set search_path = public as $$
+declare
+  a text := assinatura_das_protecoes();
+begin
+  if a is not null then
+    insert into hub_protecao (assinatura, valendo_desde) values (a, now())
+      on conflict (id) do update
+        set assinatura = excluded.assinatura, valendo_desde = excluded.valendo_desde
+        where hub_protecao.assinatura is distinct from excluded.assinatura;
+  end if;
+  return situacao_das_protecoes();
+end $$;
 
 -- 4. Gancho do token de acesso do sistema ----------------------------------------------------------------
 -- Roda em TODA emissão e em TODA renovação de token, venha o pedido da página ou direto do Auth.
@@ -244,6 +318,11 @@ begin
   -- confere a CONTA. Vale também para quem o Hub tinha retirado: é o que permite devolver o acesso, e a
   -- trava do banco segue fechada até o estado voltar.
   if metodo = 'oauth' then
+    -- Falhar fechado: sem as proteções de pé neste momento, ninguém entra pelo Hub. Quem já está dentro
+    -- continua (a sessão nasceu com elas) e a reserva também: nenhuma das duas usa código de entrada.
+    if situacao_das_protecoes() <> 'de_pe' then
+      return nega('Entrada pelo Hub parada: a proteção das contas está desligada ou voltou há pouco. Fale com o time.');
+    end if;
     -- Uma identidade do Hub saiu desta conta há pouco: um código de entrada pedido antes disso ainda pode
     -- estar valendo no Auth. Até ele vencer, ninguém entra pelo Hub nesta conta.
     if exists (select 1 from hub_quarentena where user_id = uid and ate > now()) then
@@ -275,14 +354,23 @@ begin
     -- conta ainda não tem identidade do Hub. Ligou, acabou: quem quiser ler entra pelo Hub.
     -- Só vale para sessão que o Auth diz ter nascido pelo login antigo (amr). Sessão que nasceu pelo Hub
     -- e perdeu o registro (a conta mudou de pessoa, por exemplo) não continua como sessão da exceção.
-    if pendente and n_ident = 0 and nasceu_pelo_login_antigo(event -> 'claims' -> 'amr') then return sem_marca; end if;
+    -- Também para sem as proteções: é com esta sessão que se liga a identidade errada.
+    if pendente and n_ident = 0 and nasceu_pelo_login_antigo(event -> 'claims' -> 'amr')
+       and situacao_das_protecoes() = 'de_pe' then
+      return sem_marca;
+    end if;
     return nega('Sessão encerrada: sem acesso confirmado pelo Hub.');
   end if;
 
   if metodo in ('password', 'magiclink', 'otp') then
     -- Exceção da primeira ligação: o time já confirmou a conta e ela ainda não tem a identidade do Hub.
     -- A sessão só serve para ligar a conta ao Hub: sem a marca e sem registro, a trava não entrega dado.
-    if pendente and n_ident = 0 and (not tem or e.ativo) then return sem_marca; end if;
+    if pendente and n_ident = 0 and (not tem or e.ativo) then
+      if situacao_das_protecoes() <> 'de_pe' then
+        return nega('Entrada pelo Hub parada: a proteção das contas está desligada ou voltou há pouco. Fale com o time.');
+      end if;
+      return sem_marca;
+    end if;
     -- Reserva: só com a reserva ligada e só para quem estava ativo e com a identidade certa.
     if tem and e.ativo and confere and reserva_ligada() and registrar_sessao(sid, uid, esperado, 'reserva') then
       return com_marca;
@@ -299,20 +387,107 @@ language sql immutable as $$
   select public.nega('Cadastro só pelo time do Hub.');
 $$;
 
--- 5. Ninguém troca o próprio e-mail para um endereço do domínio interno ---------------------------------
--- (é por esse endereço que a conta do Hub se liga à conta daqui na primeira entrada)
+-- 5. A guarda da senha e do e-mail -----------------------------------------------------------------------
+-- Duas regras, num gatilho só em auth.users:
+--  a) ninguém troca o próprio e-mail para um endereço do domínio interno (é por ele que a conta do Hub se
+--     liga à conta daqui na primeira entrada);
+--  b) quem só provou saber a senha antiga não troca a senha, o e-mail nem o telefone da conta. Senão, quem
+--     a conhece abre a sessão da primeira ligação (ou da reserva), troca tudo e tranca o dono do lado de
+--     fora. Pedir a senha atual não resolve: ele a conhece.
+-- O banco não sabe QUAL sessão pediu a troca (o Auth não conta). Por isso a regra olha a conta inteira: só
+-- troca se nenhuma sessão do login antigo pode estar pedindo.
 
-create function public.travar_email() returns trigger
+-- Trava por 2 minutos. O Auth confere a sessão no começo do pedido e grava no fim, e um pedido dura até 10
+-- segundos: sem a folga, um pedido começado antes de a sessão acabar passaria.
+create function public.travar_credencial(p_user uuid) returns void
+language sql security definer set search_path = public as $$
+  insert into hub_credencial (user_id, ate)
+    select id, now() + interval '2 minutes' from auth.users where id = p_user   -- conta apagada: nada a travar
+    on conflict (user_id) do update set ate = greatest(hub_credencial.ate, excluded.ate);
+$$;
+
+create function public.credencial_travada(p_user uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select
+    -- a primeira ligação ainda não se completou
+    exists (select 1 from hub_ligacao_pendente where user_id = p_user)
+    -- uma sessão do login antigo acabou agora há pouco
+    or exists (select 1 from hub_credencial where user_id = p_user and ate > now())
+    -- a reserva está ligada, ou acabou agora há pouco: nela a senha antiga abre sessão
+    or exists (select 1 from hub_reserva
+               where (ligado and expira_em > now() - interval '2 minutes') or encerrada_em > now() - interval '2 minutes')
+    -- existe sessão na conta que o banco não viu nascer pelo Hub (ou não dá para saber: na dúvida, nega)
+    or row_security_active('auth.sessions')
+    or exists (select 1 from auth.sessions s where s.user_id = p_user
+               and not exists (select 1 from hub_sessao h where h.session_id = s.id and h.metodo = 'hub'));
+$$;
+
+create function public.guardar_credencial() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   if new.email is distinct from old.email and lower(new.email) like '%@contas.interno.test' then
     raise exception 'Troca de e-mail não permitida.' using errcode = 'check_violation';
   end if;
+  if coalesce(new.encrypted_password, '') = coalesce(old.encrypted_password, '')
+     and coalesce(new.email, '') = coalesce(old.email, '')
+     and coalesce(new.phone, '') = coalesce(old.phone, '')
+     -- pedido de troca ainda por confirmar; limpar um pedido antigo não é troca
+     and coalesce(new.email_change, '') in ('', coalesce(old.email_change, ''))
+     and coalesce(new.phone_change, '') in ('', coalesce(old.phone_change, '')) then
+    return new;
+  end if;
+  if coalesce(current_setting('hub.trocando_senha', true), '') = '1' then
+    return new;   -- o time, por trocar_senha_pelo_time
+  end if;
+  if credencial_travada(new.id) then
+    -- PT403: o Auth devolve ao cliente o status 403 e esta mensagem.
+    raise exception 'A senha e o e-mail desta conta não podem ser trocados agora. Entre pelo Hub e tente em alguns minutos, ou fale com o time.'
+      using errcode = 'PT403';
+  end if;
   return new;
 end $$;
 
-create trigger travar_email before update of email on auth.users
-  for each row execute function public.travar_email();
+-- Acabou a pendência (a conta ligou, a ligação foi recusada, a conta mudou de pessoa...): a sessão da
+-- exceção deixa de ter função, e um pedido de troca que ela tenha começado não pode passar.
+create function public.pendencia_acabou() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  perform travar_credencial(old.user_id);
+  return null;
+end $$;
+
+create trigger pendencia_acabou after delete on public.hub_ligacao_pendente
+  for each row execute function public.pendencia_acabou();
+
+create function public.marcar_fim_da_reserva() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if coalesce(old.ligado and old.expira_em > now(), false) and not coalesce(new.ligado and new.expira_em > now(), false) then
+    new.encerrada_em := now();
+  end if;
+  return new;
+end $$;
+
+create trigger marcar_fim_da_reserva before update on public.hub_reserva
+  for each row execute function public.marcar_fim_da_reserva();
+
+-- A saída para o time: põe uma senha nova (já embaralhada pelo servidor, em bcrypt) numa conta travada e
+-- encerra todas as sessões dela. É também o conserto quando alguém de fora sabe a senha antiga.
+create function public.trocar_senha_pelo_time(p_user uuid, p_hash text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  n int;
+begin
+  if p_hash is null or p_hash !~ '^[$]2[aby][$][0-9]{2}[$][./A-Za-z0-9]{53}$' then
+    raise exception 'A senha precisa vir embaralhada em bcrypt.' using errcode = 'check_violation';
+  end if;
+  perform set_config('hub.trocando_senha', '1', true);
+  update auth.users set encrypted_password = p_hash where id = p_user;
+  get diagnostics n = row_count;
+  perform set_config('hub.trocando_senha', '', true);
+  if n = 1 then perform encerrar_sessoes(p_user); end if;
+  return n = 1;
+end $$;
 
 -- 6. Funções do servidor do sistema ----------------------------------------------------------------------
 
@@ -323,12 +498,37 @@ create function public.encerrar_sessoes(p_user uuid) returns boolean
 language plpgsql security definer set search_path = public as $$
 begin
   delete from hub_sessao where user_id = p_user;
+  perform travar_credencial(p_user);
   begin
     delete from auth.sessions where user_id = p_user;
   exception when others then
     return false;
   end;
   return true;
+end $$;
+
+-- Limpeza do que só cresce. Sai do registro a sessão que o Auth já não tem (a pessoa saiu, a senha mudou,
+-- o prazo venceu): ela não renova, e o token dela vale no máximo até o vencimento. A folga de um dia passa
+-- de sobra desse vencimento (1 hora por padrão). Sessão que ainda existe no Auth nunca sai, por mais velha
+-- que seja. Se o banco não enxerga as sessões do Auth, não limpa nada: "não vi" não é "não existe".
+-- Devolve quantas saíram, ou -1 se não pôde olhar.
+create function public.limpar_sessoes_antigas(p_limite int default 5000) returns int
+language plpgsql security definer set search_path = public as $$
+declare
+  n int;
+begin
+  if row_security_active('auth.sessions') then return -1; end if;
+  delete from hub_sessao where session_id in (
+    select h.session_id from hub_sessao h
+    where h.criada_em < now() - interval '1 day'
+      and not exists (select 1 from auth.sessions s where s.id = h.session_id)
+    order by h.criada_em limit p_limite);
+  get diagnostics n = row_count;
+  delete from hub_quarentena where ate < now() - interval '1 day';
+  delete from hub_credencial where ate < now() - interval '1 day';
+  return n;
+exception when others then
+  return -1;
 end $$;
 
 -- A sessão aberta na reserva vale só enquanto a reserva estiver ligada. Quando ela desliga (o Hub voltou,
@@ -613,29 +813,33 @@ language plpgsql security definer set search_path = public as $$
 declare
   r      record;
   feitas jsonb := '[]'::jsonb;
+  -- Fora do bloco abaixo: se a faxina falhar, a volta das proteções fica registrada do mesmo jeito.
+  prot   text := registrar_protecoes();
 begin
-  for r in
-    select i.id, i.user_id, i.provider_id from auth.identities i
-    where i.provider = 'custom:hub'
-      and i.provider_id is distinct from hub_sub_esperado(i.user_id)::text
-    order by i.user_id, i.provider_id
-  loop
-    if tirar_identidade(r.user_id, r.provider_id) then
-      feitas := feitas || jsonb_build_object('conta', r.user_id, 'hub_sub', r.provider_id);
-    end if;
-  end loop;
-  return jsonb_build_object('ok', true, 'removidas', feitas);
-exception when others then
-  return jsonb_build_object('ok', false, 'removidas', '[]'::jsonb, 'erro', sqlerrm);
+  begin
+    for r in
+      select i.id, i.user_id, i.provider_id from auth.identities i
+      where i.provider = 'custom:hub'
+        and i.provider_id is distinct from hub_sub_esperado(i.user_id)::text
+      order by i.user_id, i.provider_id
+    loop
+      if tirar_identidade(r.user_id, r.provider_id) then
+        feitas := feitas || jsonb_build_object('conta', r.user_id, 'hub_sub', r.provider_id);
+      end if;
+    end loop;
+  exception when others then
+    return jsonb_build_object('ok', false, 'removidas', '[]'::jsonb, 'erro', sqlerrm, 'protecoes', prot);
+  end;
+  return jsonb_build_object('ok', true, 'removidas', feitas, 'protecoes', prot);
 end $$;
 
 -- 7b. O gatilho: a identidade errada nem nasce, a pessoa não desliga sozinha a identidade certa, e toda
 -- identidade do Hub que sai ou muda passa pelo tratamento da saída (6.0), mesmo quando quem a tira é o
 -- próprio Auth, a pedido de quem tem sessão na conta.
--- Se o banco não deixar criar gatilho em auth.identities, a migração segue e o registro fica em
--- hub_instalacao. SEM o gatilho sobra um caminho aberto, descrito no README: quem tem a senha antiga de uma
--- conta ainda não ligada liga a própria identidade, guarda o código e a desliga direto na API do Auth. Essa
--- saída não passa pelo banco do sistema e a suspensão não nasce. Uma pessoa sozinha consegue: é obrigatório.
+-- É OBRIGATÓRIO. Sem ele sobra um caminho aberto, descrito no README: quem tem a senha antiga de uma conta
+-- ainda não ligada liga a própria identidade, guarda o código e a desliga direto na API do Auth. Essa saída
+-- não passa pelo banco do sistema e a suspensão não nasce. Uma pessoa sozinha consegue. Por isso a migração
+-- para se não puder criar o gatilho (7c), e o gancho nega a entrada se ele sumir depois (3b).
 create function public.vigiar_identidades() returns trigger
 language plpgsql security definer set search_path = public as $$
 declare
@@ -670,15 +874,70 @@ begin
   return null;
 end $$;
 
+-- 7c. Instalar e testar, ou parar ------------------------------------------------------------------------
+-- Qualquer falha aqui derruba a migração. A ferramenta aplica o arquivo numa transação só, então nada fica
+-- instalado pela metade. Cadastre o Hub como provedor de login só DEPOIS desta migração.
+
 do $$
 begin
   create trigger hub_vigiar_identidades before insert or update or delete on auth.identities
     for each row execute function public.vigiar_identidades();
   create trigger hub_identidade_mudou after update or delete on auth.identities
     for each row execute function public.identidade_mudou();
-  insert into public.hub_instalacao (item, instalado, detalhe) values ('gatilho_identidades', true, null);
+  create trigger hub_guardar_credencial before update on auth.users
+    for each row execute function public.guardar_credencial();
 exception when others then
-  insert into public.hub_instalacao (item, instalado, detalhe) values ('gatilho_identidades', false, sqlerrm);
+  raise exception 'INSTALAÇÃO PARADA: não consegui criar os gatilhos de proteção em auth.identities e auth.users (%). Sem eles este sistema não pode ser ligado ao Hub.', sqlerrm;
+end $$;
+
+-- O teste: tenta gravar uma identidade errada e exige a recusa DO GATILHO, pela mensagem. A conta do teste
+-- não existe, então nem sem o gatilho a linha ficaria. O controle grava o mesmo, de outro provedor: tem de
+-- passar pelo gatilho e parar só na falta da conta (chave estrangeira). Sem ele, uma recusa por qualquer
+-- outro motivo passaria por "o gatilho dispara". Cada tentativa é desfeita no próprio bloco.
+do $$
+declare
+  ninguem  uuid := gen_random_uuid();
+  alguem   uuid;
+  errada   text := 'foi aceita';
+  controle text := 'foi aceita';
+  email    text := 'foi aceita';
+begin
+  begin
+    insert into auth.identities (provider_id, user_id, provider, identity_data, created_at, updated_at)
+      values (gen_random_uuid()::text, ninguem, 'custom:hub', '{}'::jsonb, now(), now());
+    raise exception 'foi aceita';
+  exception when others then errada := sqlerrm;
+  end;
+  begin
+    insert into auth.identities (provider_id, user_id, provider, identity_data, created_at, updated_at)
+      values (gen_random_uuid()::text, ninguem, 'prova-da-instalacao', '{}'::jsonb, now(), now());
+    raise exception 'foi aceita';
+  exception
+    when foreign_key_violation then controle := 'ok';
+    when others then controle := sqlerrm;
+  end;
+  if errada not like '%não prevista para esta conta%' or controle <> 'ok' then
+    raise exception 'INSTALAÇÃO PARADA: o gatilho em auth.identities foi criado, mas o teste não passou. Identidade errada: "%". Controle: "%".', errada, controle;
+  end if;
+
+  -- O gatilho de auth.users só dispara numa conta que existe. Num sistema em uso há contas, e ele é testado
+  -- aqui; num banco vazio, vale só a conferência do catálogo logo abaixo.
+  select id into alguem from auth.users limit 1;
+  if found then
+    begin
+      update auth.users set email = 'prova-da-instalacao@contas.interno.test' where id = alguem;
+      raise exception 'foi aceita';
+    exception when others then email := sqlerrm;
+    end;
+    if email not like '%Troca de e-mail não permitida%' then
+      raise exception 'INSTALAÇÃO PARADA: o gatilho em auth.users foi criado, mas o teste não passou: "%".', email;
+    end if;
+  end if;
+
+  if public.assinatura_das_protecoes() is null then
+    raise exception 'INSTALAÇÃO PARADA: os gatilhos de proteção não aparecem ligados no catálogo do banco.';
+  end if;
+  insert into public.hub_protecao (assinatura, valendo_desde) values (public.assinatura_das_protecoes(), '-infinity');
 end $$;
 
 revoke execute on all functions in schema public from public, anon, authenticated;
@@ -686,10 +945,11 @@ alter default privileges in schema public revoke execute on functions from publi
 
 grant usage on schema public to supabase_auth_admin;
 grant execute on function public.gancho_token(jsonb), public.gancho_antes_de_criar(jsonb), public.nega(text),
-  public.vigiar_identidades(), public.identidade_mudou() to supabase_auth_admin;
+  public.vigiar_identidades(), public.identidade_mudou(), public.guardar_credencial() to supabase_auth_admin;
 grant execute on function public.acesso_valido(), public.reserva_ligada() to authenticated;
 grant execute on function public.encerrar_sessoes(uuid), public.remover_identidade_hub(uuid, text),
   public.identidades_hub(uuid), public.existe_conta(text, text, uuid), public.retirar_local(uuid),
-  public.limpar_identidades_estranhas(),
+  public.limpar_identidades_estranhas(), public.limpar_sessoes_antigas(int),
+  public.trocar_senha_pelo_time(uuid, text),
   public.liberar_retirada_local(uuid), public.limpar_hub_sub(uuid),
   public.gravar_estado_do_hub(uuid, uuid, boolean, text, text, text, boolean, bigint) to service_role;

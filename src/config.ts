@@ -52,6 +52,8 @@ export const MSG_S2_SUSPENSA = "Entrada suspensa por alguns minutos";
 export const MSG_S2_SESSAO_ENCERRADA = "Sessão encerrada";
 export const MSG_GATILHO_IDENTIDADE = "não prevista para esta conta";
 export const MSG_GATILHO_DESLIGAR = "Só o time desliga a identidade do Hub";
+export const MSG_S2_SEM_PROTECAO = "a proteção das contas está desligada ou voltou há pouco";
+export const MSG_CREDENCIAL = "não podem ser trocados agora";
 
 export const JANELA_CONSULTA_S = 60;
 export const JANELA_BANCO_S = 240;

@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { como, gancho, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
+import { como, gancho, gatilhosDasIdentidades, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
 
 const P = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // a pessoa do Hub dona da conta
 const Q = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // outra pessoa do Hub
@@ -22,7 +22,7 @@ let conta: string, outra: string;
 type Sessao = Decisao & { sessao: string; nasceuPor: string };
 
 const semTrava = (sql: string) => db.exec(`begin; select set_config('hub.liberando', '1', true); ${sql}; commit;`);
-const gatilhos = (ligados: boolean) => db.exec(`alter table auth.identities ${ligados ? "enable" : "disable"} trigger user`);
+const gatilhos = (ligados: boolean) => gatilhosDasIdentidades(db, ligados);
 const identidade = (user: string, sub: string) => db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [user, sub]);
 async function forcada(user: string, sub: string) {
   await gatilhos(false);

@@ -7,12 +7,13 @@
 // - toda negativa tem um controle positivo ao lado; sem o controle, o caso sai "erro", nunca "passou".
 import { execFileSync } from "node:child_process";
 import bcrypt from "bcryptjs";
-import { JANELA_BANCO_S, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SUSPENSA, PRAZO_S, PROVEDOR_GOOGLE_FALSO, PROVEDOR_HUB, urlApi, urlWeb, type Sistema } from "../config.ts";
+import { JANELA_BANCO_S, MSG_CREDENCIAL, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SEM_PROTECAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, PRAZO_S, PROVEDOR_GOOGLE_FALSO, PROVEDOR_HUB, urlApi, urlWeb, type Sistema } from "../config.ts";
 import { DISCORD, IDENTIDADES } from "../falso/servidor.ts";
 import { Auth, Dados } from "../lib/supabase.ts";
 import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
-import { Mundo, dormir, recusaDoGancho, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
+import { modoMedido, type Modo } from "./modo.ts";
+import { Mundo, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador } from "./navegador.ts";
 
 export interface Parcial {
@@ -28,6 +29,8 @@ export interface Grupo {
   previstos: CasoPrevisto[];
   /** O grupo inteiro depende do provedor próprio (teste 0.2). Sem ele, sai "não respondido". */
   precisaProvedor?: boolean;
+  /** Em quais modos o grupo roda (src/prova/modo.ts). Sem dizer: só no padrão, com-gatilho. */
+  modos?: Modo[];
   /** Sem `rodar`: caso previsto e ainda não montado. */
   rodar?: (m: Mundo, reg: Registrar) => Promise<void>;
 }
@@ -261,6 +264,95 @@ export function vereditoDoCodigoGuardado(x: {
   return { estado: "erro", motivo: "a troca do código guardado foi recusada, mas não pela suspensão da conta nem porque o código foi apagado: não dá para afirmar que a proteção agiu" };
 }
 
+/** O que uma tentativa de trocar a senha ou o e-mail devolveu. `recusa`: o corpo da resposta, quando não passou. */
+export interface Troca {
+  ok: boolean;
+  status: number;
+  recusa: string;
+}
+
+/**
+ * Veredito de "quem só sabe a senha antiga não tranca o dono". Função pura.
+ * "passou" exige os controles (a dona, dentro pelo Hub, troca a senha pelo mesmo caminho; com a senha nova ela
+ * entra pela reserva, e com a antiga não), nenhuma tentativa aceita, o valor guardado intacto, e a prova de
+ * que foi a guarda do banco que recusou: a mensagem dela na resposta, ou a resposta do banco quando perguntado.
+ */
+export function vereditoDaCredencial(x: {
+  tentativas: Troca[];
+  senhaIntacta: boolean;
+  bancoRecusa: "recusou" | "deixou" | "erro";
+  donaTrocou: boolean;
+  reservaComASenhaNova: boolean;
+  reservaComASenhaAntiga: boolean;
+}): { estado: EstadoCaso; motivo?: string } {
+  if (x.tentativas.some((t) => t.ok) || !x.senhaIntacta) return { estado: "falhou", motivo: "quem só tinha a senha antiga conseguiu trocar a senha ou pedir a troca do e-mail da conta" };
+  if (!x.donaTrocou) return { estado: "erro", motivo: "o controle falhou: nem a dona, dentro pelo Hub, conseguiu trocar a senha; a recusa não provaria nada" };
+  if (!x.reservaComASenhaNova || x.reservaComASenhaAntiga) return { estado: "falhou", motivo: "depois da troca legítima, a reserva não abriu com a senha nova, ou ainda abriu com a antiga" };
+  if (x.bancoRecusa !== "recusou" && !x.tentativas.some((t) => t.recusa.includes(MSG_CREDENCIAL))) {
+    return { estado: "erro", motivo: "as tentativas foram recusadas, mas falta a prova de que foi a guarda do banco: o caso pode ter passado sem testar a proteção" };
+  }
+  return { estado: "passou" };
+}
+
+/** O que foi medido na passagem que exercita as defesas de trás (só no modo sem-gatilho). */
+export interface Medicoes {
+  donaLiaAntes: boolean;
+  /** Depois da suspensão, a dona entra pelo mesmo caminho direto e lê. É o controle de todos. */
+  donaEntraDepois: boolean;
+  identidadeErradaNasceu: boolean;
+  /** A identidade errada ainda estava na conta logo depois da troca: a faxina não passou no meio. */
+  identidadeAindaLaNaTroca: boolean;
+  trocaNaHora: { deuToken: boolean; status: number; recusa: string } | null;
+  donaLeuComAErradaNaConta: boolean;
+  erradaSaiuEmS: number | null;
+  desfeitasPeloSistema: number;
+  certaFicou: boolean;
+  donaVoltouALer: boolean;
+  codigosAntes: number;
+  codigosDepois: number;
+  trocaDepois: { deuToken: boolean; status: number; recusa: string } | null;
+  naSuspensao: { deuToken: boolean; status: number; recusa: string; veioCodigo: boolean };
+}
+
+/** Um veredito por defesa. Função pura: "passou" só com a defesa vista agindo e com o controle. */
+export function vereditoDasDefesas(x: Medicoes): Record<"entrada" | "faxina" | "codigo" | "suspensao", { estado: EstadoCaso; motivo?: string }> {
+  const erro = (motivo: string) => ({ estado: "erro" as const, motivo });
+  const falhou = (motivo: string) => ({ estado: "falhou" as const, motivo });
+  const recusou = (t: { deuToken: boolean; status: number; recusa: string }, quem: RegExp) => !t.deuToken && t.status >= 400 && t.status < 500 && quem.test(t.recusa);
+  const controle = x.donaLiaAntes && x.donaEntraDepois;
+  const semControle = erro("um controle falhou: a dona não lia antes, ou não entrou e leu pelo mesmo caminho depois; a recusa não provaria nada");
+  const naoNasceu = erro("a identidade errada não chegou a nascer na conta (ou o Auth não deu código): esta defesa não foi testada");
+
+  let entrada: { estado: EstadoCaso; motivo?: string };
+  if (x.trocaNaHora?.deuToken) entrada = falhou("com a identidade errada na conta, o gancho deixou sair token");
+  else if (!controle) entrada = semControle;
+  else if (!x.identidadeErradaNasceu || !x.trocaNaHora) entrada = naoNasceu;
+  else if (!x.identidadeAindaLaNaTroca) entrada = erro("a faxina passou no meio: a recusa pode não ter sido do gancho");
+  else entrada = recusou(x.trocaNaHora, new RegExp(MSG_S2_IDENTIDADE)) ? { estado: "passou" } : erro("não saiu token, mas a recusa não traz a mensagem do gancho");
+
+  let faxina: { estado: EstadoCaso; motivo?: string };
+  if (!x.identidadeErradaNasceu) faxina = naoNasceu;
+  else if (x.donaLeuComAErradaNaConta) faxina = falhou("com a identidade errada na conta, a trava deixou ler");
+  else if (x.erradaSaiuEmS === null || !x.certaFicou || !x.donaVoltouALer) faxina = falhou("a identidade errada ficou na conta, a certa saiu junto, ou a dona não voltou a ler");
+  else if (!controle) faxina = semControle;
+  else faxina = x.desfeitasPeloSistema >= 1 ? { estado: "passou" } : erro("a identidade errada saiu, mas o sistema não registrou que foi ele que a tirou");
+
+  let codigo: { estado: EstadoCaso; motivo?: string };
+  if (x.trocaDepois?.deuToken) codigo = falhou("o código guardado virou token depois que a identidade saiu");
+  else if (!controle) codigo = semControle;
+  else if (!x.trocaDepois || x.codigosAntes < 1) codigo = naoNasceu;
+  else if (x.codigosDepois > 0) codigo = falhou("a identidade errada saiu, mas o código que ela pediu continua guardado no Auth");
+  else codigo = recusou(x.trocaDepois, /flow[ _]state/i) ? { estado: "passou" } : erro("o código sumiu do banco, mas a recusa do Auth não diz que ele não existe");
+
+  let suspensao: { estado: EstadoCaso; motivo?: string };
+  if (x.naSuspensao.deuToken) suspensao = falhou("com a conta suspensa, a entrada pelo Hub deu token");
+  else if (!controle) suspensao = semControle;
+  else if (!x.naSuspensao.veioCodigo) suspensao = erro("o Auth não deu código durante a suspensão: a recusa não foi do gancho");
+  else suspensao = recusou(x.naSuspensao, new RegExp(MSG_S2_SUSPENSA)) ? { estado: "passou" } : erro("não saiu token, mas a recusa não traz a mensagem da suspensão");
+
+  return { entrada, faxina, codigo, suspensao };
+}
+
 /** Pessoas e contas fictícias de todos os casos. */
 export async function semear(m: Mundo): Promise<void> {
   await m.semearDono();
@@ -279,6 +371,7 @@ export const GRUPOS: Grupo[] = [
   // ------------------------------------------------------------------------------------------------ teste 0
   {
     nome: "0 · o chão",
+    modos: ["com-gatilho", "sem-gatilho"],
     previstos: [c("0.1", 0, true, "Três instâncias no mesmo executor"), c("0.2a", 0, true, "O provedor próprio aceita o Hub local (degrau a)")],
     async rodar(m, reg) {
       const saude = await Promise.all((["hub", "a", "b"] as const).map((p) => new Auth(urlApi(p), m.amb.chaves[p].anon).saude()));
@@ -301,6 +394,7 @@ export const GRUPOS: Grupo[] = [
             hubAceitaOProprioToken: eu?.ok ?? false,
             // Em qual dos dois mundos a prova corre: com o gatilho em auth.identities ou sem ele.
             gatilhoEmAuthIdentities: { a: m.gatilhoInstalado("a"), b: m.gatilhoInstalado("b") },
+            modoMedidoNoBanco: { a: modoMedido(m.medirModo("a")), b: modoMedido(m.medirModo("b")) },
             memoria: medir("free", ["-m"]),
             conteineres: medir("docker", ["stats", "--no-stream", "--format", "{{.Name}}\t{{.MemUsage}}"]),
           },
@@ -410,8 +504,10 @@ export const GRUPOS: Grupo[] = [
         await m.escolherNoFalso(nav, "google_do_dani");
         const controle = await nav.ir(`${urlWeb("hub")}/conta/ligar/google`);
         const depoisDoControle = provedoresNoHub(m, dani.hubId);
-        const evidencia = { tentativa: tentativa.status, provedoresDoDaniDepoisDaTentativa: depoisDaTentativa, donosDoGoogleDaAna: donos.length, aindaEDaAna: donos[0] === ana.hubId, controle: controle.status, provedoresDoDaniDepoisDoControle: depoisDoControle };
+        const motivoDaRecusa = motivoDaPagina(tentativa.texto);
+        const evidencia = { tentativa: tentativa.status, motivoDaRecusa, provedoresDoDaniDepoisDaTentativa: depoisDaTentativa, donosDoGoogleDaAna: donos.length, aindaEDaAna: donos[0] === ana.hubId, controle: controle.status, provedoresDoDaniDepoisDoControle: depoisDoControle };
         if (!depoisDoControle.includes(PROVEDOR_GOOGLE_FALSO)) reg("4d", { estado: "erro", evidencia, motivo: "o controle falhou: o Dani não conseguiu ligar nem uma conta do Google falso que estava livre; a recusa não prova nada" });
+        else if (tentativa.status === 403 && motivoDaRecusa === null) reg("4d", { estado: "erro", evidencia, motivo: "a ligação foi recusada, mas a página não trouxe o motivo: não dá para dizer quem recusou" });
         else reg("4d", veredito(!depoisDaTentativa.includes(PROVEDOR_GOOGLE_FALSO) && donos.length === 1 && donos[0] === ana.hubId, evidencia, "a conta do Google falso da Ana foi ligada também à conta de outra pessoa, ou mudou de dono"));
       }
 
@@ -435,8 +531,10 @@ export const GRUPOS: Grupo[] = [
         const ligada = provedoresNoHub(m, nina.hubId);
         await nav2.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
         const entrouDepois = (await nav2.ir(`${urlWeb("hub")}/login/discord`)).texto.includes(`logado: ${nina.nick}`);
-        const evidencia = { tentativaSemLigar: v.status, antes, depois, provedoresAntesDeLigar: semLigar, ligou: ligou.status, provedoresDepoisDeLigar: ligada, entrouComODiscordDepoisDeLigar: entrouDepois };
+        const motivoDaRecusa = motivoDaPagina(v.texto);
+        const evidencia = { tentativaSemLigar: v.status, motivoDaRecusa, antes, depois, provedoresAntesDeLigar: semLigar, ligou: ligou.status, provedoresDepoisDeLigar: ligada, entrouComODiscordDepoisDeLigar: entrouDepois };
         if (!ligada.includes(PROVEDOR_DISCORD_FALSO) || !entrouDepois) reg("4c", { estado: "erro", evidencia, motivo: "o controle falhou: o Discord falso não funcionou nem quando a própria pessoa o ligou; a recusa não prova nada" });
+        else if (v.status === 403 && motivoDaRecusa === null) reg("4c", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas a página não trouxe o motivo: não dá para dizer quem recusou" });
         else reg("4c", veredito(iguais(antes, depois) && inicio.texto.includes("sem sessão") && !semLigar.includes(PROVEDOR_DISCORD_FALSO), evidencia, "o Discord falso entrou, criou conta ou foi ligado sozinho pelo e-mail de contato"));
       }
 
@@ -560,6 +658,7 @@ export const GRUPOS: Grupo[] = [
   // -------------------------------------------------------------------------------------------- teste 3
   {
     nome: "3 · ligar contas (sem o provedor)",
+    modos: ["com-gatilho", "sem-gatilho"],
     previstos: [
       c("3d", 3, false, "Troca de e-mail no Hub para o endereço de outra conta é barrada, indo até a confirmação"),
       c("3i.criacao", 3, false, "Pessoa nova: o aviso de concessão cria a conta no sistema e confirma a ligação"),
@@ -655,6 +754,7 @@ export const GRUPOS: Grupo[] = [
   },
   {
     nome: "3 · ligar contas (de ponta a ponta)",
+    modos: ["com-gatilho", "sem-gatilho"],
     precisaProvedor: true,
     previstos: [
       c("3a", 3, true, "E-mail igual: liga na conta que já existia"),
@@ -897,12 +997,15 @@ export const GRUPOS: Grupo[] = [
   },
   {
     nome: "3 · ligar contas (casos de segurança)",
+    modos: ["com-gatilho", "sem-gatilho"],
     previstos: [
       c("3e", 3, false, "Troca de e-mail no sistema para um endereço interno é barrada, indo até a confirmação"),
       c("3g", 3, false, "Ligação dupla: segunda identidade do Hub numa conta, e a mesma identidade em duas contas"),
       c("3h", 3, false, "Ligar a identidade direto na API, sem a página do sistema"),
       c("3b.sessao", 3, false, "A sessão aberta pela exceção da primeira ligação acaba quando a conta liga: não renova nem lê"),
       c("3.troca", 3, false, "O time tira a conta de uma pessoa e dá a outra: a nova liga e lê, a anterior sai, aviso antigo não desfaz"),
+      c("3.credencial", 3, false, "Quem só sabe a senha antiga não troca a senha nem o e-mail da conta; a dona troca"),
+      c("3.renovacao", 3, false, "Sessão que ainda existe no Auth mas saiu do registro do sistema: o gancho recusa a renovação"),
     ],
     async rodar(m, reg) {
       const bia = m.pessoa("bia_teste");
@@ -911,48 +1014,46 @@ export const GRUPOS: Grupo[] = [
         if ((await m.esperar(() => m.temPendencia("b", p.conta.b!.id), 20)) === null) throw new Error(`a pendência da primeira ligação de ${p.nick} não nasceu`);
       };
 
+      if (!m.provedorOk) {
+        for (const id of ["3e", "3g", "3h", "3b.sessao", "3.troca", "3.credencial", "3.renovacao"]) reg(id, semProvedor);
+        return;
+      }
+
       // 3e: uma conta do sistema troca o próprio e-mail para o endereço interno de outra pessoa e CONFIRMA.
       // Proteção: o banco do sistema recusa endereço do domínio interno. Sem ela, a conta passaria a ter o
       // endereço pelo qual o Hub liga a pessoa certa na primeira entrada, e receberia a ligação dela.
+      // Quem tenta é quem PODE trocar o e-mail (entrou pelo Hub), e com PKCE: sem ele, o gancho do token
+      // desfaria qualquer troca no fim da confirmação e a recusa não seria da proteção (mundo.trocarEmail).
+      // A sessão da primeira ligação nem chega a pedir: a guarda da senha e do e-mail recusa antes.
       try {
         const paula = await m.semearPessoa("paula_teste", { b: "existente" }); // sessão da exceção da primeira ligação
         const rita = await m.semearPessoa("rita_teste", { b: "existente" }); // controle
         await pendenciaDe(paula);
-        await pendenciaDe(rita);
         const sp = await m.sis.b.auth.senha(paula.conta.b!.email, paula.conta.b!.senha);
-        const sr = await m.sis.b.auth.senha(rita.conta.b!.email, rita.conta.b!.senha);
-        if (!sp.ok || !sr.ok) throw new Error("as contas do caso não conseguiram sessão pela exceção da primeira ligação");
+        if (!sp.ok) throw new Error("a conta do caso não conseguiu sessão pela exceção da primeira ligação");
+        await m.fazerPrimeiraLigacao(rita, "b");
+        const sr = await m.sessaoNoSistema(rita, "b");
+        const sb = await m.sessaoNoSistema(bia, "b");
+        for (const p of [rita, bia]) m.vencerTravaDaSenha("b", p.conta.b!.id);
         const livre = "rita_nova@exemplo.test";
         const naExcecao = await m.trocarEmail("b", sp.corpo.access_token, paula.conta.b!.email, enderecoInterno("ana_teste"));
-        const controle = await m.trocarEmail("b", sr.corpo.access_token, rita.conta.b!.email, livre);
-        // A mesma tentativa com uma sessão que entrou pelo Hub (conta já ligada).
-        let ligada: Awaited<ReturnType<Mundo["trocarEmail"]>> | null = null;
-        if (m.provedorOk) {
-          const sb = await m.sessaoNoSistema(bia, "b");
-          ligada = await m.trocarEmail("b", sb.acesso, bia.conta.b!.email, enderecoInterno("ana.teste"));
-        }
+        const ligada = await m.trocarEmail("b", sb.acesso, bia.conta.b!.email, enderecoInterno("ana.teste"), true);
+        const controle = await m.trocarEmail("b", sr.acesso, rita.conta.b!.email, livre, true);
         const emails = { paula: m.emailNoBanco("b", paula.conta.b!.id), rita: m.emailNoBanco("b", rita.conta.b!.id), bia: m.emailNoBanco("b", bia.conta.b!.id) };
         const evidencia = {
           naSessaoDaExcecao: naExcecao,
-          naSessaoQueEntrouPeloHub: ligada ?? "não roda sem o provedor próprio",
+          naSessaoQueEntrouPeloHub: ligada,
           controle,
           mudouNoBanco: { paula: emails.paula !== paula.conta.b!.email, bia: emails.bia !== bia.conta.b!.email, controle: emails.rita === livre },
+          relogioAdiantado: "a trava de 2 minutos depois da primeira ligação foi vencida pelo teste",
         };
-        if (controle.confirmacoes.length < 2 || emails.rita !== livre) reg("3e", { estado: "erro", evidencia, motivo: "o controle falhou: a troca para um endereço comum, pelo mesmo caminho e confirmada, não se completou; a negativa não prova a proteção" });
-        else if (naExcecao.confirmacoes.length < 2 || (ligada !== null && ligada.confirmacoes.length < 2)) reg("3e", { estado: "erro", evidencia, motivo: "alguma tentativa não chegou até a confirmação dos dois endereços: o caso não testaria a proteção" });
-        else if (emails.paula !== paula.conta.b!.email || emails.bia !== bia.conta.b!.email) reg("3e", { estado: "falhou", evidencia, motivo: "o e-mail de uma conta do sistema mudou no banco para um endereço interno" });
-        else if (ligada === null) reg("3e", { estado: "parcial", evidencia, motivo: "barrado na sessão da primeira ligação; a sessão que entra pelo Hub não rodou (depende do provedor próprio)" });
+        if (emails.paula !== paula.conta.b!.email || emails.bia !== bia.conta.b!.email) reg("3e", { estado: "falhou", evidencia, motivo: "o e-mail de uma conta do sistema mudou no banco para um endereço interno" });
+        else if (controle.confirmacoes.length < 2 || emails.rita !== livre) reg("3e", { estado: "erro", evidencia, motivo: "o controle falhou: a troca para um endereço comum, pelo mesmo caminho e confirmada, não se completou; a negativa não prova a proteção" });
+        else if (ligada.confirmacoes.length < 2) reg("3e", { estado: "erro", evidencia, motivo: "a tentativa não chegou até a confirmação dos dois endereços: o caso não testaria a proteção" });
+        else if (naExcecao.pedido < 400) reg("3e", { estado: "falhou", evidencia, motivo: "a sessão da primeira ligação conseguiu pedir a troca do e-mail da conta" });
         else reg("3e", { estado: "passou", evidencia });
       } catch (e) {
         reg("3e", { estado: "erro", motivo: `o caso parou: ${mensagem(e)}` });
-      }
-
-      if (!m.provedorOk) {
-        reg("3g", semProvedor);
-        reg("3h", semProvedor);
-        reg("3b.sessao", semProvedor);
-        reg("3.troca", semProvedor);
-        return;
       }
 
       const zeca = await m.semearPessoa("zeca_teste", { b: "existente" }); // tem conta própria e acesso ao B
@@ -1156,6 +1257,210 @@ export const GRUPOS: Grupo[] = [
       } catch (e) {
         reg("3.troca", { estado: "erro", motivo: `o caso parou: ${mensagem(e)}` });
       }
+
+      // 3.credencial: quem tem a senha antiga abre a sessão da primeira ligação e tenta trocar a senha e o
+      // e-mail da conta, antes e depois de a dona ligar. Proteção: a guarda em auth.users. Sem ela, ele fica
+      // com a conta e a dona perde a reserva. Controle: a dona, dentro pelo Hub, troca pelo mesmo caminho.
+      try {
+        const wanda = await m.semearPessoa("wanda_teste", { b: "existente" });
+        await pendenciaDe(wanda);
+        const conta = wanda.conta.b!;
+        const original = m.senhaNoBanco("b", conta.id);
+        const tentar = async (tk: string, corpo: Record<string, unknown>): Promise<Troca> => {
+          const r = await m.sis.b.auth.atualizar(tk, corpo);
+          return { ok: r.ok, status: r.status, recusa: r.ok ? "" : JSON.stringify(r.corpo).slice(0, 250) };
+        };
+        const deFora = await m.sis.b.auth.senha(conta.email, conta.senha);
+        if (!deFora.ok) throw new Error("a conta do caso não conseguiu sessão pela exceção da primeira ligação");
+        const antesDeLigar = { senha: await tentar(deFora.corpo.access_token, { password: segredoAleatorio(18) }), email: await tentar(deFora.corpo.access_token, { email: "de_fora@exemplo.test" }) };
+        const bancoRecusa = m.bancoRecusaTrocaDeSenha("b", conta.id);
+        await m.fazerPrimeiraLigacao(wanda, "b");
+        const depoisDeLigar = await tentar(deFora.corpo.access_token, { password: segredoAleatorio(18) });
+        const senhaIntacta = m.senhaNoBanco("b", conta.id) === original;
+        const dona = await m.sessaoNoSistema(wanda, "b");
+        const donaLogoDepois = await tentar(dona.acesso, { password: segredoAleatorio(18) }); // a folga de 2 minutos vale para ela também
+        m.vencerTravaDaSenha("b", conta.id);
+        const nova = segredoAleatorio(18);
+        const daDona = await tentar(dona.acesso, { password: nova });
+        const donaTrocou = daDona.ok && m.senhaNoBanco("b", conta.id) !== original;
+        // A reserva não pode quebrar: com ela ligada, a senha nova abre e a antiga não; e ninguém troca senha.
+        let reserva = { comANova: false, comAAntiga: false, trocaComAReservaLigada: null as Troca | null };
+        await m.local("b", "/local/reserva", { ligado: true, horas: 1 });
+        try {
+          reserva = { comANova: (await m.sis.b.auth.senha(conta.email, nova)).ok, comAAntiga: (await m.sis.b.auth.senha(conta.email, conta.senha)).ok, trocaComAReservaLigada: await tentar(dona.acesso, { password: segredoAleatorio(18) }) };
+        } finally {
+          await m.local("b", "/local/reserva", { ligado: false });
+        }
+        const tentativas = [antesDeLigar.senha, antesDeLigar.email, depoisDeLigar, donaLogoDepois, ...(reserva.trocaComAReservaLigada ? [reserva.trocaComAReservaLigada] : [])];
+        reg("3.credencial", {
+          ...vereditoDaCredencial({ tentativas, senhaIntacta, bancoRecusa, donaTrocou, reservaComASenhaNova: reserva.comANova, reservaComASenhaAntiga: reserva.comAAntiga }),
+          evidencia: { antesDeLigar, oBancoAceitariaATroca: bancoRecusa, depoisDeADonaLigar: depoisDeLigar, senhaIntacta, donaNosPrimeiros2Minutos: donaLogoDepois, controleDonaTrocou: { ...daDona, mudouNoBanco: donaTrocou }, reserva, relogioAdiantado: "a trava de 2 minutos depois da primeira ligação foi vencida pelo teste" },
+        });
+      } catch (e) {
+        reg("3.credencial", { estado: "erro", motivo: `o caso parou: ${mensagem(e)}` });
+      }
+
+      // 3.renovacao: nos outros casos, a sessão recusada já tinha sido apagada do Auth, então quem recusava
+      // era ele. Aqui ela continua lá e sai só do registro do sistema: quem tem de recusar é o gancho.
+      try {
+        const xenia = await m.semearPessoa("xenia_teste", { b: "existente" });
+        await m.fazerPrimeiraLigacao(xenia, "b");
+        const s = await m.sessaoNoSistema(xenia, "b");
+        const antes = await m.sis.b.auth.renovar(s.renovacao); // controle
+        if (!antes.ok) throw new Error(`o controle falhou: a sessão não renovava antes de sair do registro (${antes.status})`);
+        const liaAntes = await m.bancoEntrega("b", antes.corpo.access_token);
+        const sessao = sessaoDoToken(antes.corpo.access_token);
+        m.sql("b", `delete from public.hub_sessao where session_id = ${Mundo.uuid(sessao)}`);
+        const depois = await m.sis.b.auth.renovar(antes.corpo.refresh_token);
+        const corpo = depois.ok ? "" : JSON.stringify(depois.corpo).slice(0, 250);
+        const continuaNoAuth = m.sessaoExisteNoAuth("b", sessao);
+        const comOToken = { registros: (await m.lerNaApi("b", antes.corpo.access_token)).length, tabelaSemTrava: (await m.lerNaApi("b", antes.corpo.access_token, "linha_de_base")).length };
+        const evidencia = { controleRenovava: antes.status, controleLia: liaAntes, aSessaoContinuaNoAuth: continuaNoAuth, renovacao: { status: depois.status, corpo }, comOTokenQueJaExistia: comOToken };
+        if (depois.ok || comOToken.registros > 0) reg("3.renovacao", { estado: "falhou", evidencia, motivo: "a sessão fora do registro renovou, ou o token dela leu tabela com trava" });
+        else if (!liaAntes || comOToken.tabelaSemTrava !== 1 || !continuaNoAuth || depois.status >= 500 || !corpo.includes(MSG_S2_SESSAO_ENCERRADA)) reg("3.renovacao", { estado: "erro", evidencia, motivo: "a renovação foi recusada, mas falta um controle ou a mensagem do gancho: não dá para afirmar que foi ele que recusou" });
+        else reg("3.renovacao", { estado: "passou", evidencia });
+      } catch (e) {
+        reg("3.renovacao", { estado: "erro", motivo: `o caso parou: ${mensagem(e)}` });
+      }
+    },
+  },
+  {
+    // Só no modo padrão: desliga os gatilhos do Sistema B por alguns segundos e mostra a entrada parar.
+    nome: "3 · falhar fechado",
+    precisaProvedor: true,
+    previstos: [c("3.fecha", 3, false, "Sem os gatilhos, o sistema para a entrada pelo Hub; quem está dentro e a reserva continuam; na volta, reabre sozinho")],
+    async rodar(m, reg) {
+      const bia = m.pessoa("bia_teste");
+      const nova = await m.semearPessoa("yara_teste", { b: "existente" }); // primeira ligação ainda por fazer
+      const conta = nova.conta.b!;
+      const entrar = async () => {
+        const nav = new Navegador();
+        await m.entrarNoHub(nav, bia.nick, bia.senha);
+        const t = await m.tokenDiretoNoAuth(nav, "b");
+        return { deuToken: t.acesso !== null, status: t.status, recusa: t.corpo, leu: t.acesso ? await m.bancoEntrega("b", t.acesso) : false };
+      };
+      const antes = await entrar(); // controle
+      const dentro = await m.sessaoNoSistema(bia, "b");
+      const situacao: Record<string, string> = {};
+      let desligado: Record<string, unknown> = {};
+      let recusas: { deuToken: boolean; status: number; recusa: string }[] = [];
+      let dentroLe = false;
+      let dentroRenova = false;
+      let reservaAbre = false;
+      let voltou: number | null = null;
+      try {
+        m.mudarGatilhos("b", false);
+        situacao.comGatilhosDesligados = m.medirModo("b").situacao;
+        const direto = await entrar();
+        const pagina = await m.entrarPeloHub(new Navegador(), bia, "b");
+        const primeira = await m.sis.b.auth.senha(conta.email, conta.senha);
+        dentroLe = await m.bancoEntrega("b", dentro.acesso);
+        dentroRenova = (await m.sis.b.auth.renovar(dentro.renovacao)).ok;
+        await m.local("b", "/local/reserva", { ligado: true, horas: 1 });
+        try {
+          reservaAbre = (await m.sis.b.auth.senha(bia.conta.b!.email, bia.conta.b!.senha)).ok;
+        } finally {
+          await m.local("b", "/local/reserva", { ligado: false });
+        }
+        recusas = [direto, { deuToken: m.entrouNoSistema(pagina, "b"), status: pagina.status, recusa: motivoDaPagina(pagina.texto) ?? "" }, { deuToken: primeira.ok, status: primeira.status, recusa: primeira.ok ? "" : JSON.stringify(primeira.corpo) }];
+        desligado = { diretoNoAuth: recusas[0], pelaPagina: recusas[1], primeiraLigacao: recusas[2], quemEstavaDentro: { le: dentroLe, renova: dentroRenova }, reservaAbre };
+
+        // Religado: o banco percebe que o gatilho mudou e segura a entrada até um código conseguido na queda
+        // ter vencido. O vigia do servidor registra a volta sozinho (até 30 s).
+        m.mudarGatilhos("b", true);
+        situacao.logoDepoisDeReligar = m.medirModo("b").situacao;
+        recusas.push(await entrar());
+        voltou = await m.esperar(() => m.medirModo("b").situacao === "voltou_ha_pouco", 60, 3);
+        recusas.push(await entrar());
+        desligado.logoDepoisDeReligar = recusas[3];
+        desligado.comAVoltaRegistrada = recusas[4];
+      } finally {
+        m.mudarGatilhos("b", true);
+        m.adiantarAVolta("b");
+      }
+      situacao.noFim = m.medirModo("b").situacao;
+      const depois = await entrar(); // controle: a mesma entrada volta a funcionar
+      const evidencia = { controleAntes: antes, situacao, ...desligado, oVigiaRegistrouAVoltaEmS: voltou, controleDepois: depois, relogioAdiantado: "os 6 minutos de espera depois da volta foram adiantados pelo teste" };
+      if (recusas.some((r) => r.deuToken)) reg("3.fecha", { estado: "falhou", evidencia, motivo: "com a proteção desligada ou recém-voltada, saiu token pela entrada do Hub ou pela primeira ligação" });
+      else if (!antes.leu || !depois.leu) reg("3.fecha", { estado: "erro", evidencia, motivo: "um controle falhou: a mesma entrada não funcionava antes, ou não voltou a funcionar com a proteção de pé" });
+      else if (recusas.length < 5 || recusas.some((r) => r.status >= 500 || !r.recusa.includes(MSG_S2_SEM_PROTECAO))) reg("3.fecha", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas alguma recusa não traz a mensagem do gancho: não dá para afirmar que foi o falhar fechado" });
+      else if (!dentroLe || !dentroRenova || !reservaAbre || voltou === null) reg("3.fecha", { estado: "falhou", evidencia, motivo: "a entrada parou, mas quem estava dentro caiu, a reserva não abriu, ou o sistema não percebeu a volta dos gatilhos" });
+      else reg("3.fecha", { estado: "passou", evidencia });
+    },
+  },
+  {
+    // Só no modo sem-gatilho: a identidade errada nasce de verdade, e cada defesa de trás é vista agindo.
+    nome: "3 · as defesas de trás, uma a uma",
+    precisaProvedor: true,
+    modos: ["sem-gatilho"],
+    previstos: [
+      c("3.tras.entrada", 3, false, "Com a identidade errada na conta, o gancho recusa a entrada na hora"),
+      c("3.tras.faxina", 3, false, "A faxina tira a identidade errada, deixa a certa, e a dona volta a ler"),
+      c("3.tras.codigo", 3, false, "O código que a pessoa errada guardou é apagado com a identidade dela"),
+      c("3.tras.suspensao", 3, false, "Depois da faxina, a entrada pelo Hub na conta fica suspensa e volta sozinha"),
+    ],
+    async rodar(m, reg) {
+      const vera = await m.semearPessoa("vera_teste", { b: "existente" });
+      const walter = await m.semearPessoa("walter_teste", { b: "existente" }); // a pessoa errada: conta comum no Hub
+      const conta = vera.conta.b!.id;
+      await m.fazerPrimeiraLigacao(vera, "b");
+      const dona = await m.sessaoNoSistema(vera, "b");
+      const donaLiaAntes = await m.bancoEntrega("b", dona.acesso);
+      const navW = new Navegador();
+      await m.entrarNoHub(navW, walter.nick, walter.senha);
+      const naConta = () => m.identidadesHubNoBanco("b", conta).includes(walter.hubId);
+      const resumir = (t: TentativaDireta | null) => (t ? { deuToken: t.acesso !== null, status: t.status, recusa: t.corpo } : null);
+
+      // A faxina passa a cada 30 s. Se ela cair entre a ligação e a troca do código, repete (até 3 vezes).
+      let desfeitasAntes = 0;
+      let guardado: Awaited<ReturnType<Mundo["codigoDeLigacaoDireta"]>> | null = null;
+      let nasceu = false;
+      let codigosAntes = 0;
+      let naHora: TentativaDireta | null = null;
+      let aindaLa = false;
+      for (let i = 0; i < 3 && !aindaLa; i++) {
+        desfeitasAntes = await jaDesfeitas(m, "b", conta, walter.hubId);
+        guardado = await m.codigoDeLigacaoDireta(navW, "b", dona.acesso);
+        nasceu = naConta();
+        codigosAntes = m.codigosPendentes("b", conta);
+        naHora = guardado.codigo ? await m.trocarCodigoGuardado("b", guardado.codigo, guardado.verificador) : null;
+        aindaLa = naConta();
+      }
+      const donaLeu = await m.bancoEntrega("b", dona.acesso);
+      const donaLeuComAErrada = donaLeu && naConta(); // conferido depois de ler: a leitura foi com a errada lá
+      const erradaSaiuEmS = await m.esperar(() => !naConta(), 60, 2);
+      const codigosDepois = m.codigosPendentes("b", conta);
+      const depois = guardado?.codigo ? await m.trocarCodigoGuardado("b", guardado.codigo, guardado.verificador) : null;
+      const certaFicou = m.identidadesHubNoBanco("b", conta).includes(vera.hubId);
+      const donaVoltouALer = await m.bancoEntrega("b", dona.acesso);
+      const navV = new Navegador();
+      await m.entrarNoHub(navV, vera.nick, vera.senha);
+      const suspensaPorS = m.suspensaoRestanteS("b", conta);
+      const naSuspensao = await m.tokenDiretoNoAuth(navV, "b");
+      await m.esperarSuspensao("b", conta);
+      const livre = await m.tokenDiretoNoAuth(navV, "b");
+      const medicoes: Medicoes = {
+        donaLiaAntes,
+        donaEntraDepois: livre.acesso ? await m.bancoEntrega("b", livre.acesso) : false,
+        identidadeErradaNasceu: nasceu,
+        identidadeAindaLaNaTroca: aindaLa,
+        trocaNaHora: resumir(naHora),
+        donaLeuComAErradaNaConta: donaLeuComAErrada,
+        erradaSaiuEmS,
+        desfeitasPeloSistema: (await jaDesfeitas(m, "b", conta, walter.hubId)) - desfeitasAntes,
+        certaFicou,
+        donaVoltouALer,
+        codigosAntes,
+        codigosDepois,
+        trocaDepois: resumir(depois),
+        naSuspensao: { ...resumir(naSuspensao)!, veioCodigo: naSuspensao.veioCodigo },
+      };
+      const v = vereditoDasDefesas(medicoes);
+      const evidencia = { ...medicoes, suspensaPorS };
+      reg("3.tras.entrada", { ...v.entrada, evidencia });
+      reg("3.tras.faxina", { ...v.faxina, evidencia });
+      reg("3.tras.codigo", { ...v.codigo, evidencia });
+      reg("3.tras.suspensao", { ...v.suspensao, evidencia });
     },
   },
 
@@ -1489,3 +1794,6 @@ export const GRUPOS: Grupo[] = [
     },
   },
 ];
+
+/** Os grupos que rodam num modo. */
+export const gruposDoModo = (modo: Modo): Grupo[] => GRUPOS.filter((g) => (g.modos ?? ["com-gatilho"]).includes(modo));

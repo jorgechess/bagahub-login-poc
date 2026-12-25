@@ -35,6 +35,11 @@ describe("roteiro do GitHub Actions", () => {
     expect(yml).not.toMatch(/secrets\./);
     expect(yml).not.toMatch(/\bpush:|\bpull_request:|\bschedule:/);
   });
+  it("o modo é escolhido numa lista fechada, começa no padrão e só entra por variável de ambiente", () => {
+    expect(yml).toMatch(/ {6}modo:\n[\s\S]*?type: choice\n {8}options:\n {10}- com-gatilho\n {10}- sem-gatilho\n {8}default: com-gatilho\n/);
+    expect(yml.match(/\$\{\{ inputs\.modo \}\}/g)?.length).toBe(1); // nunca colado dentro de um comando
+    expect(yml).toContain("POC_MODO: ${{ inputs.modo }}");
+  });
   it("a saída do supabase start (que imprime chaves) não vai para o registro", () => {
     const inicios = yml.match(/supabase start --workdir \S+.*/g) ?? [];
     expect(inicios.length).toBe(3);

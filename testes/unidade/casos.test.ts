@@ -11,7 +11,7 @@ import { linksNoCorpo } from "../../src/prova/mundo.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
-import { MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
+import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
 
 const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
 const previstos = GRUPOS.flatMap((g) => g.previstos);
@@ -147,7 +147,7 @@ describe("Hub: portas do segundo provedor e configuração de que os casos novos
 describe("as mensagens que os casos procuram são as que o banco do sistema devolve", () => {
   const sql = ler("sistema-a", "supabase", "migrations", "20261224000001_sistema.sql");
   it("gancho do token do sistema e gatilho das identidades", () => {
-    for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SUSPENSA, MSG_S2_SESSAO_ENCERRADA, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR]) expect(sql, msg).toContain(msg);
+    for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SUSPENSA, MSG_S2_SESSAO_ENCERRADA, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR, MSG_S2_SEM_PROTECAO, MSG_CREDENCIAL]) expect(sql, msg).toContain(msg);
   });
 });
 

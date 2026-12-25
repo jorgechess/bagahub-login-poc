@@ -81,8 +81,14 @@ create table public.fila_avisos (
   criado_em   timestamptz not null default now(),
   entregue_em timestamptz,
   tentativas  int not null default 0,
-  ultimo_erro text
+  ultimo_erro text,
+  -- Quando tentar de novo. A espera cresce a cada falha: aviso que falha sempre sai da frente dos outros.
+  proxima_em  timestamptz not null default now(),
+  -- O sistema disse que este aviso não tem como dar certo, e a fila parou de tentar. Segue visível ao time.
+  desistiu_em timestamptz
 );
+create index fila_avisos_por_entregar on public.fila_avisos (sistema_id, proxima_em, id)
+  where entregue_em is null and desistiu_em is null;
 
 create table public.auditoria (
   id    bigserial primary key,

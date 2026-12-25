@@ -1,7 +1,8 @@
 // O "mundo" dos testes de integração: clientes, pessoas fictícias e os gestos que os casos repetem.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { HOST_INTERNO, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
+import { comoDonoDoBanco, exigirBancoLocal, modoMedido, SQL_ADIANTA_A_VOLTA, SQL_ANULA_FALHAR_FECHADO, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS, type Medida, type Modo } from "./modo.ts";
+import { HOST_INTERNO, MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
 import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
 import { enderecoInterno, novoPkce, segredoAleatorio } from "../lib/regras.ts";
 import { Navegador, type Visita } from "./navegador.ts";
@@ -310,7 +311,7 @@ export class Mundo {
    * Abre uma sessão da pessoa no sistema e devolve o navegador e o token. Com o provedor, pela entrada do Hub.
    * Sem ele, pelo login antigo, com a reserva ligada só durante o login.
    */
-  async sessaoNoSistema(p: PessoaTeste, s: Sistema): Promise<{ nav: Navegador; acesso: string; semeado: boolean }> {
+  async sessaoNoSistema(p: PessoaTeste, s: Sistema): Promise<{ nav: Navegador; acesso: string; renovacao: string; semeado: boolean }> {
     const { semeado } = await this.garantirLigacao(p, s);
     const nav = new Navegador();
     if (this.provedorOk) {
@@ -328,9 +329,19 @@ export class Mundo {
       }
     }
     const t = await nav.ir(`${urlWeb(s)}/__teste/token`, { cabecalhos: { "x-chave-local": this.seg.chaveSistema[s] } });
-    const acesso = (JSON.parse(t.texto) as { access_token: string | null }).access_token;
+    const { access_token: acesso, refresh_token: renovacao } = JSON.parse(t.texto) as { access_token: string | null; refresh_token: string | null };
     if (!acesso) throw new Error("não consegui o token da sessão");
-    return { nav, acesso, semeado };
+    return { nav, acesso, renovacao: renovacao ?? "", semeado };
+  }
+
+  /** Primeira ligação pela página, de quem tem conta com outro e-mail: login antigo, "ligar" e entrada. */
+  async fazerPrimeiraLigacao(p: PessoaTeste, s: Sistema): Promise<void> {
+    const conta = p.conta[s]!.id;
+    if ((await this.esperar(() => this.temPendencia(s, conta), 20)) === null) throw new Error(`a pendência da primeira ligação de ${p.nick} não nasceu`);
+    const nav = new Navegador();
+    await this.entrarAntigo(nav, p, s);
+    const v = await this.ligarPeloHub(nav, p, s);
+    if (!this.entrouNoSistema(v, s)) throw new Error(`${p.nick} não conseguiu ligar a conta no sistema ${s} (${v.status} em ${v.url})`);
   }
 
   /** Login antigo do sistema. `nickNoSistema`: quando o nick da conta no sistema não é o nick da pessoa no Hub. */
@@ -446,6 +457,18 @@ export class Mundo {
   /** A pessoa do Hub que o sistema espera para a conta (o que ele ficou sabendo pelo aviso). */
   esperadoNoSistema = (s: Sistema, conta: string) => this.sql(s, `select coalesce(public.hub_sub_esperado(${Mundo.uuid(conta)})::text, '')`)[0]?.[0] ?? "";
 
+  /** Liga uma identidade direto no Auth, mas SEM trocar o código que ele devolve: quem faz fica com ele guardado. */
+  async codigoDeLigacaoDireta(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<{ codigo: string | null; verificador: string; chegou: boolean; recusa: string }> {
+    const pkce = novoPkce();
+    const volta = `${urlWeb(s)}/auth/retorno`;
+    const pedido = await this.sis[s].auth.urlLigar(acessoDoSistema, PROVEDOR_HUB, volta, pkce.desafio);
+    if (!pedido.ok || !pedido.corpo.url) throw new Error(`o Auth não devolveu o endereço da ligação (${pedido.status})`);
+    const v = await nav.ir(pedido.corpo.url, { pararEm: (d) => d.startsWith(volta) });
+    const destino = v.destino ? new URL(v.destino) : null;
+    const codigo = destino?.searchParams.get("code") ?? null;
+    return { codigo, verificador: pkce.verificador, chegou: destino !== null, recusa: codigo ? "" : (destino?.searchParams.get("error_description") ?? "") };
+  }
+
   /** O mesmo para ligar uma identidade: com um token do sistema em mãos, pede a ligação direto ao Auth. */
   async ligarDiretoNoAuth(nav: Navegador, s: Sistema, acessoDoSistema: string): Promise<TentativaDireta> {
     const pkce = novoPkce();
@@ -475,12 +498,70 @@ export class Mundo {
     };
   }
 
-  /** O banco do sistema registrou que instalou o gatilho em auth.identities? (hub_instalacao) */
-  gatilhoInstalado(s: Sistema): { instalado: boolean; detalhe: string | null } {
-    const l = this.sql(s, "select instalado, coalesce(detalhe, '') from public.hub_instalacao where item = 'gatilho_identidades'")[0];
-    if (!l) throw new Error(`o banco do sistema ${s} não registrou a instalação do gatilho das identidades`);
-    return { instalado: l[0] === "t", detalhe: l[1] ? l[1] : null };
+  // ------------------------------------------------------------------------ as proteções e o modo da prova
+
+  /**
+   * O que há de fato no banco do sistema, lido direto do catálogo (não da função que decide, que no modo
+   * sem-gatilho está anulada).
+   */
+  medirModo(s: Sistema): Medida {
+    const l = this.sql(
+      s,
+      `select (select count(*) from pg_trigger where tgrelid = 'auth.identities'::regclass and tgname in ('hub_vigiar_identidades','hub_identidade_mudou') and tgenabled in ('O','A')),
+              (select prosrc like '%assinatura_das_protecoes%' from pg_proc where oid = 'public.situacao_das_protecoes()'::regprocedure),
+              public.situacao_das_protecoes()`,
+    )[0]!;
+    return { gatilhos: l[0] === "2", falharFechado: l[1] === "t", situacao: l[2]! };
   }
+  gatilhoInstalado(s: Sistema): { instalado: boolean; falharFechado: boolean } {
+    const m = this.medirModo(s);
+    return { instalado: m.gatilhos, falharFechado: m.falharFechado };
+  }
+  /** Põe os dois sistemas no mundo pedido e confere no banco que ficou assim. Antes de qualquer caso. */
+  prepararModo(modo: Modo): void {
+    for (const s of ["a", "b"] as const) {
+      if (modo === "sem-gatilho") {
+        exigirBancoLocal(this.amb.chaves[s].db);
+        comoDonoDoBanco(s, SQL_DESLIGA_GATILHOS + SQL_ANULA_FALHAR_FECHADO);
+      }
+      const medido = modoMedido(this.medirModo(s));
+      if (medido !== modo) throw new Error(`o sistema ${s} devia estar no modo ${modo}, mas o banco diz: ${medido}`);
+    }
+  }
+  /** Desliga e religa os gatilhos de um sistema (caso 3.fecha). */
+  mudarGatilhos(s: Sistema, ligados: boolean): void {
+    exigirBancoLocal(this.amb.chaves[s].db);
+    comoDonoDoBanco(s, ligados ? SQL_LIGA_GATILHOS : SQL_DESLIGA_GATILHOS);
+    if (this.medirModo(s).gatilhos !== ligados) throw new Error(`os gatilhos do sistema ${s} não ficaram ${ligados ? "ligados" : "desligados"}`);
+  }
+  /** Não espera os 6 minutos depois da volta dos gatilhos. O caso diz na evidência que adiantou o relógio. */
+  adiantarAVolta(s: Sistema): void {
+    this.sql(s, SQL_ADIANTA_A_VOLTA);
+    const agora = this.medirModo(s).situacao;
+    if (agora !== "de_pe") throw new Error(`as proteções do sistema ${s} não voltaram: ${agora}`);
+  }
+
+  // --------------------------------------------------------------------------------- a senha e as sessões
+
+  /** Não espera os 2 minutos da trava da senha depois que a conta liga. O caso diz isso na evidência. */
+  vencerTravaDaSenha(s: Sistema, conta: string): void {
+    this.sql(s, `update public.hub_credencial set ate = now() - interval '1 second' where user_id = ${Mundo.uuid(conta)}`);
+  }
+  /** Pergunta ao banco, sem deixar rastro: você aceitaria trocar a senha desta conta agora? */
+  bancoRecusaTrocaDeSenha(s: Sistema, conta: string): "recusou" | "deixou" | "erro" {
+    try {
+      this.sql(s, `begin; update auth.users set encrypted_password = 'pergunta' where id = ${Mundo.uuid(conta)}; rollback;`);
+      return "deixou";
+    } catch (e) {
+      const saida = `${(e as { stderr?: unknown }).stderr ?? ""} ${e instanceof Error ? e.message : String(e)}`;
+      return saida.includes(MSG_CREDENCIAL) ? "recusou" : "erro";
+    }
+  }
+  /** Resumo do valor guardado da senha: serve para ver se mudou, sem escrever o valor em lugar nenhum. */
+  senhaNoBanco = (s: Sistema, conta: string) => this.sql(s, `select md5(coalesce(encrypted_password, '')) from auth.users where id = ${Mundo.uuid(conta)}`)[0]?.[0] ?? "";
+  sessaoExisteNoAuth = (s: Sistema, sessao: string) => this.sql(s, `select count(*) from auth.sessions where id = ${Mundo.uuid(sessao)}`)[0]![0] === "1";
+  /** Códigos de entrada que o Auth guarda para uma conta, ainda não trocados. */
+  codigosPendentes = (s: Sistema, conta: string) => Number(this.sql(s, `select count(*) from auth.flow_state where user_id = ${Mundo.uuid(conta)}`)[0]![0]);
 
   /**
    * Pergunta ao banco do sistema, sem deixar rastro (a transação é desfeita): você aceitaria esta identidade
@@ -548,11 +629,15 @@ export class Mundo {
   /**
    * Pede a troca do próprio e-mail e vai até o fim: abre os links que chegaram ao endereço antigo e ao novo.
    * Sem isso, "a API respondeu 200" não diz nada: o e-mail só muda depois da confirmação.
+   *
+   * `comPkce`: a confirmação termina num código, e não numa sessão aberta na hora. Num sistema ligado ao Hub
+   * isso faz diferença: sem PKCE, o Auth abre uma sessão no fim da confirmação, o gancho do token a nega e a
+   * troca INTEIRA é desfeita, seja o endereço qual for. A recusa não diria nada sobre a proteção do e-mail.
    */
-  async trocarEmail(p: Papel, acesso: string, antigo: string, novo: string): Promise<{ pedido: number; linksRecebidos: number; confirmacoes: { status: number; comErro: boolean }[] }> {
+  async trocarEmail(p: Papel, acesso: string, antigo: string, novo: string, comPkce = false): Promise<{ pedido: number; recusa?: string; linksRecebidos: number; confirmacoes: { status: number; comErro: boolean }[] }> {
     const auth = p === "hub" ? this.hub.auth : this.sis[p].auth;
-    const pedido = await auth.atualizar(acesso, { email: novo });
-    if (!pedido.ok) return { pedido: pedido.status, linksRecebidos: 0, confirmacoes: [] };
+    const pedido = await auth.atualizar(acesso, { email: novo, ...(comPkce ? { code_challenge: novoPkce().desafio, code_challenge_method: "s256" } : {}) });
+    if (!pedido.ok) return { pedido: pedido.status, recusa: JSON.stringify(pedido.corpo).slice(0, 300), linksRecebidos: 0, confirmacoes: [] };
     const links = [...(await this.linksDeConfirmacao(p, antigo)), ...(await this.linksDeConfirmacao(p, novo))].filter((l) => l.tipo === "email_change");
     const confirmacoes: { status: number; comErro: boolean }[] = [];
     for (const l of links) confirmacoes.push(await this.confirmar(p, l));
@@ -599,6 +684,19 @@ export function linksNoCorpo(corpo: string): LinkDeConfirmacao[] {
     if (!achados.some((l) => l.token === m[1])) achados.push({ token: m[1]!, tipo: m[2]! });
   }
   return achados;
+}
+
+/** O motivo que uma página da prova mostrou numa recusa, como o Auth o deu. Null se a página não traz motivo. */
+export function motivoDaPagina(html: string): string | null {
+  const achado = /<p id="erro">([\s\S]*?)<\/p>/.exec(html)?.[1]?.trim();
+  return achado ? achado.replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n))).slice(0, 300) : null;
+}
+
+/** O número da sessão escrito num token de acesso. Só lê; não confere assinatura. */
+export function sessaoDoToken(token: string): string {
+  const dados = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { session_id?: string };
+  if (!dados.session_id) throw new Error("o token não traz o número da sessão");
+  return dados.session_id;
 }
 
 /** Só 200 com lista é resposta do banco. Lista vazia = o banco negou. Outro status = erro, não negativa. */

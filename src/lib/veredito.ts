@@ -58,12 +58,13 @@ export function vereditoDaPergunta(casos: ResultadoCaso[]): Veredito {
 }
 
 /**
- * Uma pergunta "parcial" pode ser, além disso, provisória (faltou caso de segurança, ou rodou com ligação
- * semeada). As duas coisas aparecem juntas no resumo: o parcial não esconde o que faltou rodar.
+ * Uma pergunta "parcial" pode ser, além disso, provisória (caso de segurança que não rodou ou deu erro, ou
+ * ligação semeada). As duas coisas aparecem juntas no resumo: o parcial não esconde o que faltou rodar.
+ * Caso de segurança que rodou e saiu parcial não é "provisório": já respondeu, e a resposta é parcial.
  */
 export function tambemProvisorio(casos: ResultadoCaso[]): boolean {
   if (vereditoDaPergunta(casos) !== "parcial") return false;
-  return casos.some((c) => !c.nucleo && c.estado !== "passou") || casos.some((c) => c.semeado);
+  return casos.some((c) => !c.nucleo && c.estado !== "passou" && c.estado !== "parcial") || casos.some((c) => c.semeado);
 }
 
 export function resumo(casos: ResultadoCaso[]): Record<string, Veredito> {

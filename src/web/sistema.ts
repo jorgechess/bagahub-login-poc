@@ -57,6 +57,8 @@ interface Sincronia {
   hubRespondeu: boolean;
   resultado?: string;
   erro?: string;
+  /** O erro não se resolve tentando de novo igual: a conta está com outra pessoa e o Hub não provou a troca. */
+  conflito?: boolean;
 }
 
 export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
@@ -104,6 +106,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
    * próxima volta tenta de novo.
    */
   let ultimaFaxinaPedidaDeFora = 0;
+  let protecoes = "de_pe";
   /** `deFora`: disparada por um pedido de qualquer navegador (entrada recusada). No máximo uma a cada 10 s. */
   async function faxina(deFora = false): Promise<void> {
     if (deFora) {
@@ -111,7 +114,14 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       ultimaFaxinaPedidaDeFora = Date.now();
     }
     try {
-      const r = await banco.rpc<{ ok: boolean; removidas?: { conta: string; hub_sub: string }[]; erro?: string }>("limpar_identidades_estranhas", {});
+      const r = await banco.rpc<{ ok: boolean; removidas?: { conta: string; hub_sub: string }[]; erro?: string; protecoes?: string }>("limpar_identidades_estranhas", {});
+      // A mesma chamada confere os gatilhos de proteção e registra a volta deles. Com eles caídos o banco nega
+      // toda entrada pelo Hub: o time precisa ficar sabendo. Uma linha por mudança, não por volta.
+      const agora = r.corpo?.protecoes;
+      if (agora && agora !== protecoes) {
+        console.error(`[sistema ${cfg.sistema}] proteções no banco: ${agora}${agora === "de_pe" ? "" : ". A entrada pelo Hub está parada"}`);
+        protecoes = agora;
+      }
       if (!r.ok || !r.corpo || r.corpo.ok !== true) {
         console.error(`[sistema ${cfg.sistema}] faxina das identidades não rodou (${r.status}${r.corpo?.erro ? `: ${r.corpo.erro}` : ""})`);
         return;
@@ -164,9 +174,19 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       p_versao: e.versao ?? null,
     });
     if (!g.ok || typeof g.corpo !== "string") return { hubRespondeu: true, erro: `estado não gravado (${g.status})` };
-    // A conta está com outra pessoa do Hub e esta resposta não provou uma troca mais nova. Não é "entregue":
-    // o aviso volta para a fila (a próxima tentativa lê o Hub de novo) e aparece para o time.
-    if (g.corpo === "outra_pessoa") return { hubRespondeu: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
+    if (g.corpo === "outra_pessoa") {
+      // O time deu a conta a esta pessoa e recusou antes de o aviso chegar: o próprio Hub diz que a ligação
+      // não vale. Não há troca a fazer, e tentar de novo daria sempre o mesmo. Tira o que ela tivesse neste
+      // sistema e o aviso conta como entregue.
+      if (e.estado_da_ligacao !== "confirmada") {
+        const l = await banco.rpc<number>("limpar_hub_sub", { p_sub: sub });
+        if (!l.ok) return { hubRespondeu: true, erro: `limpeza não gravada (${l.status})` };
+        return { hubRespondeu: true, resultado: "a ligação não está confirmada no Hub e a conta é de outra pessoa: nada a gravar nela" };
+      }
+      // Confirmada, mas não mais nova que a que o sistema tem. Não é "entregue": aparece para o time. O Hub
+      // tenta mais algumas vezes, com espera crescente, e desiste (hub.ts).
+      return { hubRespondeu: true, conflito: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
+    }
     return { hubRespondeu: true, resultado: g.corpo };
   }
 
@@ -365,13 +385,14 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
   // O aviso é só um toque: diz "olhe esta pessoa". O conteúdo vem da consulta ao Hub, com a chave do sistema.
   // 200 só quando o que havia para gravar foi gravado. 503 (Hub mudo) e 500 (gravação falhou) fazem a fila
-  // do Hub tentar de novo e mostram o aviso ao time como não entregue.
+  // do Hub tentar de novo; 409 (conta com outra pessoa) faz tentar poucas vezes e desistir. Nos três, o aviso
+  // aparece ao time como não entregue.
   app.post("/api/hub/aviso", async (c) => {
     if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
     if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
     const f = await c.json();
     const r = await sincronizar(String(f.hub_sub ?? ""), "aviso");
-    json(c.res, !r.hubRespondeu ? 503 : r.erro ? 500 : 200, r);
+    json(c.res, !r.hubRespondeu ? 503 : r.conflito ? 409 : r.erro ? 500 : 200, r);
   });
 
   app.post("/api/hub/existe", async (c) => {
@@ -435,8 +456,22 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   /** A reserva automática arma uma vez por queda. Depois de vencer, só o time renova. */
   let armouNestaQueda = false;
 
+  /** Tira do registro as sessões que o Auth já não tem. Uma vez por hora; quem decide quais é o banco. */
+  let ultimaLimpeza = 0;
+  async function limparSessoesAntigas(): Promise<void> {
+    if (Date.now() - ultimaLimpeza < 3600_000) return;
+    ultimaLimpeza = Date.now();
+    try {
+      const r = await banco.rpc<number>("limpar_sessoes_antigas", {});
+      if (!r.ok || r.corpo === -1) console.error(`[sistema ${cfg.sistema}] limpeza das sessões antigas não rodou (${r.status})`);
+    } catch (e) {
+      console.error(`[sistema ${cfg.sistema}] limpeza das sessões antigas falhou: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   async function vigiar(): Promise<void> {
     await faxina(); // não depende do Hub estar no ar
+    await limparSessoesAntigas();
     let respondeu = false;
     if (!hubCortado) {
       try {

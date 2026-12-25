@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RAIZ } from "../../src/config.ts";
+import { SQL_ADIANTA_A_VOLTA, SQL_ANULA_FALHAR_FECHADO, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS } from "../../src/prova/modo.ts";
 
 const ESQUELETO = `
 create role anon nologin;
@@ -17,6 +18,10 @@ create table auth.users (
   email text unique,
   email_confirmed_at timestamptz,
   encrypted_password text,
+  email_change text default '',
+  phone text unique,
+  phone_change text default '',
+  last_sign_in_at timestamptz,
   created_at timestamptz not null default now()
 );
 create table auth.identities (
@@ -24,6 +29,9 @@ create table auth.identities (
   user_id uuid not null references auth.users (id) on delete cascade,
   provider text not null,
   provider_id text not null,
+  identity_data jsonb not null default '{}',
+  created_at timestamptz,
+  updated_at timestamptz,
   unique (provider, provider_id)
 );
 create table auth.sessions (
@@ -52,12 +60,33 @@ grant usage on schema public, auth to anon, authenticated, service_role, supabas
 grant execute on function auth.jwt(), auth.uid() to anon, authenticated, service_role;
 `;
 
-export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promise<PGlite> {
+export async function bancoSemMigracao(): Promise<PGlite> {
   const db = new PGlite();
   await db.exec(ESQUELETO);
-  const arquivo = qual === "hub" ? "20261224000001_hub.sql" : "20261224000001_sistema.sql";
-  await db.exec(readFileSync(join(RAIZ, qual, "supabase", "migrations", arquivo), "utf8"));
   return db;
+}
+export const migracao = (qual: "hub" | "sistema-a" | "sistema-b") =>
+  readFileSync(join(RAIZ, qual, "supabase", "migrations", qual === "hub" ? "20261224000001_hub.sql" : "20261224000001_sistema.sql"), "utf8");
+
+export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promise<PGlite> {
+  const db = await bancoSemMigracao();
+  await db.exec(migracao(qual));
+  return db;
+}
+
+/**
+ * Liga ou desliga os gatilhos de auth.identities, como a prova de integração faz no modo "sem-gatilho"
+ * (os mesmos comandos, de src/prova/modo.ts). Desligados: o "falhar fechado" também é anulado, senão o gancho
+ * negaria tudo e as defesas de trás não seriam testadas. Ligados: volta a função instalada, sem espera.
+ */
+const funcaoInstalada = new WeakMap<PGlite, string>();
+export async function gatilhosDasIdentidades(db: PGlite, ligados: boolean): Promise<void> {
+  if (!funcaoInstalada.has(db)) {
+    const r = await db.query<{ d: string }>("select pg_get_functiondef('public.situacao_das_protecoes()'::regprocedure) as d");
+    funcaoInstalada.set(db, r.rows[0]!.d);
+  }
+  if (ligados) await db.exec(`${SQL_LIGA_GATILHOS} ${funcaoInstalada.get(db)}; ${SQL_ADIANTA_A_VOLTA}`);
+  else await db.exec(`${SQL_DESLIGA_GATILHOS} ${SQL_ANULA_FALHAR_FECHADO}`);
 }
 
 export async function novoUsuario(db: PGlite, email: string): Promise<string> {

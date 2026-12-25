@@ -24,6 +24,22 @@ interface Pessoa {
   trocar_senha: boolean;
 }
 
+/** Quantas vezes insistir quando o sistema diz que a conta está com outra pessoa (409). */
+const TENTATIVAS_NO_CONFLITO = 5;
+
+/**
+ * O que gravar no aviso depois de uma tentativa. Função pura. Falha faz esperar cada vez mais: 4, 8, 16...
+ * segundos, até 1 minuto se o sistema não respondeu (a volta dele tem de ser percebida logo) e até 10 se
+ * respondeu com erro. Conflito (409) não se resolve sozinho: depois de algumas vezes, desiste e fica à vista
+ * do time. Os outros erros não desistem, mas a uma tentativa a cada 10 minutos não atrapalham ninguém.
+ */
+export function depoisDaTentativa(status: number, erro: string | null, tentativas: number, agora: Date): Record<string, unknown> {
+  if (erro === null) return { entregue_em: agora.toISOString(), tentativas, ultimo_erro: null };
+  if (status === 409 && tentativas >= TENTATIVAS_NO_CONFLITO) return { tentativas, ultimo_erro: erro, desistiu_em: agora.toISOString() };
+  const esperaS = Math.min(status === 0 ? 60 : 600, 2 * 2 ** Math.min(tentativas, 20));
+  return { tentativas, ultimo_erro: erro, proxima_em: new Date(agora.getTime() + esperaS * 1000).toISOString() };
+}
+
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   const app = criarApp("sid_hub");
   const auth = new Auth(cfg.api, cfg.anon);
@@ -111,8 +127,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   app.get("/auth/retorno", async (c) => {
     const codigo = c.url.searchParams.get("code");
     const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
+    const codigoDoErro = c.url.searchParams.get("error_code");
     if (!codigo || !c.sessao.verificador) {
-      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}</p>`);
+      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}${codigoDoErro ? ` [${texto(codigoDoErro)}]` : ""}</p>`);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
@@ -370,52 +387,62 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!(await exigirEquipe(c))) return;
     const idade = Number(c.url.searchParams.get("idade") ?? "60");
     const limite = new Date(Date.now() - idade * 1000).toISOString();
-    const r = await banco.ler<{ id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; ultimo_erro: string | null }>(
+    const r = await banco.ler<{ id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; ultimo_erro: string | null; desistiu_em: string | null }>(
       "fila_avisos",
-      `select=id,sistema_id,pessoa_id,tipo,tentativas,ultimo_erro&entregue_em=is.null&criado_em=lt.${encodeURIComponent(limite)}&order=id`,
+      `select=id,sistema_id,pessoa_id,tipo,tentativas,ultimo_erro,desistiu_em&entregue_em=is.null&criado_em=lt.${encodeURIComponent(limite)}&order=id`,
     );
     json(c.res, 200, {
       nao_entregues: r.corpo.map((a) => ({
         ...a,
-        ordem: a.tipo === "retirada" ? `Aviso não chegou ao sistema ${a.sistema_id}. Retire o acesso no próprio sistema.` : `Aviso não chegou ao sistema ${a.sistema_id}.`,
+        ordem: a.desistiu_em
+          ? `O sistema ${a.sistema_id} tem essa conta com outra pessoa, e o Hub parou de tentar. Confira de quem é a conta e refaça a ligação.`
+          : a.tipo === "retirada"
+            ? `Aviso não chegou ao sistema ${a.sistema_id}. Retire o acesso no próprio sistema.`
+            : `Aviso não chegou ao sistema ${a.sistema_id}.`,
       })),
     });
   });
 
   // ------------------------------------------------------------------------------------- entrega de avisos
 
+  // Cada sistema tem a sua fila, de 50 em 50, na ordem de "quando tentar". Um sistema fora do ar não segura os
+  // avisos do outro, e um aviso que falha sempre vai para trás em vez de ocupar um dos 50 lugares.
+  // Aviso é só um toque ("olhe esta pessoa"): o sistema lê o Hub na hora, então a ordem de entrega não importa
+  // e toda mudança nova no Hub gera um aviso novo. É isso que torna seguro desistir de um que não dá certo.
+  async function entregarDoSistema(s: Sistema): Promise<void> {
+    const fila = await banco.ler<{ id: number; pessoa_id: string; tipo: string; tentativas: number }>(
+      "fila_avisos",
+      `select=id,pessoa_id,tipo,tentativas&sistema_id=eq.${s}&entregue_em=is.null&desistiu_em=is.null&proxima_em=lte.${encodeURIComponent(new Date().toISOString())}&order=proxima_em,id&limit=50`,
+    );
+    if (!fila.ok) return;
+    for (const aviso of fila.corpo) {
+      let erro: string | null = null;
+      let status = 0; // 0 = o sistema não respondeu
+      try {
+        if (caminhoCortado[s]) throw new Error("caminho cortado (teste)");
+        const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/aviso`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
+          body: JSON.stringify({ hub_sub: aviso.pessoa_id, tipo: aviso.tipo }),
+          signal: AbortSignal.timeout(5000),
+        });
+        status = r.status;
+        if (!r.ok) erro = `o sistema respondeu ${r.status}`;
+      } catch (e) {
+        erro = e instanceof Error ? e.message : String(e);
+      }
+      await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, depoisDaTentativa(status, erro, aviso.tentativas + 1, new Date()));
+      if (status === 0) return; // sem resposta: os outros avisos dele esperam a próxima volta
+    }
+  }
+
   let entregando = false;
   async function entregarAvisos(): Promise<void> {
     if (entregando) return;
     entregando = true;
     try {
-      const fila = await banco.ler<{ id: number; sistema_id: Sistema; pessoa_id: string; tipo: string; tentativas: number }>(
-        "fila_avisos",
-        "select=id,sistema_id,pessoa_id,tipo,tentativas&entregue_em=is.null&order=id&limit=50",
-      );
-      if (!fila.ok) return;
-      for (const aviso of fila.corpo) {
-        let erro: string | null = null;
-        try {
-          if (caminhoCortado[aviso.sistema_id]) throw new Error("caminho cortado (teste)");
-          const r = await fetch(`${cfg.webDoSistema[aviso.sistema_id]}/api/hub/aviso`, {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[aviso.sistema_id]}` },
-            body: JSON.stringify({ hub_sub: aviso.pessoa_id, tipo: aviso.tipo }),
-            signal: AbortSignal.timeout(5000),
-          });
-          if (!r.ok) erro = `o sistema respondeu ${r.status}`;
-        } catch (e) {
-          erro = e instanceof Error ? e.message : String(e);
-        }
-        await banco.mudar(
-          "fila_avisos",
-          `id=eq.${aviso.id}`,
-          erro ? { tentativas: aviso.tentativas + 1, ultimo_erro: erro } : { entregue_em: new Date().toISOString(), tentativas: aviso.tentativas + 1, ultimo_erro: null },
-        );
-      }
-    } catch {
-      /* o Hub pode estar parado durante o teste da reserva; tenta de novo na próxima volta */
+      // O Hub pode estar parado durante o teste da reserva: a falha de um não derruba o outro nem a volta.
+      await Promise.allSettled([entregarDoSistema("a"), entregarDoSistema("b")]);
     } finally {
       entregando = false;
     }
@@ -436,7 +463,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     app.post("/__teste/reentregar", async (c) => {
       if (!(await exigirEquipe(c))) return;
       const f = await c.json();
-      const r = await banco.mudar("fila_avisos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}&tipo=eq.concessao`, { entregue_em: null });
+      const r = await banco.mudar("fila_avisos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}&tipo=eq.concessao`, { entregue_em: null, desistiu_em: null, proxima_em: new Date().toISOString() });
       void entregarAvisos();
       json(c.res, 200, { reabertos: r.corpo.length });
     });
