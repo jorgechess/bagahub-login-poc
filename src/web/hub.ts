@@ -391,7 +391,15 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       "fila_avisos",
       `select=id,sistema_id,pessoa_id,tipo,tentativas,ultimo_erro,desistiu_em&entregue_em=is.null&criado_em=lt.${encodeURIComponent(limite)}&order=id`,
     );
+    // Entregues nos últimos 30 dias que o sistema devolveu com um pedido ao time (quem foi retirado aqui e ainda
+    // usa o login de sempre de lá).
+    const desde = new Date(Date.now() - 30 * 86400_000).toISOString();
+    const at = await banco.ler<{ id: number; sistema_id: string; pessoa_id: string; ultimo_erro: string }>(
+      "fila_avisos",
+      `select=id,sistema_id,pessoa_id,ultimo_erro&entregue_em=gt.${encodeURIComponent(desde)}&ultimo_erro=not.is.null&order=id.desc&limit=50`,
+    );
     json(c.res, 200, {
+      atencao: (at.ok && Array.isArray(at.corpo) ? at.corpo : []).map((a) => ({ sistema_id: a.sistema_id, pessoa_id: a.pessoa_id, ordem: `No sistema ${a.sistema_id}, a pessoa ${a.ultimo_erro}.` })),
       nao_entregues: r.corpo.map((a) => ({
         ...a,
         ordem: a.desistiu_em
@@ -417,6 +425,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!fila.ok) return;
     for (const aviso of fila.corpo) {
       let erro: string | null = null;
+      let atencao: string | null = null;
       let status = 0; // 0 = o sistema não respondeu
       try {
         if (caminhoCortado[s]) throw new Error("caminho cortado (teste)");
@@ -428,10 +437,13 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
         });
         status = r.status;
         if (!r.ok) erro = `o sistema respondeu ${r.status}`;
+        else atencao = ((await r.json().catch(() => null)) as { atencao?: string } | null)?.atencao ?? null;
       } catch (e) {
         erro = e instanceof Error ? e.message : String(e);
       }
-      await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, depoisDaTentativa(status, erro, aviso.tentativas + 1, new Date()));
+      // Entregue, mas o sistema pediu a atenção do time: a frase fica no aviso, e a página a mostra.
+      const mudanca = depoisDaTentativa(status, erro, aviso.tentativas + 1, new Date());
+      await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, erro === null && atencao ? { ...mudanca, ultimo_erro: atencao.slice(0, 200) } : mudanca);
       if (status === 0) return; // sem resposta: os outros avisos dele esperam a próxima volta
     }
   }

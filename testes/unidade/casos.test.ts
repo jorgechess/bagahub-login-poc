@@ -11,7 +11,7 @@ import { linksNoCorpo } from "../../src/prova/mundo.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
-import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
+import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_NAO_LIBERADA, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
 
 const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
 const previstos = GRUPOS.flatMap((g) => g.previstos);
@@ -148,6 +148,12 @@ describe("as mensagens que os casos procuram são as que o banco do sistema devo
   const sql = ler("sistema-a", "supabase", "migrations", "20261224000001_sistema.sql");
   it("gancho do token do sistema e gatilho das identidades", () => {
     for (const msg of [MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SUSPENSA, MSG_S2_SESSAO_ENCERRADA, MSG_GATILHO_IDENTIDADE, MSG_GATILHO_DESLIGAR, MSG_S2_SEM_PROTECAO, MSG_CREDENCIAL]) expect(sql, msg).toContain(msg);
+  });
+  it("e a recusa de quem ainda não foi liberado, na migração da convivência", () => {
+    expect(ler("sistema-a", "supabase", "migrations", "20261225000001_convivencia.sql")).toContain(MSG_S2_NAO_LIBERADA);
+  });
+  it("os casos da convivência e da volta atrás estão na lista", () => {
+    for (const id of ["3.convive.fora", "3.convive.virada", "3.convive.saida", "3.convive.bloqueio"]) expect(previstos.find((p) => p.id === id), id).toMatchObject({ pergunta: 3, nucleo: false });
   });
 });
 

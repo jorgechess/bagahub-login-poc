@@ -513,6 +513,142 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     const corpos = sb.teve("POST", "/rpc/existe_conta").map((c) => (c.corpo as { p_exceto: string | null }).p_exceto);
     expect(corpos).toEqual(["conta-1", null]);
   });
+
+  // ---------------------------------------------------------------- a convivência dos dois logins, na página
+
+  describe("a convivência", () => {
+    const comSessao = (id: string) => `x.${Buffer.from(JSON.stringify({ session_id: id })).toString("base64url")}.y`;
+    const time = { "x-chave-local": "chave-a" };
+    /** O banco responde por estas funções; o resto segue como nos outros testes. */
+    const bancoDiz = (respostas: Record<string, [number, unknown]>) => {
+      const antes = sb.responder;
+      sb.responder = (c) => {
+        const f = /\/rpc\/([a-z_]+)/.exec(c.caminho)?.[1];
+        if (f && respostas[f]) return respostas[f];
+        if (c.metodo === "POST" && c.caminho.includes("grant_type=pkce")) return [200, { access_token: comSessao("sessao-7"), refresh_token: "r" }];
+        if (c.metodo === "POST" && c.caminho.includes("grant_type=password")) return [200, { access_token: "tok-antigo", refresh_token: "r" }];
+        return antes(c);
+      };
+    };
+    const antigo = async () => {
+      const nav = new Navegador();
+      const v = await nav.ir(`${web}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "x@exemplo.test", senha: "s" } });
+      return { nav, v };
+    };
+
+    it("quem não virou entra e lê sem nenhuma chamada ao Hub, mesmo com ele fora e com o estado dizendo inativa", async () => {
+      hubMentira.responder = () => [500, {}];
+      linhaLocal = [{ ...linhaAtiva()[0], ativo: false, conferido_em: "2020-01-01T00:00:00Z" }];
+      for (const s of ["nao_liberado", "liberado"]) {
+        bancoDiz({ situacao_da_conta: [200, s] });
+        const { nav, v } = await antigo();
+        expect(v.texto, s).toContain('class="registro"');
+        expect((await nav.ir(`${web}/api/dados`)).status, s).toBe(200);
+        expect((await nav.ir(`${web}/api/hub/conferir`)).texto, s).toContain('"ativo":true');
+      }
+      expect(hubMentira.chamadas.length).toBe(0);
+    });
+    it("a função da situação sumiu ou deu erro: a página deixa a leitura com o banco, e ninguém entra pelo Hub", async () => {
+      for (const status of [404, 500]) {
+        bancoDiz({ situacao_da_conta: [status, {}] });
+        const { nav, v } = await antigo();
+        expect(v.texto).toContain('class="registro"');
+        respostaDosRegistros = [200, []]; // para quem virou, a trava não entrega
+        expect((await nav.ir(`${web}/api/dados`)).status).toBe(403);
+        respostaDosRegistros = [200, [{ texto: "registro" }]];
+        expect((await entrar()).status).toBe(403);
+      }
+    });
+    it("o convite para ligar ao Hub só aparece para quem foi liberado, e ligar é recusado para quem não foi", async () => {
+      identidades = [];
+      bancoDiz({ situacao_da_conta: [200, "nao_liberado"] });
+      const fora = await antigo();
+      expect(fora.v.texto).not.toContain("/ligar");
+      expect((await fora.nav.ir(`${web}/ligar`, { pararEm: () => true })).status).toBe(403);
+      bancoDiz({ situacao_da_conta: [200, "liberado"] });
+      expect((await antigo()).v.texto).toContain("/ligar");
+    });
+    it("a virada: o servidor manda concluir com a sessão desta entrada, e só entra se o banco disser que virou", async () => {
+      bancoDiz({ situacao_da_conta: [200, "liberado"], concluir_virada: [200, "virou"] });
+      expect((await entrar()).status).toBe(302);
+      expect(sb.teve("POST", "/rpc/concluir_virada")[0]!.corpo).toEqual({ p_user: "conta-1", p_sub: "SUB-X", p_sessao: "sessao-7" });
+      expect(hubMentira.teve("POST", "avisar_ligacao").length).toBe(1);
+    });
+    it("a virada que não acontece não entra, não avisa o Hub e encerra só esta sessão, nunca as outras da pessoa", async () => {
+      const casos: [[number, unknown], RegExp][] = [
+        [[200, "espera_senha"], /falta criar a senha nova/],
+        [[200, "sem_protecao"], /use o login de sempre/],
+        [[500, {}], /use o login de sempre/],
+      ];
+      for (const [resposta, frase] of casos) {
+        sb.chamadas = [];
+        bancoDiz({ situacao_da_conta: [200, "liberado"], concluir_virada: resposta });
+        const v = await entrar();
+        expect(v.status).toBe(403);
+        expect(v.texto).toMatch(frase);
+        expect(sb.teve("POST", "/auth/v1/logout").map((c) => c.caminho)).toEqual(["/auth/v1/logout?scope=local"]);
+      }
+      expect(hubMentira.teve("POST", "avisar_ligacao").length).toBe(0);
+    });
+    it("retirada no Hub de quem não virou: o aviso é entregue com o pedido para o time retirar aqui também", async () => {
+      hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }] : undefined);
+      bancoDiz({ situacao_da_conta: [200, "liberado"] });
+      const v = await aviso();
+      expect(v.status).toBe(200);
+      expect(v.texto).toContain("ainda não virou; retire também no próprio sistema");
+      bancoDiz({ situacao_da_conta: [200, "virou"] });
+      expect((await aviso()).texto).not.toContain("ainda não virou");
+    });
+    it("tirar do grupo pergunta ao Hub na hora; mudo, ou com a conta em outra pessoa, vira 'sem resposta'", async () => {
+      const respostas: [unknown, string][] = [
+        [[200, { existe: true, ativo: true, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }], "ativa"],
+        [[200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }], "retirada"],
+        [[200, { existe: true, ativo: true, conta_ref: "outra", estado_da_ligacao: "confirmada" }], "sem_resposta"],
+        [[500, {}], "sem_resposta"],
+      ];
+      bancoDiz({ pessoas_no_grupo: [200, [{ user_id: "conta-1", hub_sub: "SUB-X" }, { user_id: "conta-2", hub_sub: null }]], tirar_do_grupo: [200, "login_de_sempre"], conferir_desligamento: [200, []] });
+      const pedir = (caminho: string, corpo: unknown, cabecalhos: Record<string, string> = time) => new Navegador().ir(`${web}${caminho}`, { metodo: "POST", json: corpo, cabecalhos });
+      for (const [r, esperado] of respostas) {
+        sb.chamadas = [];
+        hubMentira.responder = () => r as [number, unknown];
+        expect((await pedir("/local/grupo/tirar", { user_id: "conta-1" })).status).toBe(200);
+        expect(sb.teve("POST", "/rpc/tirar_do_grupo").map((c) => c.corpo)).toEqual([{ p_user: "conta-1", p_hub: esperado }]);
+      }
+      expect((await pedir("/local/grupo/tirar", { user_id: "conta-9" })).status).toBe(404);
+      sb.chamadas = [];
+      const todos = await pedir("/local/grupo/tirar-todos", {});
+      expect(todos.status).toBe(200);
+      expect(sb.teve("POST", "/rpc/tirar_do_grupo").length).toBe(2);
+      sb.chamadas = [];
+      for (const rota of ["liberar", "tirar", "tirar-todos"]) expect((await pedir(`/local/grupo/${rota}`, { user_id: "conta-1" }, {})).status, rota).toBe(401);
+      expect(sb.teve("POST", "/rpc/").length).toBe(0);
+    });
+    it("liberar conta sem login de sempre diz que falta a senha", async () => {
+      bancoDiz({ liberar_retirada_local: [200, { liberado: false, falta: "senha" }] });
+      const v = await new Navegador().ir(`${web}/local/liberar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: time });
+      expect(v.status).toBe(409);
+      expect(v.texto).toContain("defina uma senha");
+    });
+    it("o vigia confere os bloqueios e pergunta ao Hub por quem o banco lista", async () => {
+      const hubNormal = hubMentira.responder;
+      hubMentira.responder = (c) => (c.caminho.includes("ping_sistema") ? [200, true] : hubNormal(c));
+      bancoDiz({ pessoas_a_conferir: [200, ["SUB-FORA"]], conferir_bloqueios: [200, { bloqueadas: 1, sem_bloqueio_no_auth: [] }] });
+      await new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: time });
+      expect(sb.teve("POST", "/rpc/conferir_bloqueios").length).toBe(1);
+      expect(gravouEstado().map((c) => (c.corpo as { p_sub: string; p_origem: string })).map((c) => [c.p_sub, c.p_origem])).toContainEqual(["SUB-FORA", "consulta"]);
+    });
+    it("conta criada a pedido do Hub é registrada no banco antes de o Hub ser avisado; se não for, é desfeita", async () => {
+      hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: null, estado_da_ligacao: "a_criar", nick: "nova_teste", email_interno: "nova_teste@contas.interno.test" }] : [200, true]);
+      for (const [registrou, status] of [[true, 200], [false, 500]] as const) {
+        sb.chamadas = [];
+        bancoDiz({ registrar_conta_do_hub: [200, registrou] });
+        const antes = sb.responder;
+        sb.responder = (c) => (c.metodo === "POST" && c.caminho === "/auth/v1/admin/users" ? [200, { id: "conta-nova" }] : c.metodo === "POST" && c.caminho.startsWith("/rest/v1/perfis") ? [201, [{}]] : antes(c));
+        expect((await aviso()).status, String(registrou)).toBe(status);
+        expect(sb.teve("DELETE", "/auth/v1/admin/users/conta-nova").length, String(registrou)).toBe(registrou ? 0 : 1);
+      }
+    });
+  });
 });
 
 // ------------------------------------------------------------------- Hub: colisão ao confirmar uma conta
@@ -606,6 +742,43 @@ describe("fila de avisos do Hub: insiste, espera cada vez mais, e não trava", (
     expect(depoisDaTentativa(409, "falhou", 5, agora)).toEqual({ tentativas: 5, ultimo_erro: "falhou", desistiu_em: agora.toISOString() });
     for (const s of [0, 500, 503]) expect(depoisDaTentativa(s, "falhou", 500, agora).desistiu_em, String(s)).toBeUndefined();
   });
+
+  it("aviso entregue com um pedido ao time guarda a frase, e a lista de avisos a mostra", async () => {
+    const sb = new Mentira();
+    const sisA = new Mentira();
+    let gravado: Record<string, unknown> | null = null;
+    sb.responder = (c) => {
+      if (c.metodo === "POST" && c.caminho.includes("/token?grant_type=password")) return [200, { access_token: "tok-time", refresh_token: "r" }];
+      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "u-time" }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/pessoas")) return [200, [{ id: "u-time", nick: "time_teste", papel_hub: "equipe", ativo: true, trocar_senha: false }]];
+      if (!c.caminho.startsWith("/rest/v1/fila_avisos")) return undefined;
+      if (c.metodo === "PATCH") {
+        gravado = c.corpo as Record<string, unknown>;
+        return [200, [gravado]];
+      }
+      if (c.caminho.includes("entregue_em=gt.")) return [200, gravado ? [{ id: 1, sistema_id: "a", pessoa_id: "p1", ultimo_erro: gravado.ultimo_erro }] : []];
+      return [200, !gravado && c.caminho.includes("sistema_id=eq.a") ? [{ id: 1, pessoa_id: "p1", tipo: "retirada", tentativas: 0 }] : []];
+    };
+    sisA.responder = () => [200, { atencao: "ainda não virou; retire também no próprio sistema" }];
+    await sb.ligar();
+    await sisA.ligar();
+    const hub = criarHub({ api: sb.base, web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: sisA.base, b: "http://127.0.0.1:1" }, modoTeste: false });
+    const web = await escutar(hub.servidor);
+    try {
+      for (let i = 0; i < 60 && !gravado; i++) await new Promise((ok) => setTimeout(ok, 100));
+      expect(gravado).toMatchObject({ entregue_em: expect.any(String), ultimo_erro: "ainda não virou; retire também no próprio sistema" });
+      const nav = new Navegador();
+      await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "time_teste", senha: "certa" } });
+      const lista = JSON.parse((await nav.ir(`${web}/equipe/avisos`)).texto) as { atencao: { ordem: string }[]; nao_entregues: unknown[] };
+      expect(lista.atencao[0]!.ordem).toContain("ainda não virou; retire também");
+      expect(lista.nao_entregues).toEqual([]);
+    } finally {
+      hub.parar();
+      hub.servidor.close();
+      await sb.desligar();
+      await sisA.desligar();
+    }
+  }, 10_000);
 
   /** Uma fila de mentira que obedece aos filtros da consulta, como a API de dados faria. */
   interface Linha { id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; entregue_em: string | null; desistiu_em: string | null; proxima_em: string }

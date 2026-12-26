@@ -54,6 +54,8 @@ export const MSG_GATILHO_IDENTIDADE = "não prevista para esta conta";
 export const MSG_GATILHO_DESLIGAR = "Só o time desliga a identidade do Hub";
 export const MSG_S2_SEM_PROTECAO = "a proteção das contas está desligada ou voltou há pouco";
 export const MSG_CREDENCIAL = "não podem ser trocados agora";
+/** Gancho do token, na conta que o time ainda não abriu para o Hub (migração da convivência). */
+export const MSG_S2_NAO_LIBERADA = "ainda não abriu a entrada pelo Hub";
 
 export const JANELA_CONSULTA_S = 60;
 export const JANELA_BANCO_S = 240;

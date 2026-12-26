@@ -1,0 +1,922 @@
+// A convivência dos dois logins, a virada e a volta atrás, contas que não viraram ao lado de contas que viraram.
+//
+// O Auth aqui é de mentira e mínimo: confere a senha e o bloqueio da conta (banned_until), chama o gancho se ele
+// estiver ligado e guarda a sessão. NÃO prova que o Auth de verdade recusa uma conta com banned_until, que manda
+// amr com a hora, nem que o banco pode gravar esse campo num projeto hospedado.
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { PGlite } from "@electric-sql/pglite";
+import { bancoComConvivencia, bancoSemMigracao, como, gancho, migracao, migracaoDaConvivencia, mundo, novoBanco, novoUsuario } from "./apoio.ts";
+import { MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, MSG_S2_NAO_LIBERADA, RAIZ } from "../../src/config.ts";
+import { SQL_DESLIGA_GATILHOS } from "../../src/prova/modo.ts";
+
+const P = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // a pessoa do Hub dona da conta
+const Q = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"; // outra pessoa do Hub, com a conta dela
+const X = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"; // alguém do Hub sem nada a ver com as contas
+const embaralhada = (letra: string) => ["$2", "b$10$", letra.repeat(53)].join("");
+const ANTIGA = embaralhada("A");
+const NOVA = embaralhada("N");
+
+let db: PGlite;
+let ganchoLigado = true;
+/** Há quantos segundos nascem as sessões do Auth de mentira. */
+let idade = 100;
+
+type Claims = Record<string, unknown>;
+interface Sessao {
+  id: string;
+  user: string;
+  claims: Claims;
+}
+const um = async <T>(sql: string, p: unknown[] = []) => Object.values((await db.query<Record<string, T>>(sql, p)).rows[0] ?? {})[0] as T;
+const banida = (user: string) => um<boolean>("select coalesce(banned_until > now(), false) from auth.users where id = $1", [user]);
+const situacao = (user: string) => um<string>("select public.situacao_da_conta($1)", [user]);
+const senhaDe = (user: string) => um<string>("select encrypted_password from auth.users where id = $1", [user]);
+const identidades = (user: string) => um<number>("select count(*)::int from auth.identities where user_id = $1 and provider = 'custom:hub'", [user]);
+
+/** O Auth emite: cria a sessão, chama o gancho (se ligado) e, se ele nega, desfaz a sessão. */
+async function emitir(user: string, metodo: string, sessao: string = randomUUID(), amr?: unknown): Promise<Sessao | string> {
+  if (await banida(user)) return "conta bloqueada no Auth";
+  const agora = Math.floor(Date.now() / 1000);
+  const claims: Claims = { sub: user, role: "authenticated", session_id: sessao, iat: agora - idade, amr: amr ?? [{ method: metodo, timestamp: agora - idade }] };
+  if (metodo !== "token_refresh") await db.query("insert into auth.sessions (id, user_id) values ($1, $2)", [sessao, user]);
+  if (!ganchoLigado) return { id: sessao, user, claims };
+  const d = await gancho(db, JSON.stringify({ user_id: user, authentication_method: metodo, claims }));
+  if (d.deixou) return { id: sessao, user, claims: d.claims! };
+  if (metodo !== "token_refresh") await db.query("delete from auth.sessions where id = $1", [sessao]);
+  return d.mensagem ?? "negado";
+}
+const deu = (s: Sessao | string): Sessao => {
+  if (typeof s === "string") throw new Error(`devia ter entrado: ${s}`);
+  return s;
+};
+const entra = async (user: string, senha: string) => ((await senhaDe(user)) === senha ? emitir(user, "password") : "senha errada");
+async function renova(s: Sessao): Promise<Sessao | string> {
+  if ((await um<number>("select count(*)::int from auth.sessions where id = $1", [s.id])) === 0) return "sessão não existe";
+  return emitir(s.user, "token_refresh", s.id, s.claims.amr);
+}
+const le = async (s: Sessao) => {
+  const r = await como<{ texto: string }>(db, "authenticated", s.claims, "select texto from registros");
+  if (r.erro) throw new Error(r.erro);
+  return r.linhas.map((l) => l.texto);
+};
+
+const gravar = (user: string, sub: string, ativo: boolean, origem = "aviso", versao = 10, confirmada = true) =>
+  um<string>("select public.gravar_estado_do_hub($1,$2,$3,null,null,$4,$5,$6)", [user, sub, ativo, origem, confirmada, versao]);
+const liberar = (user: string) => um<string>("select public.liberar_para_o_hub($1)", [user]);
+const confirmarSenha = (user: string, sub: string, hash = NOVA) => um<string>("select public.confirmar_senha_nova($1,$2,$3)", [user, sub, hash]);
+const concluir = (user: string, sub: string, sessao: string) => um<string>("select public.concluir_virada($1,$2,$3)", [user, sub, sessao]);
+const tirar = (user: string, hub?: string) => (hub ? um<string>("select public.tirar_do_grupo($1,$2)", [user, hub]) : um<string>("select public.tirar_do_grupo($1)", [user]));
+const retirar = (user: string) => um<boolean>("select public.retirar_local($1)", [user]);
+const devolver = (user: string) => um<{ liberado: boolean; hub_sub?: string | null; falta?: string }>("select public.liberar_retirada_local($1)", [user]);
+const reserva = (ligado: boolean) => db.query("update hub_reserva set ligado = $1, expira_em = now() + interval '12 hours'", [ligado]);
+const desligamento = () => um<string[]>("select public.conferir_desligamento()");
+
+/** O navegador entra pelo Hub direto no Auth: liga a identidade (se ainda não está) e troca o código por token. */
+async function pedeEntradaPeloHub(user: string, sub: string): Promise<Sessao | string> {
+  if (await banida(user)) return "conta bloqueada no Auth";
+  if ((await identidades(user)) === 0) {
+    try {
+      await db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [user, sub]);
+    } catch (e) {
+      return (e as Error).message;
+    }
+  }
+  return emitir(user, "oauth");
+}
+/** O caminho inteiro da virada, como o servidor faz. */
+async function vira(user: string, sub: string, hash = NOVA): Promise<Sessao> {
+  await gravar(user, sub, true);
+  expect(await liberar(user)).toBe("liberado");
+  const s = deu(await pedeEntradaPeloHub(user, sub));
+  expect(await gravar(user, sub, true, "entrada")).toBe("gravado");
+  expect(await confirmarSenha(user, sub, hash)).toBe("confirmada");
+  expect(await concluir(user, sub, s.id)).toBe("virou");
+  return s;
+}
+async function conta(nick: string, senha = ANTIGA): Promise<string> {
+  const id = await novoUsuario(db, `${nick}@exemplo.test`);
+  await db.query("update auth.users set encrypted_password = $2 where id = $1", [id, senha]);
+  await db.query("insert into perfis (id, nick) values ($1,$2)", [id, nick]);
+  await db.query("insert into registros (dono, texto) values ($1,$2)", [id, `registro de ${nick}`]);
+  return id;
+}
+
+let ana: string; // a conta de cada caso
+let vizinha: string; // outra conta, do outro lado da virada
+beforeEach(async () => {
+  db ??= await bancoComConvivencia();
+  ganchoLigado = true;
+  idade = 100;
+  await db.exec("delete from auth.users; delete from auth.sessions; delete from auth.flow_state; delete from auth.custom_oauth_providers; delete from hub_sessao; update hub_reserva set ligado = false, encerrada_em = null");
+  await db.exec("update hub_reserva set encerrada_em = null");
+  ana = await conta("ana_teste");
+  vizinha = await conta("vizinha_teste");
+});
+
+/** Tudo o que o login de sempre faz hoje, sem o Hub. */
+async function loginDeSempreInteiro(user: string, nick: string, senha = ANTIGA) {
+  const s = deu(await entra(user, senha));
+  expect(s.claims.hub_sub).toBeUndefined();
+  expect(await le(s)).toEqual([`registro de ${nick}`]);
+  expect(await le(deu(await renova(s)))).toEqual([`registro de ${nick}`]);
+  for (const m of ["magiclink", "otp", "recovery", "invite", "email_change", "totp"]) expect(typeof (await emitir(user, m)), m).toBe("object");
+  await db.query("update auth.users set encrypted_password = $2 where id = $1", [user, embaralhada("T")]);
+  await db.query("update auth.users set encrypted_password = $2 where id = $1", [user, senha]);
+  await db.query("update auth.users set email_change = 'outra@exemplo.test' where id = $1", [user]);
+  await db.query("update auth.users set email_change = '' where id = $1", [user]);
+  return s;
+}
+async function foraDeTudo(user: string, senhas: string[], sub: string) {
+  for (const s of senhas) expect(typeof (await entra(user, s)), "senha").toBe("string");
+  for (const m of ["magiclink", "otp", "recovery"]) expect(typeof (await emitir(user, m)), m).toBe("string");
+  expect(typeof (await pedeEntradaPeloHub(user, sub)), "Hub").toBe("string");
+  await reserva(true);
+  for (const s of senhas) expect(typeof (await entra(user, s)), "reserva").toBe("string");
+  await reserva(false);
+}
+
+// ------------------------------------------------------------------------------------ a tabela da convivência
+
+describe("não liberado", () => {
+  it("o login de sempre faz tudo o que fazia, inclusive com o Hub dizendo que a pessoa está inativa e com a reserva ligada", async () => {
+    await loginDeSempreInteiro(ana, "ana_teste");
+    await gravar(ana, P, false, "aviso", 10); // o Hub fala da conta; ela não está sob o controle dele
+    await reserva(true);
+    const s = await loginDeSempreInteiro(ana, "ana_teste");
+    await gravar(ana, P, false, "consulta", 11);
+    await um("select public.limpar_hub_sub($1)", [P]);
+    expect(await le(s)).toEqual(["registro de ana_teste"]); // e nada do que o Hub manda derruba a sessão dela
+    expect(typeof (await renova(s))).toBe("object");
+    expect(await banida(ana)).toBe(false);
+  });
+  it("tenta pelo Hub: recusada, sem ligar nada; liberada depois, nada do que ela tentou antes vale", async () => {
+    await gravar(ana, P, true); // o time já confirmou a conta no Hub, mas não abriu este sistema
+    expect(await pedeEntradaPeloHub(ana, P)).toContain(MSG_GATILHO_IDENTIDADE);
+    expect(await pedeEntradaPeloHub(ana, X)).toContain(MSG_GATILHO_IDENTIDADE);
+    expect(await emitir(ana, "oauth")).toContain(MSG_S2_NAO_LIBERADA);
+    const rastros = await db.query("select (select count(*) from auth.identities)::int i, (select count(*) from hub_sessao)::int s, (select count(*) from hub_virada)::int v, (select count(*) from hub_convivencia)::int c");
+    expect(rastros.rows[0]).toEqual({ i: 0, s: 0, v: 0, c: 0 });
+    expect(await confirmarSenha(ana, P)).toBe("nao_liberado");
+    expect(await concluir(ana, P, randomUUID())).toBe("nao_liberado");
+    await loginDeSempreInteiro(ana, "ana_teste");
+    await liberar(ana);
+    expect(await identidades(ana)).toBe(0);
+    expect(await situacao(ana)).toBe("liberado");
+  });
+  it("com os gatilhos caídos a identidade nasce, mas o gancho nega e a faxina a tira", async () => {
+    const outro = await bancoComConvivencia();
+    const guardado = db;
+    db = outro;
+    try {
+      const u = await conta("sem_gatilho");
+      await gravar(u, P, true);
+      await db.exec(SQL_DESLIGA_GATILHOS);
+      expect(await pedeEntradaPeloHub(u, P)).toContain(MSG_S2_NAO_LIBERADA);
+      expect(await identidades(u)).toBe(1);
+      expect(await le(deu(await entra(u, ANTIGA)))).toEqual(["registro de sem_gatilho"]);
+      await um("select public.limpar_identidades_estranhas()");
+      expect(await identidades(u)).toBe(0);
+    } finally {
+      db = guardado;
+    }
+  });
+  it("entrada social que o sistema já tinha continua; com o Hub na conta, a mesma entrada é tratada como do Hub", async () => {
+    await db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'social-antigo','s1')", [ana]);
+    const s = deu(await emitir(ana, "oauth"));
+    expect(await le(s)).toEqual(["registro de ana_teste"]);
+    expect(typeof (await renova(s))).toBe("object");
+  });
+});
+
+describe("liberado, ainda não virou", () => {
+  it("o login de sempre não muda, antes e depois de a identidade do Hub entrar na conta", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    await loginDeSempreInteiro(ana, "ana_teste");
+    deu(await pedeEntradaPeloHub(ana, P));
+    await loginDeSempreInteiro(ana, "ana_teste");
+  });
+  it("só a pessoa que o time confirmou entra pelo Hub; sem o aviso do Hub, ninguém", async () => {
+    await liberar(ana);
+    expect(await pedeEntradaPeloHub(ana, P)).toContain(MSG_GATILHO_IDENTIDADE);
+    await gravar(ana, P, true);
+    expect(await pedeEntradaPeloHub(ana, X)).toContain(MSG_GATILHO_IDENTIDADE);
+    expect(typeof (await pedeEntradaPeloHub(ana, P))).toBe("object");
+  });
+  it("liberar não vale para conta retirada, e repetir não muda nada", async () => {
+    await retirar(ana);
+    expect(await liberar(ana)).toBe("bloqueada");
+    expect(await liberar(vizinha)).toBe("liberado");
+    expect(await liberar(vizinha)).toBe("liberado");
+    expect(await liberar(randomUUID())).toBe("sem_conta");
+  });
+});
+
+describe("a virada é inteira ou não acontece", () => {
+  it("inteira: as sessões de sempre acabam, a senha antiga morre, a do Hub lê, e a reserva só abre com a nova", async () => {
+    const antes = deu(await entra(ana, ANTIGA));
+    expect(await le(antes)).toEqual(["registro de ana_teste"]); // controle
+    const doHub = await vira(ana, P);
+    expect(await situacao(ana)).toBe("virou");
+    expect(await le(antes)).toEqual([]); // o token que já existia
+    expect(typeof (await renova(antes))).toBe("string");
+    expect(await um("select count(*)::int from auth.sessions where user_id = $1", [ana])).toBe(1);
+    expect(await le(doHub)).toEqual(["registro de ana_teste"]);
+    expect(await le(deu(await renova(doHub)))).toEqual(["registro de ana_teste"]);
+    expect(await senhaDe(ana)).toBe(NOVA);
+    expect(await entra(ana, NOVA)).toBe("Entre pelo Hub.");
+    await reserva(true);
+    expect(await entra(ana, ANTIGA)).toBe("senha errada");
+    expect(await le(deu(await entra(ana, NOVA)))).toEqual(["registro de ana_teste"]);
+    expect(await um("select count(*)::int from hub_virada")).toBe(0); // a senha embaralhada não fica guardada
+  });
+
+  /** Para em cada ponto e devolve o que o caminho já tinha feito. */
+  const paradas: Record<string, () => Promise<Sessao | null>> = {
+    "só liberada": async () => null,
+    "o Hub ligou a identidade, e ela fechou o navegador": async () => {
+      await db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [ana, P]);
+      return null;
+    },
+    "saiu token do Hub, e o servidor caiu antes de conferir": async () => deu(await pedeEntradaPeloHub(ana, P)),
+    "conferida, sem a senha nova": async () => {
+      const s = deu(await pedeEntradaPeloHub(ana, P));
+      await gravar(ana, P, true, "entrada");
+      expect(await concluir(ana, P, s.id)).toBe("espera_senha");
+      return s;
+    },
+    "senha nova confirmada, sem a entrada": async () => {
+      expect(await confirmarSenha(ana, P)).toBe("confirmada");
+      expect(await concluir(ana, P, randomUUID())).toBe("sem_entrada");
+      return null;
+    },
+    "tudo pronto, e ninguém concluiu": async () => {
+      const s = deu(await pedeEntradaPeloHub(ana, P));
+      await gravar(ana, P, true, "entrada");
+      await confirmarSenha(ana, P);
+      return s;
+    },
+    "a senha nova venceu (15 minutos)": async () => {
+      const s = deu(await pedeEntradaPeloHub(ana, P));
+      await gravar(ana, P, true, "entrada");
+      await confirmarSenha(ana, P);
+      await db.exec("update hub_virada set confirmada_em = now() - interval '16 minutes'");
+      expect(await concluir(ana, P, s.id)).toBe("espera_senha");
+      return s;
+    },
+  };
+  for (const [nome, parar] of Object.entries(paradas)) {
+    it(`parou em "${nome}": o login de sempre e a senha antiga seguem inteiros, a sessão do Hub não lê, e dá para recomeçar`, async () => {
+      await gravar(ana, P, true);
+      await liberar(ana);
+      const aberta = deu(await entra(ana, ANTIGA));
+      const doHub = await parar();
+      expect(await situacao(ana)).toBe("liberado");
+      expect(await senhaDe(ana)).toBe(ANTIGA);
+      expect(await le(aberta)).toEqual(["registro de ana_teste"]);
+      expect(typeof (await renova(aberta))).toBe("object");
+      await loginDeSempreInteiro(ana, "ana_teste");
+      if (doHub) {
+        expect(await le(doHub)).toEqual([]);
+        expect(typeof (await renova(doHub))).toBe("string");
+      }
+      expect(await le(await vira(ana, P))).toEqual(["registro de ana_teste"]);
+    });
+  }
+  // Uma falha no meio da própria função: cada gravação dela, uma de cada vez.
+  const falhas: Record<string, string> = {
+    "ao mudar a situação": "before update on public.hub_convivencia",
+    "ao pôr a senha": "before update of encrypted_password on auth.users",
+    "ao marcar no Auth": "before update of raw_app_meta_data on auth.users",
+    "ao tirar a pendência e a senha guardada": "before delete on public.hub_virada",
+    "ao travar a credencial": "before insert on public.hub_credencial",
+  };
+  for (const [nome, onde] of Object.entries(falhas)) {
+    it(`erro dentro da função, ${nome}: nada fica pela metade`, async () => {
+      await gravar(ana, P, true);
+      await liberar(ana);
+      const aberta = deu(await entra(ana, ANTIGA));
+      const s = deu(await pedeEntradaPeloHub(ana, P));
+      await gravar(ana, P, true, "entrada");
+      await confirmarSenha(ana, P);
+      await db.exec(`create or replace function public.quebra() returns trigger language plpgsql as $$ begin raise exception 'quebrou'; end $$; create trigger quebra ${onde} for each row execute function public.quebra()`);
+      try {
+        await expect(concluir(ana, P, s.id)).rejects.toThrow(/quebrou/);
+      } finally {
+        await db.exec(`drop trigger quebra on ${onde.split(" on ")[1]}`);
+      }
+      expect(await situacao(ana)).toBe("liberado");
+      expect(await senhaDe(ana)).toBe(ANTIGA);
+      expect(await le(aberta)).toEqual(["registro de ana_teste"]);
+      expect(await le(s)).toEqual([]);
+      expect(await concluir(ana, P, s.id)).toBe("virou"); // e basta repetir
+    });
+  }
+  it("não conclui com a sessão de outra entrada, com outra pessoa, com o Hub dizendo inativa, nem sem as proteções", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    const s = deu(await pedeEntradaPeloHub(ana, P));
+    await gravar(ana, P, true, "entrada");
+    expect(await confirmarSenha(ana, X)).toBe("outra_pessoa");
+    expect(await confirmarSenha(ana, P, ANTIGA)).toBe("senha_antiga");
+    await expect(confirmarSenha(ana, P, "em claro")).rejects.toThrow(/bcrypt/);
+    await confirmarSenha(ana, P);
+    expect(await concluir(ana, X, s.id)).toBe("sem_entrada");
+    const daVizinha = deu(await entra(vizinha, ANTIGA));
+    expect(await concluir(ana, P, daVizinha.id)).toBe("sem_entrada");
+    await db.exec("update hub_estado set conferido_em = now() - interval '5 minutes'");
+    expect(await concluir(ana, P, s.id)).toBe("sem_entrada");
+    await db.exec("update hub_estado set conferido_em = now(), ativo = false, origem = 'aviso'");
+    expect(await concluir(ana, P, s.id)).toBe("sem_entrada");
+    await db.exec("update hub_estado set ativo = true");
+    await db.exec("update hub_protecao set valendo_desde = now()");
+    expect(await concluir(ana, P, s.id)).toBe("sem_protecao");
+    await db.exec("update hub_protecao set valendo_desde = '-infinity'");
+    await retirar(ana);
+    expect(await concluir(ana, P, s.id)).toBe("bloqueada");
+  });
+  it("o que o login de sempre deixou preparado não passa pela virada: troca de e-mail pedida antes, código e link guardados", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    await db.query("update auth.users set email_change = 'ladrao@exemplo.test' where id = $1", [ana]);
+    await db.query("insert into auth.one_time_tokens (user_id, token_hash) values ($1,'t')", [ana]);
+    await db.query("insert into auth.flow_state (user_id, auth_code) values ($1,'c')", [ana]);
+    await vira(ana, P);
+    expect(await um("select (select count(*) from auth.one_time_tokens) + (select count(*) from auth.flow_state)")).toBe(0);
+    await db.exec("update hub_credencial set ate = now() - interval '1 second'"); // passados os 2 minutos
+    // o Auth, ao confirmar, copia o pedido para o e-mail; o pedido foi apagado
+    await expect(db.query("update auth.users set email = coalesce(email_change, '') where id = $1", [ana])).rejects.toThrow(/não permitida/);
+    await expect(db.query("update auth.users set email = 'ladrao@exemplo.test', encrypted_password = $2 where id = $1", [vizinha, NOVA])).resolves.toBeDefined(); // controle: quem não virou troca
+  });
+  it("logo depois da virada, uma troca de senha que já estava em curso não passa por cima da nova", async () => {
+    await vira(ana, P);
+    await expect(db.query("update auth.users set encrypted_password = $2 where id = $1", [ana, embaralhada("L")])).rejects.toThrow(new RegExp(MSG_CREDENCIAL));
+    await db.exec("update hub_credencial set ate = now() - interval '1 second'");
+    await db.query("update auth.users set encrypted_password = $2 where id = $1", [ana, embaralhada("D")]); // a dona, dentro pelo Hub
+  });
+  it("conta que o sistema criou a pedido do Hub nasce virada; conta que já tem senha ou uso não passa por nova", async () => {
+    const nova = await novoUsuario(db, "nova@contas.interno.test");
+    expect(await um("select public.registrar_conta_do_hub($1)", [nova])).toBe(true);
+    expect(await situacao(nova)).toBe("virou");
+    expect(await emitir(nova, "magiclink")).toBe("Entre pelo Hub.");
+    expect(await um("select public.registrar_conta_do_hub($1)", [ana])).toBe(false);
+    expect(await situacao(ana)).toBe("nao_liberado");
+  });
+});
+
+describe("retirado depois de virar", () => {
+  it("pelo Hub: fora de tudo, com o bloqueio na conta do Auth; devolver no Hub desfaz", async () => {
+    const s = await vira(ana, P);
+    await gravar(ana, P, false, "aviso", 11);
+    expect(await banida(ana)).toBe(true);
+    expect(await le(s)).toEqual([]);
+    expect(typeof (await renova(s))).toBe("string");
+    await foraDeTudo(ana, [ANTIGA, NOVA], P);
+    expect(await um<string[]>("select array_agg(p) from public.pessoas_a_conferir() p")).toEqual([P]); // o vigia pergunta por ela
+    await gravar(ana, P, true, "consulta", 12);
+    expect(await banida(ana)).toBe(false);
+    expect(await le(deu(await pedeEntradaPeloHub(ana, P)))).toEqual(["registro de ana_teste"]);
+  });
+  it("pelo time: aviso do Hub não desfaz; liberar faz voltar a seguir o Hub", async () => {
+    await vira(ana, P);
+    await retirar(ana);
+    expect(await gravar(ana, P, true, "aviso", 11)).toBe("retirada_local");
+    expect(await banida(ana)).toBe(true);
+    await foraDeTudo(ana, [ANTIGA, NOVA], P);
+    expect((await devolver(ana)).liberado).toBe(true);
+    expect(await banida(ana)).toBe(true); // ainda falta o Hub confirmar
+    await gravar(ana, P, true, "consulta", 11);
+    expect(await banida(ana)).toBe(false);
+    expect(await le(deu(await pedeEntradaPeloHub(ana, P)))).toEqual(["registro de ana_teste"]);
+  });
+});
+
+describe("quem não virou, retirado pelo time no próprio sistema", () => {
+  it("fica fora de tudo; devolver traz o login de sempre de volta", async () => {
+    const s = deu(await entra(ana, ANTIGA));
+    await retirar(ana);
+    expect(await le(s)).toEqual([]);
+    expect(await banida(ana)).toBe(true);
+    await foraDeTudo(ana, [ANTIGA], P);
+    expect((await devolver(ana)).liberado).toBe(true);
+    expect(await banida(ana)).toBe(false);
+    await loginDeSempreInteiro(ana, "ana_teste");
+  });
+});
+
+// --------------------------------------------------------------------------------------- sem depender do Hub
+
+describe("uma peça do Hub que falha não impede quem não virou, e não abre nada para quem virou", () => {
+  const quebrar: Record<string, string> = {
+    "a tabela da convivência sumiu": "drop table hub_convivencia cascade",
+    "a tabela do estado sumiu": "drop table hub_estado cascade",
+    "o registro das sessões sumiu": "drop table hub_sessao cascade",
+    "a função da situação sumiu": "drop function situacao_da_conta(uuid)",
+    "a função da situação dá erro": "create or replace function situacao_da_conta(p_user uuid) returns text language plpgsql stable as $$ begin raise exception 'quebrada'; end $$",
+    "a função que recusa sumiu": "drop function nega(text) cascade",
+    "o gancho de quem virou sumiu": "drop function gancho_de_quem_virou(jsonb)",
+    "os gatilhos do Auth caíram": SQL_DESLIGA_GATILHOS,
+  };
+  for (const [nome, sql] of Object.entries(quebrar)) {
+    it(nome, async () => {
+      const guardado = db;
+      db = await bancoComConvivencia();
+      try {
+        const fora = await conta("fora_teste");
+        const meio = await conta("meio_teste");
+        const virada = await conta("virada_teste");
+        const retirada = await conta("retirada_teste");
+        await gravar(meio, Q, true);
+        await liberar(meio);
+        await vira(virada, P);
+        await retirar(retirada);
+        await db.exec(sql);
+        for (const [u, nick] of [[fora, "fora_teste"], [meio, "meio_teste"]] as const) {
+          const s = deu(await entra(u, ANTIGA));
+          expect(await le(s), nick).toEqual([`registro de ${nick}`]);
+          expect(await le(deu(await renova(s))), nick).toEqual([`registro de ${nick}`]);
+          await db.query("update auth.users set encrypted_password = $2 where id = $1", [u, NOVA]);
+        }
+        // Ninguém que já não entrava passa a entrar. Um erro do gancho é recusa: o Auth não emite.
+        for (const u of [virada, retirada]) {
+          await db.query("alter table auth.users disable trigger user");
+          await db.query("update auth.users set encrypted_password = $2 where id = $1", [u, NOVA]);
+          await db.query("alter table auth.users enable trigger user");
+          for (const m of ["password", "magiclink", "recovery"]) {
+            const r = await emitir(u, m).catch((e: Error) => e.message);
+            expect(typeof r, `${nome} / ${m}`).toBe("string");
+          }
+          const forjado = { id: "x", user: u, claims: { sub: u, role: "authenticated", session_id: randomUUID(), amr: [{ method: "password", timestamp: 1 }] } };
+          expect(await le(forjado).catch(() => []), nome).toEqual([]);
+        }
+      } finally {
+        db = guardado;
+      }
+    });
+  }
+});
+
+// --------------------------------------------------------------------------------------- volta atrás · uma pessoa
+
+describe("tirar uma pessoa do grupo", () => {
+  it("está ativa: a sessão para, a ligação sai, os códigos morrem, e volta ao login de sempre com a senha nova", async () => {
+    const s = await vira(ana, P);
+    const antigaDeAntes = { ...s, claims: { ...s.claims, hub_sub: undefined, session_id: randomUUID(), amr: [{ method: "password", timestamp: Math.floor(Date.now() / 1000) - 50 }] } };
+    await db.query("insert into auth.flow_state (user_id, auth_code) values ($1,'guardado')", [ana]);
+    expect(await tirar(ana, "ativa")).toBe("login_de_sempre");
+    expect(await le(s)).toEqual([]);
+    expect(typeof (await renova(s))).toBe("string");
+    expect(await le(antigaDeAntes)).toEqual([]); // nem um token do login antigo de antes da virada, ainda na validade
+    expect(await identidades(ana)).toBe(0);
+    expect(await um("select count(*)::int from auth.flow_state where user_id = $1", [ana])).toBe(0);
+    expect(await emitir(ana, "oauth")).toContain(MSG_S2_NAO_LIBERADA); // um código que tivesse escapado
+    expect(await pedeEntradaPeloHub(ana, P)).toContain(MSG_GATILHO_IDENTIDADE); // e o Hub não se liga de novo sozinho
+    expect(await gravar(ana, P, true, "aviso", 12)).toBe("gravado"); // nem depois de outro aviso
+    expect(await pedeEntradaPeloHub(ana, P)).toContain(MSG_GATILHO_IDENTIDADE);
+    idade = 0;
+    expect(await entra(ana, ANTIGA)).toBe("senha errada");
+    await loginDeSempreInteiro(ana, "ana_teste", NOVA);
+    expect(await banida(ana)).toBe(false);
+    expect(await tirar(ana, "ativa")).toBe("nao_estava");
+  });
+  it("se o banco não puder apagar as sessões no Auth, a do Hub continua sem ler e sem renovar depois da saída", async () => {
+    const s = await vira(ana, P);
+    await db.exec("create function nao_apaga() returns trigger language plpgsql as $$ begin raise exception 'sem permissão'; end $$; create trigger nao_apaga before delete on auth.sessions for each row execute function nao_apaga()");
+    try {
+      expect(await tirar(ana, "ativa")).toBe("login_de_sempre");
+      expect(await renova(s)).toContain("Sessão encerrada");
+      expect(await le(s)).toEqual([]);
+    } finally {
+      await db.exec("drop trigger nao_apaga on auth.sessions; drop function nao_apaga()");
+    }
+  });
+  it("saiu antes de virar: volta ao login de sempre com a senha antiga, e a sessão aberta nem percebe", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    const aberta = deu(await entra(ana, ANTIGA));
+    const doHub = deu(await pedeEntradaPeloHub(ana, P));
+    await gravar(ana, P, true, "entrada");
+    await confirmarSenha(ana, P);
+    expect(await tirar(ana, "sem_resposta")).toBe("login_de_sempre"); // fora do controle do Hub: a resposta dele não pesa
+    expect(await identidades(ana)).toBe(0);
+    expect(await le(doHub)).toEqual([]);
+    expect(await le(aberta)).toEqual(["registro de ana_teste"]);
+    await loginDeSempreInteiro(ana, "ana_teste");
+    expect(await um("select count(*)::int from hub_virada")).toBe(0);
+  });
+  it("foi retirada (pelo Hub, pelo time, ou o Hub diz agora): continua bloqueada; só o time devolve, ao login de sempre", async () => {
+    for (const como_ of ["hub", "time", "agora"] as const) {
+      const u = await conta(`ret_${como_}`);
+      const sub = randomUUID();
+      await vira(u, sub);
+      if (como_ === "hub") await gravar(u, sub, false, "aviso", 11);
+      if (como_ === "time") await retirar(u);
+      expect(await tirar(u, como_ === "agora" ? "retirada" : "ativa"), como_).toBe("bloqueada");
+      expect(await banida(u), como_).toBe(true);
+      expect(await gravar(u, sub, true, "aviso", 12), como_).toBe("retirada_local"); // o Hub já não a devolve aqui
+      await foraDeTudo(u, [ANTIGA, NOVA], sub);
+      expect(await identidades(u)).toBe(0);
+      idade = 0;
+      expect((await devolver(u)).liberado, como_).toBe(true);
+      expect(await banida(u), como_).toBe(false);
+      await loginDeSempreInteiro(u, `ret_${como_}`, NOVA);
+      idade = 100;
+    }
+  });
+  it("conta criada pelo Hub: bloqueada até o time definir uma senha; liberar sozinho não basta", async () => {
+    const nova = await novoUsuario(db, "nova@contas.interno.test");
+    await db.query("insert into registros (dono, texto) values ($1,'registro de nova')", [nova]);
+    await um("select public.registrar_conta_do_hub($1)", [nova]);
+    await gravar(nova, X, true, "aviso", 5);
+    deu(await pedeEntradaPeloHub(nova, X));
+    expect(await tirar(nova, "ativa")).toBe("espera_senha");
+    expect(await banida(nova)).toBe(true);
+    expect(await devolver(nova)).toEqual({ liberado: false, falta: "senha" });
+    expect(await liberar(nova)).toBe("bloqueada");
+    expect(await banida(nova)).toBe(true);
+    idade = 0;
+    expect(await um("select public.trocar_senha_pelo_time($1,$2)", [nova, NOVA])).toBe(true);
+    expect(await banida(nova)).toBe(false);
+    expect(await le(deu(await entra(nova, NOVA)))).toEqual(["registro de nova"]);
+  });
+  it("conta criada pelo Hub E retirada: pôr uma senha não a devolve; é preciso liberar e só depois a senha", async () => {
+    const nova = await novoUsuario(db, "nova@contas.interno.test");
+    await um("select public.registrar_conta_do_hub($1)", [nova]);
+    await gravar(nova, X, false, "aviso", 5);
+    expect(await tirar(nova, "retirada")).toBe("bloqueada");
+    await um("select public.trocar_senha_pelo_time($1,$2)", [nova, NOVA]);
+    expect(await banida(nova)).toBe(true);
+    expect(await devolver(nova)).toEqual({ liberado: false, falta: "senha" });
+    await um("select public.trocar_senha_pelo_time($1,$2)", [nova, NOVA]);
+    expect(await banida(nova)).toBe(false);
+  });
+  it("o Hub não responde (e é isso que vale se ninguém disser nada): bloqueada até o time conferir", async () => {
+    await vira(ana, P);
+    expect(await tirar(ana)).toBe("espera_conferencia");
+    expect(await banida(ana)).toBe(true);
+    await foraDeTudo(ana, [ANTIGA, NOVA], P);
+    idade = 0;
+    expect((await devolver(ana)).liberado).toBe(true);
+    await loginDeSempreInteiro(ana, "ana_teste", NOVA);
+  });
+  it("quem saiu pode ser liberada e virar de novo", async () => {
+    await vira(ana, P);
+    await tirar(ana, "ativa");
+    idade = 0;
+    await db.exec("update hub_quarentena set ate = now() - interval '1 second'"); // os 90 s da saída da identidade
+    expect(await le(await vira(ana, P, embaralhada("M")))).toEqual(["registro de ana_teste"]);
+  });
+});
+
+describe("o bloqueio na conta do Auth", () => {
+  const ate = (user: string) => um<Date | null>("select banned_until from auth.users where id = $1", [user]);
+  const porBloqueio = (user: string, quando: string) => db.query(`update auth.users set banned_until = ${quando} where id = $1`, [user]);
+
+  it("bloqueio que o time já tinha posto por outro motivo volta igual quando o nosso sai", async () => {
+    for (const quando of ["now() + interval '10 days'", "now() + interval '500 years'", "'infinity'"]) {
+      await porBloqueio(ana, quando);
+      const antes = await um<string>("select banned_until::text from auth.users where id = $1", [ana]);
+      await retirar(ana);
+      await devolver(ana);
+      expect(await um<string>("select banned_until::text from auth.users where id = $1", [ana]), quando).toBe(antes);
+    }
+  });
+  it("bloqueio que o time pôs DEPOIS do nosso não sai com ele, nem depois de o vigia repor o nosso", async () => {
+    await retirar(ana);
+    await porBloqueio(ana, "'2099-01-01'");
+    await devolver(ana);
+    expect((await ate(ana))!.getUTCFullYear()).toBeGreaterThanOrEqual(2098);
+    await retirar(vizinha);
+    await porBloqueio(vizinha, "'2099-01-01'");
+    await um("select public.conferir_bloqueios()");
+    await devolver(vizinha);
+    expect(await um("select banned_until = '2099-01-01' from auth.users where id = $1", [vizinha])).toBe(true);
+  });
+  it("bloqueio antigo do time que já venceu não é devolvido; conta sem retirada nunca é tocada", async () => {
+    await porBloqueio(ana, "now() - interval '1 day'");
+    await retirar(ana);
+    await devolver(ana);
+    expect(await ate(ana)).toBeNull();
+    await porBloqueio(vizinha, "'2099-01-01'");
+    await um("select public.conferir_bloqueios()");
+    await gravar(vizinha, Q, true);
+    expect(await um("select banned_until = '2099-01-01' from auth.users where id = $1", [vizinha])).toBe(true);
+  });
+  it("alguém tira o nosso bloqueio direto no painel: o vigia repõe", async () => {
+    await retirar(ana);
+    await porBloqueio(ana, "null");
+    expect(await um("select public.conferir_bloqueios()")).toEqual({ bloqueadas: 1, sem_bloqueio_no_auth: [] });
+    expect(await banida(ana)).toBe(true);
+  });
+  it("se o banco não puder gravar o bloqueio, a retirada vale do mesmo jeito, e o vigia e o desligamento acusam", async () => {
+    await db.exec("create function sem_poder() returns trigger language plpgsql as $$ begin raise exception 'sem permissão'; end $$; create trigger sem_poder before update of banned_until on auth.users for each row execute function sem_poder()");
+    try {
+      expect(await retirar(ana)).toBe(true);
+      expect(typeof (await entra(ana, ANTIGA))).toBe("string");
+      expect(await um("select public.conferir_bloqueios()")).toEqual({ bloqueadas: 0, sem_bloqueio_no_auth: [ana] });
+      expect((await desligamento()).join()).toContain("sem o bloqueio na conta do Auth");
+    } finally {
+      await db.exec("drop trigger sem_poder on auth.users; drop function sem_poder()");
+    }
+    await um("select public.conferir_bloqueios()");
+    expect(await banida(ana)).toBe(true); // na volta seguinte, entra
+  });
+});
+
+// --------------------------------------------------------------------------------------- volta atrás · desligar tudo
+
+describe("emergência: só o gancho desligado", () => {
+  it("quem não virou entra; quem foi retirado não; quem virou lê só com a entrada que já tinha; a volta do gancho não promove ninguém", async () => {
+    const dentro = await vira(ana, P);
+    const ret = await conta("ret_teste");
+    await vira(ret, Q);
+    await gravar(ret, Q, false, "aviso", 11);
+    ganchoLigado = false;
+    await loginDeSempreInteiro(vizinha, "vizinha_teste");
+    for (const s of [ANTIGA, NOVA]) expect(typeof (await entra(ret, s))).toBe("string");
+    expect(await le(dentro)).toEqual(["registro de ana_teste"]); // até vencer
+    expect(await le(deu(await renova(dentro)))).toEqual([]); // renovada sem o gancho: sem a marca
+    const semGancho = deu(await entra(ana, NOVA));
+    expect(await le(semGancho)).toEqual([]);
+    await expect(db.query("update auth.users set encrypted_password = $2 where id = $1", [ana, embaralhada("L")])).rejects.toThrow(new RegExp(MSG_CREDENCIAL));
+    ganchoLigado = true;
+    expect(typeof (await renova(semGancho))).toBe("string");
+    expect(await le(deu(await renova(dentro)))).toEqual(["registro de ana_teste"]);
+  });
+  it("com o gancho desligado, quem não foi liberado segue sem conseguir ligar o Hub, e a virada pela metade não lê pelo Hub", async () => {
+    await gravar(ana, P, true);
+    await gravar(vizinha, Q, true);
+    await liberar(vizinha);
+    ganchoLigado = false;
+    expect(await pedeEntradaPeloHub(ana, P)).toContain(MSG_GATILHO_IDENTIDADE);
+    expect(await le(deu(await pedeEntradaPeloHub(vizinha, Q)))).toEqual([]);
+  });
+});
+
+describe("o desligamento inteiro, com gente retirada, na ordem escrita", () => {
+  const roteiro = () => readFileSync(join(RAIZ, "desinstalar", "sistema.sql"), "utf8");
+  const desinstala = async (banco: PGlite) => {
+    try {
+      await banco.exec(roteiro());
+    } catch (e) {
+      await banco.exec("rollback");
+      throw e;
+    }
+  };
+
+  it("para em cada passo que falta; no fim, quem foi retirado continua fora e os outros usam o login de sempre", async () => {
+    const guardado = db;
+    db = await bancoComConvivencia();
+    try {
+      const ativa = await conta("ativa_teste");
+      const pelaHub = await conta("pelo_hub");
+      const peloTime = await conta("pelo_time");
+      const semVirar = await conta("sem_virar");
+      const nunca = await conta("nunca_teste");
+      const doTime = await conta("outro_motivo");
+      await vira(ativa, P);
+      await vira(pelaHub, Q);
+      await gravar(pelaHub, Q, false, "aviso", 11);
+      await vira(peloTime, X);
+      await retirar(peloTime);
+      await gravar(semVirar, randomUUID(), true);
+      await liberar(semVirar);
+      const aberta = deu(await entra(nunca, ANTIGA));
+      await db.query("update auth.users set banned_until = '2099-01-01' where id = $1", [doTime]);
+      await db.exec("insert into auth.custom_oauth_providers (identifier) values ('custom:hub')");
+
+      await expect(desinstala(db)).rejects.toThrow(/PARADA.*passo 2.*passo 3/);
+      await db.exec("delete from auth.custom_oauth_providers"); // passo 2
+      await expect(desinstala(db)).rejects.toThrow(/PARADA.*passo 3: 4 pessoa/);
+      expect((await db.query("select 1 from pessoas_no_grupo()")).rows.length).toBe(4);
+      expect(await tirar(ativa, "ativa")).toBe("login_de_sempre"); // passo 3
+      expect(await tirar(pelaHub, "retirada")).toBe("bloqueada");
+      expect(await tirar(peloTime, "ativa")).toBe("bloqueada");
+      expect(await tirar(semVirar, "ativa")).toBe("login_de_sempre");
+      await expect(desinstala(db)).rejects.toThrow(/PARADA.*passo 4/);
+      await db.exec("update hub_convivencia set mudou_em = now() - interval '61 minutes'; update hub_bloqueio set desde = now() - interval '61 minutes'"); // passo 4
+      await expect(desinstala(db)).rejects.toThrow(/PARADA: passo 5/);
+      expect(await desligamento()).toEqual([]);
+      ganchoLigado = false; // passo 5
+      for (const u of [pelaHub, peloTime]) for (const s of [ANTIGA, NOVA]) expect(typeof (await entra(u, s))).toBe("string");
+      await db.exec("set hub.gancho_desligado = 'sim'");
+      await db.exec("set hub.validade = '2 hours'");
+      await expect(desinstala(db)).rejects.toThrow(/PARADA.*passo 4/); // validade maior no Auth: espera mais
+      await db.exec("set hub.validade = '1 hour'");
+      await desinstala(db); // passo 6
+
+      idade = 0;
+      for (const [u, nick, s] of [[ativa, "ativa_teste", NOVA], [semVirar, "sem_virar", ANTIGA], [nunca, "nunca_teste", ANTIGA]] as const) {
+        expect(await le(deu(await entra(u, s))), nick).toEqual([`registro de ${nick}`]);
+        await db.query("update auth.users set encrypted_password = $2 where id = $1", [u, embaralhada("Z")]);
+      }
+      expect(await le(aberta)).toEqual(["registro de nunca_teste"]);
+      for (const u of [pelaHub, peloTime]) {
+        for (const s of [ANTIGA, NOVA]) expect(await entra(u, s)).toMatch(/bloqueada|errada/);
+        for (const m of ["magiclink", "recovery", "oauth", "token_refresh"]) expect(await emitir(u, m), m).toBe("conta bloqueada no Auth");
+      }
+      expect(await um("select banned_until = '2099-01-01' from auth.users where id = $1", [doTime])).toBe(true);
+      // sobra só a lista de quem segue bloqueado, que ninguém logado lê, e os dois ganchos neutros
+      expect((await db.query<{ t: string }>("select tablename t from pg_tables where schemaname = 'public' order by 1")).rows.map((l) => l.t)).toEqual(["hub_bloqueio", "linha_de_base", "perfis", "registros"]);
+      expect((await db.query<{ f: string }>("select proname f from pg_proc where pronamespace = 'public'::regnamespace order by 1")).rows.map((l) => l.f)).toEqual(["gancho_antes_de_criar", "gancho_token"]);
+      expect((await db.query("select user_id from hub_bloqueio")).rows.length).toBe(2);
+      expect((await como(db, "authenticated", aberta.claims, "select * from hub_bloqueio")).erro).toMatch(/permission denied/);
+      expect((await db.query("select 1 from pg_trigger where tgname like 'hub_%'")).rows.length).toBe(0);
+      expect((await db.query("select 1 from auth.users where raw_app_meta_data ? 'hub_virou'")).rows.length).toBe(0);
+      ganchoLigado = true; // alguém esqueceu o gancho apontado para a função: ela não prende ninguém
+      await db.query("update auth.users set encrypted_password = $2 where id = $1", [nunca, ANTIGA]);
+      expect(await le(deu(await entra(nunca, ANTIGA)))).toEqual(["registro de nunca_teste"]);
+    } finally {
+      db = guardado;
+    }
+  });
+  it("sem conseguir ver o cadastro do Hub no Auth, pede que alguém confira e diga", async () => {
+    await db.exec("alter table auth.custom_oauth_providers rename to outra_coisa");
+    try {
+      expect((await desligamento()).join()).toContain("não consegui ver");
+      await db.exec("set hub.provedor_descadastrado = 'sim'");
+      expect(await desligamento()).toEqual([]);
+    } finally {
+      await db.exec("reset hub.provedor_descadastrado; alter table auth.outra_coisa rename to custom_oauth_providers");
+    }
+  });
+  it("instalar e desinstalar num banco em uso não muda conta nem registro", async () => {
+    const b = await bancoSemMigracao();
+    await b.exec(migracao("sistema-a"));
+    await b.exec("insert into auth.users (email, encrypted_password) select 'c' || n || '@exemplo.test', 'x' from generate_series(1,20) n; insert into registros (dono, texto) select id, email from auth.users");
+    const foto = async () => (await b.query("select (select jsonb_agg(u order by u.id) from auth.users u) u, (select jsonb_agg(r order by r.id) from registros r) r")).rows[0];
+    const antes = await foto();
+    await b.exec(migracaoDaConvivencia());
+    expect(await foto()).toEqual(antes);
+    await b.exec("set hub.gancho_desligado = 'sim'");
+    await b.exec(roteiro());
+    expect(await foto()).toEqual(antes);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ o defeito
+
+describe("bloquear antes da primeira ligação e depois liberar", () => {
+  /** O que o servidor faz: libera e, se a resposta diz de quem é a conta, pergunta ao Hub e grava. */
+  async function cenario(b: PGlite, pendenciaAntes: boolean) {
+    const u = await novoUsuario(b, "bloqueada_cedo@exemplo.test");
+    const g = "select public.gravar_estado_do_hub($1,$2,true,null,null,'aviso',true,10) as r";
+    if (pendenciaAntes) await b.query("insert into hub_ligacao_pendente (user_id, hub_sub) values ($1,$2)", [u, P]);
+    await b.query("select public.retirar_local($1)", [u]);
+    if (!pendenciaAntes) expect((await b.query<{ r: string }>(g, [u, P])).rows[0]!.r).toBe("retirada_local"); // chega e conta como entregue
+    const l = (await b.query<{ r: { liberado: boolean; hub_sub: string | null } }>("select public.liberar_retirada_local($1) as r", [u])).rows[0]!.r;
+    expect(l.liberado).toBe(true);
+    if (l.hub_sub) await b.query(g, [u, l.hub_sub]);
+    return (await b.query("select 1 from hub_ligacao_pendente where user_id = $1", [u])).rows.length === 1;
+  }
+  for (const [nome, antes] of [["o aviso chega durante o bloqueio", false], ["a ligação já estava pendente quando o time bloqueou", true]] as const) {
+    it(`${nome}: a ligação volta a ser possível sem esperar outro aviso`, async () => {
+      expect(await cenario(await novoBanco("sistema-a"), antes)).toBe(false); // controle: o defeito, na versão antiga
+      expect(await cenario(db, antes)).toBe(true);
+    });
+  }
+  it("se o Hub não responder na hora de liberar, o vigia pergunta depois; ligação desfeita no Hub esvazia a fila", async () => {
+    const fila = async () => (await db.query("select * from public.pessoas_a_conferir()")).rows.length;
+    await retirar(ana);
+    await gravar(ana, P, true);
+    expect(await fila()).toBe(0); // ainda retirada: nada a perguntar
+    await devolver(ana);
+    expect(await fila()).toBe(1);
+    await um("select public.limpar_hub_sub($1)", [P]);
+    expect(await fila()).toBe(0);
+  });
+  it("aviso mais velho que chega depois não troca o guardado", async () => {
+    await retirar(ana);
+    await gravar(ana, Q, true, "aviso", 20);
+    await gravar(ana, P, true, "aviso", 10);
+    expect((await devolver(ana)).hub_sub).toBe(Q);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ como atacante
+
+describe("ataques, com conta que não virou ao lado de conta que virou", () => {
+  it("cada um lê só o que é seu, com qualquer mistura de conta, sessão e marca", async () => {
+    const dona = await vira(ana, P);
+    const fora = deu(await entra(vizinha, ANTIGA));
+    expect(await le(fora)).toEqual(["registro de vizinha_teste"]);
+    expect(await le(dona)).toEqual(["registro de ana_teste"]);
+    for (const mistura of [
+      { ...fora.claims, sub: ana },
+      { ...fora.claims, sub: ana, hub_sub: P },
+      { ...fora.claims, hub_sub: P },
+      { ...dona.claims, sub: vizinha },
+      { ...dona.claims, sub: vizinha, hub_sub: undefined },
+    ]) expect(await le({ ...fora, claims: mistura }), JSON.stringify(mistura)).toEqual([]);
+  });
+  it("quem tem a senha antiga da conta liberada não liga a própria identidade, nem antes, nem durante, nem depois da virada", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    const ladrao = deu(await entra(ana, ANTIGA));
+    expect(await pedeEntradaPeloHub(ana, X)).toContain(MSG_GATILHO_IDENTIDADE);
+    const dona = deu(await pedeEntradaPeloHub(ana, P));
+    await expect(db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [ana, X])).rejects.toThrow(MSG_GATILHO_IDENTIDADE);
+    await expect(db.query("delete from auth.identities where user_id = $1", [ana])).rejects.toThrow(/Só o time desliga/);
+    await gravar(ana, P, true, "entrada");
+    await db.query("update auth.users set encrypted_password = $2 where id = $1", [ana, embaralhada("L")]); // ele troca a senha no meio
+    await confirmarSenha(ana, P);
+    expect(await concluir(ana, P, dona.id)).toBe("virou");
+    expect(await senhaDe(ana)).toBe(NOVA); // a dele não ficou
+    expect(await le(ladrao)).toEqual([]);
+    expect(typeof (await renova(ladrao))).toBe("string");
+    await reserva(true);
+    expect(await entra(ana, embaralhada("L"))).toBe("senha errada");
+  });
+  it("a identidade de quem virou não cabe em conta que não virou, e o contrário", async () => {
+    await vira(ana, P);
+    await expect(db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [vizinha, P])).rejects.toThrow();
+    await gravar(vizinha, Q, true);
+    await expect(db.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [ana, Q])).rejects.toThrow(MSG_GATILHO_IDENTIDADE);
+  });
+  it("quem não virou não passa o próprio e-mail para o endereço interno de outra pessoa", async () => {
+    await expect(db.query("update auth.users set email = 'ana_teste@contas.interno.test' where id = $1", [vizinha])).rejects.toThrow(/não permitida/);
+  });
+  it("a sessão do Hub que sobrou de uma virada pela metade não vira sessão de sempre quando a pessoa sai do grupo", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    const s = deu(await pedeEntradaPeloHub(ana, P));
+    // só o registro do banco já basta para ela não ler: sem a marca e dizendo que nasceu por senha
+    expect(await le({ ...s, claims: { ...s.claims, hub_sub: undefined, amr: [{ method: "password", timestamp: 1 }] } })).toEqual([]);
+    await tirar(ana, "ativa");
+    await db.query("insert into auth.sessions (id, user_id) values ($1,$2) on conflict do nothing", [s.id, ana]); // o banco não conseguiu apagar
+    expect(typeof (await renova(s))).toBe("string");
+    expect(await le({ ...s, claims: { ...s.claims, hub_sub: undefined } })).toEqual([]);
+  });
+  it("ninguém logado, nem anônimo, muda ou lê a própria situação", async () => {
+    await vira(ana, P);
+    await retirar(ana);
+    const chamadas = [
+      `select public.liberar_para_o_hub('${ana}')`, `select public.liberar_retirada_local('${ana}')`, `select public.tirar_do_grupo('${ana}', 'ativa')`,
+      `select public.confirmar_senha_nova('${ana}', '${P}', 'x')`, `select public.concluir_virada('${ana}', '${P}', '${P}')`, `select public.registrar_conta_do_hub('${ana}')`,
+      `select public.situacao_da_conta('${ana}')`, `select public.acertar_bloqueio('${ana}')`, `select public.marcar_no_auth('${ana}', false)`, `select public.gancho_token('{}')`,
+      `select public.gancho_de_quem_virou('{}')`, "select public.conferir_bloqueios()", "select public.conferir_desligamento()", "select * from public.pessoas_no_grupo()", "select * from public.pessoas_a_conferir()",
+      `select public.encerrar_todas_as_sessoes('${ana}')`, `select public.sessao_nao_e_de_sempre('${ana}', '{}')`, "select public.acesso_valido_de_quem_virou()", `select public.deve_bloquear('${ana}')`,
+      "select * from hub_convivencia", "select * from hub_virada", "select * from hub_bloqueio", "select * from hub_aviso_guardado",
+      `insert into hub_convivencia (user_id, estado) values ('${ana}', 'fora')`, `update hub_convivencia set estado = 'fora'`, "delete from hub_convivencia",
+    ];
+    for (const papel of ["authenticated", "anon"] as const) for (const sql of chamadas) expect((await como(db, papel, { sub: ana }, sql)).erro, `${papel}: ${sql}`).toMatch(/permission denied/);
+  });
+  it("o papel com que o Auth chama o gancho consegue usá-lo, para quem virou e para quem não virou", async () => {
+    await vira(ana, P);
+    for (const u of [ana, vizinha]) {
+      const r = await como<{ g: { claims?: unknown } }>(db, "supabase_auth_admin", {}, "select public.gancho_token($1::jsonb) as g", [JSON.stringify({ user_id: u, authentication_method: u === ana ? "oauth" : "password", claims: { sub: u, session_id: randomUUID() } })]);
+      expect(r.erro).toBeNull();
+      expect(r.linhas[0]!.g.claims).toBeDefined();
+    }
+  });
+  it("a pessoa que perdeu a conta para outra não volta por ela", async () => {
+    const s = await vira(ana, P);
+    expect(await gravar(ana, Q, true, "aviso", 20)).toBe("gravado"); // o time deu a conta a Q
+    expect(await le(s)).toEqual([]);
+    expect(await situacao(ana)).toBe("virou");
+    expect(await emitir(ana, "oauth")).toMatch(/suspensa|confirmou/);
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ instalação
+
+describe("instalar a convivência", () => {
+  it("por cima de um sistema que já usava o Hub: quem ele conhecia fica virado, e quem estava retirado ganha o bloqueio", async () => {
+    const b = await novoBanco("sistema-a");
+    const [ligada, pendente, ret, nova] = [await novoUsuario(b, "l@exemplo.test"), await novoUsuario(b, "p@exemplo.test"), await novoUsuario(b, "r@exemplo.test"), await novoUsuario(b, "n@exemplo.test")];
+    const g = "select public.gravar_estado_do_hub($1,$2,$3,null,null,'aviso',true,10)";
+    await b.query(g, [ligada, P, true]);
+    await b.query("insert into auth.identities (user_id, provider, provider_id) values ($1,'custom:hub',$2)", [ligada, P]);
+    await b.query(g, [pendente, Q, true]);
+    await b.query(g, [ret, X, false]);
+    await b.exec(migracaoDaConvivencia());
+    const r = await b.query<{ id: string; s: string; b: boolean; m: boolean }>("select id, public.situacao_da_conta(id) s, coalesce(banned_until > now(), false) b, coalesce(raw_app_meta_data ? 'hub_virou', false) m from auth.users");
+    const de = (id: string) => r.rows.find((l) => l.id === id)!;
+    expect(de(ligada)).toMatchObject({ s: "virou", b: false, m: true });
+    expect(de(pendente)).toMatchObject({ s: "virou", b: false, m: true });
+    expect(de(ret)).toMatchObject({ s: "virou", b: true });
+    expect(de(nova)).toMatchObject({ s: "nao_liberado", b: false, m: false });
+    expect(await (async () => (await b.query<{ s: string }>("select public.situacao_das_protecoes() s")).rows[0]!.s)()).toBe("de_pe");
+  });
+  it("se o banco não puder gravar o bloqueio na conta do Auth, a instalação para", async () => {
+    const b = await novoBanco("sistema-a");
+    await b.exec("alter table auth.users drop column banned_until");
+    await expect(b.exec(migracaoDaConvivencia())).rejects.toThrow(/INSTALAÇÃO PARADA/);
+  });
+  it("controle dos arquivos todos-viraram: neles a convivência está mesmo instalada e toda conta nasce virada", async () => {
+    mundo.todosViraram = true;
+    try {
+      const b = await novoBanco("sistema-a");
+      const u = await novoUsuario(b, "qualquer@exemplo.test");
+      expect((await b.query<{ s: string }>("select public.situacao_da_conta($1) s", [u])).rows[0]!.s).toBe("virou");
+    } finally {
+      mundo.todosViraram = false;
+    }
+  });
+  it("os dois sistemas recebem o mesmo arquivo", () => {
+    expect(migracaoDaConvivencia("sistema-b")).toBe(migracaoDaConvivencia("sistema-a"));
+  });
+});

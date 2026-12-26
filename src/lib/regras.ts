@@ -50,6 +50,16 @@ export function novoPkce(): Pkce {
   return { verificador, desafio };
 }
 
+/** O número da sessão escrito num token que o Auth acabou de nos dar. Só lê, não confere assinatura. Null se não há. */
+export function numeroDaSessao(token: string): string | null {
+  try {
+    const dados = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { session_id?: unknown };
+    return typeof dados.session_id === "string" ? dados.session_id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Igual ao que o banco calcula: encode(sha256(convert_to(chave,'UTF8')),'hex'). */
 export const hashDaChave = (chave: string) => createHash("sha256").update(chave, "utf8").digest("hex");
 

@@ -22,7 +22,18 @@ create table auth.users (
   phone text unique,
   phone_change text default '',
   last_sign_in_at timestamptz,
+  banned_until timestamptz,
+  raw_app_meta_data jsonb,
   created_at timestamptz not null default now()
+);
+create table auth.one_time_tokens (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users (id) on delete cascade,
+  token_hash text not null
+);
+create table auth.custom_oauth_providers (
+  id uuid primary key default gen_random_uuid(),
+  identifier text not null unique
 );
 create table auth.identities (
   id uuid primary key default gen_random_uuid(),
@@ -68,9 +79,32 @@ export async function bancoSemMigracao(): Promise<PGlite> {
 export const migracao = (qual: "hub" | "sistema-a" | "sistema-b") =>
   readFileSync(join(RAIZ, qual, "supabase", "migrations", qual === "hub" ? "20261224000001_hub.sql" : "20261224000001_sistema.sql"), "utf8");
 
+export const migracaoDaConvivencia = (qual: "sistema-a" | "sistema-b" = "sistema-a") =>
+  readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261225000001_convivencia.sql"), "utf8");
+
+/**
+ * Ligado por testes/sql/todos-viraram.*.test.ts: os testes escritos antes da convivência rodam de novo, sem
+ * mudar uma linha, com a segunda migração instalada e TODA conta já virada. É a prova de que quem virou tem
+ * todas as proteções de antes. A marcação é um gatilho só do teste; não existe no que se instala.
+ */
+export const mundo = { todosViraram: false };
+const TODA_CONTA_NASCE_VIRADA = `
+create function public.teste_nasce_virada() returns trigger language plpgsql security definer set search_path = public as $$
+begin insert into hub_convivencia (user_id, estado) values (new.id, 'virou'); perform marcar_no_auth(new.id, true); return null; end $$;
+create trigger teste_nasce_virada after insert on auth.users for each row execute function public.teste_nasce_virada();`;
+
 export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promise<PGlite> {
   const db = await bancoSemMigracao();
   await db.exec(migracao(qual));
+  if (mundo.todosViraram && qual !== "hub") await db.exec(migracaoDaConvivencia(qual) + TODA_CONTA_NASCE_VIRADA);
+  return db;
+}
+
+/** O sistema como ele passa a se instalar: as duas migrações, e nenhuma conta liberada. */
+export async function bancoComConvivencia(): Promise<PGlite> {
+  const db = await bancoSemMigracao();
+  await db.exec(migracao("sistema-a"));
+  await db.exec(migracaoDaConvivencia());
   return db;
 }
 

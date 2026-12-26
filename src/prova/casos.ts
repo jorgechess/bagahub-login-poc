@@ -1478,6 +1478,97 @@ export const GRUPOS: Grupo[] = [
     },
   },
 
+  // -------------------------------------------------------------------------- a convivência dos dois logins
+  {
+    // Só no modo padrão, no Sistema A. A senha nova é entregue por SQL: o envio dela pelo Hub ainda não existe.
+    nome: "3 · convivência dos dois logins e volta atrás",
+    precisaProvedor: true,
+    previstos: [
+      c("3.convive.fora", 3, false, "Quem não foi liberado usa o login de sempre inteiro e é recusado pelo Hub, sem ligação criada"),
+      c("3.convive.virada", 3, false, "A virada: sem a senha nova nada muda; com ela, as sessões antigas acabam e só a senha nova vale"),
+      c("3.convive.saida", 3, false, "Sair do grupo: ativa volta ao login de sempre com a senha nova; retirada continua bloqueada"),
+      c("3.convive.bloqueio", 3, false, "O bloqueio na conta do Auth recusa senha e renovação sozinho, sem depender do gancho"),
+    ],
+    async rodar(m, reg) {
+      const s = "a" as const;
+      const p = await m.semearPessoa("vera_teste", { a: "existente" }, { naoVirou: true });
+      const conta = p.conta.a!;
+      const auth = m.sis.a.auth;
+      const ligadas = () => m.identidadesHubNoBanco(s, conta.id).length;
+      const novaSenha = segredoAleatorio(18);
+      const novaEmbaralhada = bcrypt.hashSync(novaSenha, 10);
+      const nav = new Navegador();
+      await m.entrarNoHub(nav, p.nick, p.senha);
+
+      // Não liberada. Controle da recusa: a mesma pessoa, pelo mesmo caminho, entra depois da virada (abaixo).
+      const antiga = await auth.senha(conta.email, conta.senha);
+      const leu = antiga.ok ? (await m.lerNaApi(s, antiga.corpo.access_token)).length : 0;
+      const renovou = antiga.ok ? await auth.renovar(antiga.corpo.refresh_token) : null;
+      const troca = renovou?.ok ? await auth.atualizar(renovou.corpo.access_token, { password: (conta.senha = segredoAleatorio(18)) }) : null;
+      const peloHub = await m.tokenDiretoNoAuth(nav, s);
+      const fora = { situacao: m.situacaoDaConta(s, conta.id), login: antiga.status, registros: leu, renovacao: renovou?.status ?? null, trocaDeSenha: troca?.status ?? null, peloHub: { deuToken: peloHub.acesso !== null, status: peloHub.status, recusa: peloHub.corpo }, ligacoes: ligadas() };
+      reg("3.convive.fora", veredito(fora.situacao === "nao_liberado" && leu === 1 && renovou?.ok === true && troca?.ok === true && peloHub.acesso === null && fora.ligacoes === 0, fora, "o login de sempre não funcionou inteiro, ou a tentativa pelo Hub deu token ou deixou ligação"));
+
+      // Liberada: entra pelo Hub sem a senha nova (a virada para no meio) e depois com ela.
+      const lib = await m.local(s, "/local/grupo/liberar", { user_id: conta.id });
+      const aberta = await auth.senha(conta.email, conta.senha);
+      if (lib.status !== 200 || !aberta.ok) throw new Error(`a conta não foi liberada (${lib.status}) ou o login de sempre parou (${aberta.status})`);
+      const senhaAntes = m.senhaNoBanco(s, conta.id);
+      const parou = await m.entrarPeloHub(nav, p, s);
+      const noMeio = { pagina: parou.status, motivo: motivoDaPagina(parou.texto), situacao: m.situacaoDaConta(s, conta.id), senhaIntacta: m.senhaNoBanco(s, conta.id) === senhaAntes, sessaoDeSempreLe: await m.bancoEntrega(s, aberta.corpo.access_token), loginDeSempre: (await auth.senha(conta.email, conta.senha)).status };
+      const confirmou = m.confirmarSenhaNova(s, conta.id, p.hubId, novaEmbaralhada);
+      const virou = await m.entrarPeloHub(nav, p, s);
+      const renovaAntiga = await auth.renovar(aberta.corpo.refresh_token);
+      const depois = {
+        confirmou,
+        entrou: m.entrouNoSistema(virou, s),
+        situacao: m.situacaoDaConta(s, conta.id),
+        senhaTrocou: m.senhaNoBanco(s, conta.id) !== senhaAntes,
+        sessaoDeSempre: { le: await m.bancoEntrega(s, aberta.corpo.access_token), renovacao: renovaAntiga.status, leATabelaSemTrava: await m.bancoEntrega(s, aberta.corpo.access_token, "linha_de_base") },
+        loginDireto: { senhaAntiga: (await auth.senha(conta.email, conta.senha)).status, senhaNova: (await auth.senha(conta.email, novaSenha)).status },
+      };
+      const meioCerto = noMeio.pagina === 403 && noMeio.situacao === "liberado" && noMeio.senhaIntacta && noMeio.sessaoDeSempreLe && noMeio.loginDeSempre === 200;
+      const viradaCerta = depois.entrou && depois.situacao === "virou" && depois.senhaTrocou && !depois.sessaoDeSempre.le && !renovaAntiga.ok && depois.loginDireto.senhaAntiga >= 400 && depois.loginDireto.senhaNova >= 400;
+      if (!depois.sessaoDeSempre.leATabelaSemTrava) reg("3.convive.virada", { estado: "erro", evidencia: { noMeio, depois }, motivo: "o controle falhou: o token do login de sempre não lê nem a tabela sem trava" });
+      else reg("3.convive.virada", veredito(meioCerto && viradaCerta, { noMeio, depois }, "a virada pela metade mudou alguma coisa, ou a inteira não se completou"));
+
+      // Ativa sai do grupo; vira de novo (com outra senha); é retirada no Hub; sai retirada; o time devolve.
+      const saiu = await m.local(s, "/local/grupo/tirar", { user_id: conta.id });
+      const comNova = await auth.senha(conta.email, novaSenha);
+      const saida = { status: saiu.status, resposta: saiu.texto, ligacoes: ligadas(), loginComASenhaNova: comNova.status, registros: comNova.ok ? (await m.lerNaApi(s, comNova.corpo.access_token)).length : 0 };
+      await m.esperarSuspensao(s, conta.id);
+      await m.local(s, "/local/grupo/liberar", { user_id: conta.id });
+      const outraSenha = segredoAleatorio(18);
+      m.confirmarSenhaNova(s, conta.id, p.hubId, bcrypt.hashSync(outraSenha, 10));
+      const revirou = m.entrouNoSistema(await m.entrarPeloHub(nav, p, s), s);
+      await m.retirar(p, s);
+      const caiu = await m.esperar(() => m.estadoNoSistema(s, conta.id)?.ativo === false, 30);
+      const saiuRetirada = await m.local(s, "/local/grupo/tirar", { user_id: conta.id });
+      const tentativa = await auth.senha(conta.email, outraSenha);
+      const bloqueada = m.bloqueadaNoAuth(s, conta.id);
+      const devolveu = await m.local(s, "/local/liberar", { user_id: conta.id });
+      const deVolta = await auth.senha(conta.email, outraSenha);
+      const retirada = { revirou, caiuEmS: caiu, resposta: saiuRetirada.texto, login: tentativa.status, recusa: tentativa.ok ? "" : JSON.stringify(tentativa.corpo), bloqueadaNoAuth: bloqueada, devolver: devolveu.status, loginDepoisDeDevolver: deVolta.status };
+      if (!revirou || caiu === null) reg("3.convive.saida", { estado: "erro", evidencia: { saida, retirada }, motivo: "o preparo falhou: a pessoa não virou de novo, ou a retirada não chegou ao sistema" });
+      else reg("3.convive.saida", veredito(saida.ligacoes === 0 && saida.registros === 1 && !tentativa.ok && tentativa.status < 500 && bloqueada && deVolta.ok, { saida, retirada }, "quem saiu ativa não voltou ao login de sempre, ou quem estava retirada entrou, ou não voltou depois de devolvida"));
+
+      // O bloqueio sozinho. Conta que não virou e não está retirada: o gancho a deixaria entrar (é o controle). Só o
+      // campo do Auth é posto, por SQL. É o que tem de segurar quando o gancho estiver desligado.
+      {
+        const s2 = await m.contaNoSistema(s, "zeca_teste", enderecoInterno("zeca_teste"), false);
+        const antes = await auth.senha(s2.email, s2.senha);
+        m.sql(s, `update auth.users set banned_until = now() + interval '100 years' where id = ${Mundo.uuid(s2.id)}`);
+        const senha = await auth.senha(s2.email, s2.senha);
+        const renovar = antes.ok ? await auth.renovar(antes.corpo.refresh_token) : null;
+        m.sql(s, `update auth.users set banned_until = null where id = ${Mundo.uuid(s2.id)}`);
+        const livre = await auth.senha(s2.email, s2.senha);
+        const evidencia = { controleAntes: antes.status, senha: senha.status, recusa: JSON.stringify(senha.corpo).slice(0, 200), renovacao: renovar?.status ?? null, controleDepois: livre.status };
+        if (!antes.ok || !livre.ok || senha.status >= 500 || (renovar !== null && renovar.status >= 500)) reg("3.convive.bloqueio", { estado: "erro", evidencia, motivo: "um controle falhou, ou o Auth respondeu com erro do servidor: isso não é recusa" });
+        else reg("3.convive.bloqueio", veredito(!senha.ok && renovar !== null && !renovar.ok, evidencia, "o Auth deixou entrar ou renovar uma conta com o bloqueio posto"));
+      }
+    },
+  },
+
   // -------------------------------------------------------------------------------------------- teste 5
   {
     nome: "5 · tirar e devolver o acesso",
@@ -1587,7 +1678,9 @@ export const GRUPOS: Grupo[] = [
         else reg("5d", { estado: "erro", evidencia: evidencia5d, motivo: "não saiu token, mas alguma recusa veio como 5xx ou sem a mensagem do gancho: não dá para afirmar que foi o gancho do Hub" });
       }
 
-      // 5e: devolver. (1) o aviso de concessão reativa; (2) sem aviso, a entrada pelo Hub, sozinha, reativa.
+      // 5e: devolver. (1) o aviso de concessão reativa; (2) sem aviso, a volta do vigia do sistema reativa.
+      // O (2) mudou com o bloqueio na conta do Auth: o Auth recusa a pessoa antes de a página poder conferir, então
+      // a própria entrada não a devolve mais. Quem devolve é a pergunta que o vigia faz ao Hub (até 30 s).
       {
         const iris = m.pessoa("iris_teste");
         const conta = iris.conta.a!.id;
@@ -1602,25 +1695,29 @@ export const GRUPOS: Grupo[] = [
           semeado ||= s.semeado;
           leu = await m.bancoEntrega("a", s.acesso);
         }
-        let soPelaEntrada: boolean | null = null;
+        let semAviso: boolean | null = null;
+        let vigiaDevolveuEmS: number | null = null;
+        let bloqueio: { retirada: boolean; devolvida: boolean } | null = null;
         if (m.provedorOk) {
           await m.retirar(iris, "a");
           await m.esperar(() => m.estadoNoSistema("a", conta)?.ativo === false, 30);
+          const retirada = m.bloqueadaNoAuth("a", conta);
           await m.cortarAvisos("a", true);
           try {
             await m.conceder(iris, "a"); // o aviso de concessão não chega
-            await dormir(6);
-            const aindaFora = m.estadoNoSistema("a", conta)?.ativo === false;
+            vigiaDevolveuEmS = await m.esperar(() => m.estadoNoSistema("a", conta)?.ativo === true, 75, 3);
             const v = await m.entrarPeloHub(new Navegador(), iris, "a");
-            soPelaEntrada = aindaFora && m.entrouNoSistema(v, "a") && m.estadoNoSistema("a", conta)?.ativo === true;
+            semAviso = vigiaDevolveuEmS !== null && m.entrouNoSistema(v, "a");
+            bloqueio = { retirada, devolvida: !m.bloqueadaNoAuth("a", conta) };
           } finally {
             await m.cortarAvisos("a", false);
           }
         }
-        const evidencia5e = { caiuEmS: caiu, voltouEmS: voltou, leuDeNovo: leu, entradaPeloHubSemAvisoReativa: soPelaEntrada ?? "não roda sem o provedor próprio" };
+        const evidencia5e = { caiuEmS: caiu, voltouEmS: voltou, leuDeNovo: leu, semAviso: { entrou: semAviso ?? "não roda sem o provedor próprio", oVigiaDevolveuEmS: vigiaDevolveuEmS }, bloqueioNaContaDoAuth: bloqueio };
         if (caiu === null) reg("5e", { estado: "erro", evidencia: evidencia5e, motivo: "a retirada não chegou ao sistema; não dá para testar a devolução" });
-        else if (voltou === null || !leu || soPelaEntrada === false) reg("5e", { estado: "parcial", evidencia: evidencia5e, semeado, motivo: "a pessoa ficou de fora depois de o acesso ser devolvido: a devolução precisa de conserto" });
-        else if (soPelaEntrada === null) reg("5e", { estado: "parcial", evidencia: evidencia5e, semeado, motivo: "devolução pelo aviso confirmada; a devolução só pela entrada do Hub não rodou (depende do provedor próprio)" });
+        else if (bloqueio && !bloqueio.retirada) reg("5e", { estado: "falhou", evidencia: evidencia5e, semeado, motivo: "a retirada não pôs o bloqueio na conta do Auth: ele não sobreviveria ao gancho desligado" });
+        else if (voltou === null || !leu || semAviso === false || bloqueio?.devolvida === false) reg("5e", { estado: "parcial", evidencia: evidencia5e, semeado, motivo: "a pessoa ficou de fora depois de o acesso ser devolvido: a devolução precisa de conserto" });
+        else if (semAviso === null) reg("5e", { estado: "parcial", evidencia: evidencia5e, semeado, motivo: "devolução pelo aviso confirmada; a devolução sem o aviso não rodou (depende do provedor próprio)" });
         else reg("5e", { estado: "passou", evidencia: evidencia5e, semeado });
         await m.retirar(iris, "a"); // a Íris fica retirada, com aviso entregue: é a pessoa do caso 6c
         await m.esperar(() => m.estadoNoSistema("a", conta)?.ativo === false, 30);

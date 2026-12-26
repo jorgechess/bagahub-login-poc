@@ -65,6 +65,8 @@ export class Auth {
   linkPorEmail = (email: string) => this.post<unknown>("/otp", { email, create_user: true });
   recuperar = (email: string) => this.post<unknown>("/recover", { email });
   sair = (acesso: string) => this.post<unknown>("/logout", {}, acesso);
+  /** Encerra só ESTA sessão. O /logout comum encerra todas as da conta, em todos os aparelhos. */
+  sairDaqui = (acesso: string) => this.post<unknown>("/logout?scope=local", {}, acesso);
 
   usuario = (acesso: string) => chamar<Usuario>(`${this.base}/auth/v1/user`, { headers: this.cab(acesso) });
   atualizar = (acesso: string, corpo: Record<string, unknown>) =>

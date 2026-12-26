@@ -85,8 +85,14 @@ export class Mundo {
 
   // ------------------------------------------------------------------------------------------------ semear
 
-  /** Cria uma conta "que já existia" num sistema, com um registro próprio. */
-  async contaNoSistema(s: Sistema, nick: string, email: string): Promise<{ id: string; email: string; senha: string }> {
+  /**
+   * Cria uma conta "que já existia" num sistema, com um registro próprio.
+   *
+   * `virou` (padrão): a conta já nasce virada, por SQL. Os casos escritos antes da convivência medem as regras de
+   * quem depende do Hub, e continuam medindo exatamente isso. Os casos da convivência passam `false` e fazem a
+   * virada pelo caminho de verdade.
+   */
+  async contaNoSistema(s: Sistema, nick: string, email: string, virou = true): Promise<{ id: string; email: string; senha: string }> {
     const senha = segredoAleatorio(18);
     const u = await this.sis[s].admin.criarUsuario({ email, password: senha, email_confirm: true });
     if (!u.ok || !u.corpo.id) throw new Error(`conta ${nick} não criada no sistema ${s}: ${JSON.stringify(u.corpo)}`);
@@ -97,8 +103,17 @@ export class Mundo {
       this.sis[s].banco.inserir("linha_de_base", { dono: id, texto: `base de ${nick}` }),
     ]);
     if (tudo.some((r) => !r.ok)) throw new Error(`dados de ${nick} não gravados no sistema ${s}`);
+    if (virou) this.sql(s, `insert into public.hub_convivencia (user_id, estado) values (${Mundo.uuid(id)}, 'virou'); select public.marcar_no_auth(${Mundo.uuid(id)}, true)`);
     return { id, email, senha };
   }
+
+  // ------------------------------------------------------------------------------------ a convivência dos logins
+
+  situacaoDaConta = (s: Sistema, conta: string) => this.sql(s, `select public.situacao_da_conta(${Mundo.uuid(conta)})`)[0]?.[0] ?? "";
+  bloqueadaNoAuth = (s: Sistema, conta: string) => this.sql(s, `select coalesce(banned_until > now(), false) from auth.users where id = ${Mundo.uuid(conta)}`)[0]?.[0] === "t";
+  /** Faz o papel do envio da senha do Hub ao sistema, que ainda não existe: entrega o embaralhado direto ao banco. */
+  confirmarSenhaNova = (s: Sistema, conta: string, sub: string, hash: string) =>
+    this.sql(s, `select public.confirmar_senha_nova(${Mundo.uuid(conta)}, ${Mundo.uuid(sub)}, ${Mundo.lit(hash)})`)[0]?.[0] ?? "";
 
   /** O primeiro membro do time não tem quem o cadastre: nasce direto pelo servidor. */
   async semearDono(): Promise<void> {
@@ -128,7 +143,7 @@ export class Mundo {
   async semearPessoa(
     nick: string,
     sistemas: Partial<Record<Sistema, "existente" | "a_criar">>,
-    opcoes: { trocarSenha?: boolean; semAcesso?: Sistema[] } = {},
+    opcoes: { trocarSenha?: boolean; semAcesso?: Sistema[]; naoVirou?: boolean } = {},
   ): Promise<PessoaTeste> {
     const senha = segredoAleatorio(18);
     const r = await this.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick, senha, trocar_senha: opcoes.trocarSenha === true });
@@ -139,7 +154,7 @@ export class Mundo {
       const modo = sistemas[s];
       if (!modo) continue;
       if (modo === "existente") {
-        p.conta[s] = await this.contaNoSistema(s, nick, s === "a" ? p.email : `${nick}@exemplo.test`);
+        p.conta[s] = await this.contaNoSistema(s, nick, s === "a" ? p.email : `${nick}@exemplo.test`, !opcoes.naoVirou);
         const l = await this.time("/equipe/ligacoes", { pessoa_id: p.hubId, sistema: s, conta_ref: p.conta[s]!.id });
         if (l.status !== 201) throw new Error(`ligação de ${nick} em ${s} falhou: ${JSON.stringify(l.corpo)}`);
       } else {
@@ -151,7 +166,8 @@ export class Mundo {
       // conta. Sem esperar isso aqui, um caso que entra logo em seguida mediria a corrida, não a regra.
       if (modo === "existente") {
         const conta = p.conta[s]!.id;
-        if ((await this.esperar(() => this.sql(s, `select public.hub_sub_esperado(${Mundo.uuid(conta)})`)[0]?.[0] === p.hubId, 30, 1)) === null) {
+        // Lê o que o aviso gravou, e não hub_sub_esperado: conta não liberada não espera ninguém, por desenho.
+        if ((await this.esperar(() => this.sql(s, `select coalesce((select hub_sub from public.hub_estado where user_id = ${Mundo.uuid(conta)}), (select hub_sub from public.hub_ligacao_pendente where user_id = ${Mundo.uuid(conta)}))`)[0]?.[0] === p.hubId, 30, 1)) === null) {
           throw new Error(`o aviso da ligação de ${nick} não chegou ao sistema ${s} em 30 s`);
         }
       }
