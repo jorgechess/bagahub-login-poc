@@ -1,5 +1,6 @@
 // Sobe um dos três papéis: PAPEL=hub | a | b. Lê as chaves de .segredos/ (geradas a cada execução).
 import { PORTAS, lerAmbiente, lerSegredos, urlApi, urlWeb, type Papel } from "../config.ts";
+import { destinoDoAmbiente } from "../vigia/aviso.ts";
 import { criarHub } from "./hub.ts";
 import { criarSistema } from "./sistema.ts";
 
@@ -11,10 +12,16 @@ if (papel !== "hub" && papel !== "a" && papel !== "b") {
 const segredos = lerSegredos();
 const ambiente = lerAmbiente();
 const modoTeste = process.env.POC_TESTE === "1";
+/** Os avisos ao time vão para o destino do ambiente. Sem ele, na prova, para o provedor falso, que os guarda. */
+const vigia = {
+  segredoDoVigia: segredos.vigia,
+  aviso: destinoDoAmbiente((n) => process.env[n]) ?? (modoTeste ? ({ tipo: "json", url: `http://127.0.0.1:${PORTAS.falso}/avisos` } as const) : null),
+};
 
 const app =
   papel === "hub"
     ? criarHub({
+        ...vigia,
         api: urlApi("hub"),
         web: urlWeb("hub"),
         anon: ambiente.chaves.hub.anon,
@@ -24,6 +31,7 @@ const app =
         modoTeste,
       })
     : criarSistema({
+        ...vigia,
         sistema: papel,
         api: urlApi(papel),
         web: urlWeb(papel),

@@ -83,7 +83,8 @@ export class SupabaseLocal {
   private async dados(url: URL, metodo: string, corpo: Obj, cab: Headers): Promise<Response> {
     const alvo = url.pathname.replace("/rest/v1/", "");
     const claims = declaracoes(cab);
-    const papel = (cab.get("authorization") ?? "") === `Bearer ${this.servico}` ? "service_role" : claims.sub ? "authenticated" : "anon";
+    // A chave nova (sb_...) vem só em apikey; a antiga, nos dois. Um token de pessoa em authorization vale mais que a chave.
+    const papel = [null, `Bearer ${this.servico}`].includes(cab.get("authorization")) && cab.get("apikey") === this.servico ? "service_role" : claims.sub ? "authenticated" : "anon";
     let sql: string;
     let lista = true;
     if (alvo.startsWith("rpc/")) {

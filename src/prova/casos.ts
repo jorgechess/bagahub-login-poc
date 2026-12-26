@@ -7,11 +7,12 @@
 // - toda negativa tem um controle positivo ao lado; sem o controle, o caso sai "erro", nunca "passou".
 import { execFileSync } from "node:child_process";
 import bcrypt from "bcryptjs";
-import { JANELA_BANCO_S, MSG_CREDENCIAL, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SEM_PROTECAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, PRAZO_S, PROVEDOR_GOOGLE_FALSO, PROVEDOR_HUB, urlApi, urlWeb, type Sistema } from "../config.ts";
+import { JANELA_BANCO_S, MSG_CREDENCIAL, MSG_H4_SEM_ACESSO, MSG_H4_TROCAR_SENHA, MSG_S2_IDENTIDADE, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SEM_PROTECAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, PORTAS, PRAZO_S, PROVEDOR_GOOGLE_FALSO, PROVEDOR_HUB, urlApi, urlWeb, type Sistema } from "../config.ts";
 import { DISCORD, IDENTIDADES } from "../falso/servidor.ts";
 import { Auth, Dados } from "../lib/supabase.ts";
 import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
+import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { modoMedido, type Modo } from "./modo.ts";
 import { Mundo, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador } from "./navegador.ts";
@@ -2005,6 +2006,158 @@ export const GRUPOS: Grupo[] = [
         } finally {
           await m.cortarCaminhoDoSistema("a", false);
           await m.cortarAvisos("a", false);
+        }
+      }
+    },
+  },
+
+  // -------------------------------------------------------------------------------------------- os vigias
+  {
+    // Com os relógios dos servidores da prova parados: quem acorda cada vigia é a tarefa agendada do banco dele, pelo mesmo
+    // arquivo que se usa no ar (agendar/vigia.sql). O que isto NÃO mostra: a função do Supabase (Deno) e a Vercel.
+    nome: "6 · os vigias",
+    precisaProvedor: true,
+    previstos: [
+      c("6.vigia.agenda", 6, false, "A tarefa agendada do banco acorda o vigia a cada 30 segundos, no Hub e nos dois sistemas"),
+      c("6.vigia.dupla", 6, false, "Cinco execuções ao mesmo tempo: no máximo uma trabalha"),
+      c("6.vigia.sistema", 6, false, "O vigia de um sistema para: o Hub avisa em até 3 minutos, uma vez, e avisa quando volta"),
+      c("6.vigia.hub", 6, false, "O vigia do Hub para: os sistemas avisam; o aviso perdido espera por ele, e a consulta cobre a retirada"),
+      c("6.vigia.protecao", 6, false, "A proteção do banco de um sistema cai: o time é avisado em até 3 minutos"),
+      c("6.vigia.senha", 6, false, "Senha nova que não chega a um sistema: o time é avisado, sem nada da senha na mensagem"),
+      c("6.vigia.fora", 6, false, "Os três de dentro param juntos: o de fora avisa, uma vez, e manda um recado por dia"),
+    ],
+    async rodar(m, reg) {
+      const papeis = ["hub", "a", "b"] as const;
+      const s = "a" as const;
+      const disseram = async (frase: RegExp, desde: number) => (await m.avisosDoTime()).filter((x) => Date.parse(x.em) >= desde && frase.test(x.texto)).length;
+      const ouvir = (frase: RegExp, desde: number, limiteS: number) => m.esperar(async () => (await disseram(frase, desde)) > 0, limiteS, 5);
+      const p = await m.semearPessoa("wanda_teste", { a: "existente" });
+      const sessao = await m.sessaoNoSistema(p, s);
+      const navHub = new Navegador();
+      await m.entrarNoHub(navHub, p.nick, p.senha);
+
+      for (const x of papeis) await m.pararRelogios(x, true);
+      try {
+        // Controle: sem os relógios e sem a tarefa, ninguém trabalha. O que andar depois é a tarefa.
+        await dormir(5);
+        const antes = papeis.map((x) => m.voltasDoVigia(x));
+        await dormir(35);
+        const parados = papeis.every((x, i) => m.voltasDoVigia(x) === antes[i]);
+        for (const x of papeis) m.agendarVigia(x);
+        const andouEmS = await m.esperar(() => papeis.every((x, i) => m.voltasDoVigia(x) >= antes[i]! + 3), 150, 5);
+        const respostas = Object.fromEntries(papeis.map((x) => [x, m.sql(x, "select coalesce(status_code::text, left(error_msg, 100)), count(*) from net._http_response group by 1")]));
+        const evAgenda = { semTarefaNinguemTrabalha: parados, tresVoltasEmS: andouEmS, respostasDoPedido: respostas };
+        if (!parados) reg("6.vigia.agenda", { estado: "erro", evidencia: evAgenda, motivo: "o controle falhou: algum vigia andou sem a tarefa agendada" });
+        else reg("6.vigia.agenda", veredito(andouEmS !== null, evAgenda, "a tarefa agendada não acordou os três vigias"));
+        if (andouEmS === null) throw new Error("sem a tarefa agendada, os outros casos dos vigias não medem nada");
+
+        {
+          const rodadas: number[] = [];
+          let todasResponderam = true;
+          for (let i = 0; i < 4; i++) {
+            const r = await Promise.all(Array.from({ length: 5 }, () => m.acordarVigia(s)));
+            todasResponderam &&= r.every((x) => x.status === 200);
+            rodadas.push(r.filter((x) => x.trabalhou).length);
+            await dormir(3);
+          }
+          const evidencia = { quantasTrabalharamPorRodada: rodadas, todasResponderam };
+          if (!todasResponderam || !rodadas.includes(1)) reg("6.vigia.dupla", { estado: "erro", evidencia, motivo: "alguma execução não respondeu, ou nenhuma rodada pegou a vez: o caso não mediu nada" });
+          else reg("6.vigia.dupla", veredito(rodadas.every((n) => n <= 1), evidencia, "duas execuções trabalharam ao mesmo tempo"));
+        }
+
+        {
+          const t0 = Date.now();
+          m.desagendarVigia(s);
+          const avisouEmS = await ouvir(/PROBLEMA: O vigia do sistema A/, t0, 200);
+          await dormir(65);
+          const vezes = await disseram(/PROBLEMA: O vigia do sistema A/, t0);
+          const t1 = Date.now();
+          m.agendarVigia(s);
+          const voltouEmS = await ouvir(/VOLTOU AO NORMAL[^\n]*O vigia do sistema A/, t1, 200);
+          const falouDoB = await disseram(/O vigia do sistema B/, t0); // controle: o que não parou
+          const evidencia = { avisouEmS, vezes, voltouEmS, avisosSobreOQueNaoParou: falouDoB };
+          reg("6.vigia.sistema", veredito(avisouEmS !== null && avisouEmS <= 185 && vezes === 1 && voltouEmS !== null && falouDoB === 0, evidencia, "o aviso não veio em 3 minutos, se repetiu, não avisou a volta, ou falou de um vigia que não parou"));
+        }
+
+        {
+          const lia = await m.paginaEntrega(sessao.nav, s);
+          const t0 = Date.now();
+          m.desagendarVigia("hub");
+          await m.cortarAvisos(s, true);
+          await m.retirar(p, s); // a primeira entrega falha
+          await m.cortarAvisos(s, false);
+          const pendentes = () => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null`)[0]![0]);
+          const paginaCaiuEmS = await m.esperar(async () => !(await m.paginaEntrega(sessao.nav, s)), 90, 5);
+          const avisouEmS = await ouvir(/PROBLEMA: O vigia do Hub/, t0, 200);
+          const semOVigia = pendentes();
+          m.agendarVigia("hub");
+          const entregouEmS = await m.esperar(() => pendentes() === 0, 150, 5);
+          const evidencia = { controleLia: lia, paginaCaiuEmS, avisouEmS, avisosParadosSemOVigia: semOVigia, entregouQuandoVoltouEmS: entregouEmS };
+          if (!lia) reg("6.vigia.hub", { estado: "erro", evidencia, motivo: "o controle falhou: a pessoa não lia antes" });
+          else reg("6.vigia.hub", veredito(paginaCaiuEmS !== null && avisouEmS !== null && avisouEmS <= 185 && semOVigia > 0 && entregouEmS !== null, evidencia, "a consulta não cobriu a retirada, o aviso ao time não veio, ou o vigia não reenviou ao voltar"));
+          await m.conceder(p, s);
+          await m.esperar(() => m.estadoNoSistema(s, p.conta.a!.id)?.ativo === true, 60);
+        }
+
+        {
+          const t0 = Date.now();
+          let avisouEmS: number | null = null;
+          m.mudarGatilhos(s, false);
+          try {
+            avisouEmS = await ouvir(/PROBLEMA: Uma proteção do banco do sistema A caiu/, t0, 185);
+          } finally {
+            m.mudarGatilhos(s, true);
+            await m.esperar(() => m.medirModo(s).situacao === "voltou_ha_pouco", 90, 3);
+            m.adiantarAVolta(s);
+          }
+          reg("6.vigia.protecao", veredito(avisouEmS !== null, { avisouEmS }, "a proteção caiu e o time não foi avisado em 3 minutos"));
+        }
+
+        {
+          const nova = segredoAleatorio(18);
+          const t0 = Date.now();
+          await m.cortarAvisos(s, true);
+          let avisouEmS: number | null = null;
+          let trocou = false;
+          try {
+            trocou = await m.trocarSenhaNoHub(navHub, p, nova);
+            // Não espera os 5 minutos: envelhece o envio.
+            m.sql("hub", `update public.senhas set em = now() - interval '6 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)}; update public.fila_avisos set criado_em = now() - interval '6 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)} and tipo = 'senha' and entregue_em is null`);
+            avisouEmS = await ouvir(/PROBLEMA: A senha nova de 1 pessoa não chega ao sistema A/, t0, 90);
+          } finally {
+            await m.cortarAvisos(s, false);
+          }
+          const chegouEmS = await m.esperar(() => m.mesmaSenhaNosDois(p, s), 120, 5);
+          const textos = (await m.avisosDoTime()).map((x) => x.texto).join("\n");
+          const vazou = [nova, p.nick, p.email, p.hubId, "$2a$", "$2b$", m.seg.vigia].filter((x) => textos.includes(x)).length;
+          const evidencia = { trocou, adiantouORelogio: "5 minutos", avisouEmS, chegouQuandoOCaminhoVoltouEmS: chegouEmS, dadosNaMensagem: vazou };
+          if (!trocou) reg("6.vigia.senha", { estado: "erro", evidencia, motivo: "o preparo falhou: a página do Hub não trocou a senha" });
+          else reg("6.vigia.senha", veredito(avisouEmS !== null && chegouEmS !== null && vazou === 0, evidencia, "o time não foi avisado, a senha não chegou depois, ou a mensagem levou dado de alguém"));
+        }
+
+        {
+          const nomes = { hub: "do Hub", a: "do sistema A", b: "do sistema B" } as const;
+          const vigiados = papeis.map((x) => ({ nome: nomes[x], api: urlApi(x), anon: m.amb.chaves[x].anon, chave: m.sql(x, "select public.vigia_nova_chave()")[0]![0]! }));
+          const destino = { tipo: "json", url: `http://127.0.0.1:${PORTAS.falso}/avisos` } as const;
+          const olhar = () => olharDeFora(vigiados, destino, novaLembranca()); // sem memória, como outra instância
+          const comTodosVivos = await olhar();
+          const t0 = Date.now();
+          for (const x of papeis) m.desagendarVigia(x);
+          let avisouEmS: number | null = null;
+          while (avisouEmS === null && (Date.now() - t0) / 1000 <= 200) {
+            await dormir(30);
+            await olhar();
+            if ((await disseram(/vigia de fora[\s\S]*O vigia do Hub está há[\s\S]*O vigia do sistema A está há/, t0)) > 0) avisouEmS = Math.round((Date.now() - t0) / 1000);
+          }
+          const repetiu = (await olhar()).mandados;
+          const evidencia = { comTodosVivos, avisouEmS, repetiuNaSeguinte: repetiu, recados: (await m.avisosDoTime()).filter((x) => x.texto.includes("TUDO CERTO")).length };
+          if (comTodosVivos.parados.length > 0) reg("6.vigia.fora", { estado: "erro", evidencia, motivo: "o controle falhou: com todos trabalhando, o de fora viu algum parado" });
+          else reg("6.vigia.fora", veredito(avisouEmS !== null && repetiu === 0 && evidencia.recados === 1, evidencia, "o vigia de fora não avisou, repetiu o aviso, ou não mandou um recado só"));
+        }
+      } finally {
+        for (const x of papeis) {
+          m.desagendarVigia(x);
+          await m.pararRelogios(x, false);
         }
       }
     },

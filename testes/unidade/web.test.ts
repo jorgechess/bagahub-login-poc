@@ -199,7 +199,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   beforeAll(async () => {
     await sb.ligar();
     await hubMentira.ligar();
-    sis = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", modoTeste: true, vigiaS: 3600 });
+    sis = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", segredoDoVigia: "segredo-do-vigia-de-teste", modoTeste: true, vigiaS: 3600 });
     web = await escutar(sis.servidor);
     // Alguém do time entra com o login de sempre: a sessão dela é o que abre as rotas do time.
     sb.responder = (c) => (c.caminho.includes("grant_type=password") ? [200, { access_token: "tok-time", refresh_token: "r" }] : undefined);
@@ -229,8 +229,11 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
       if (c.metodo === "POST" && c.caminho.includes("/rpc/retirar_local")) return [200, true];
       if (c.metodo === "POST" && c.caminho.includes("/rpc/liberar_retirada_local")) return [200, { liberado: true, hub_sub: SUB }];
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/registros")) return respostaDosRegistros;
-      if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ ligado: true, motivo: "automatica" }]];
       if (c.metodo === "PATCH" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ id: true }]];
+      // O vigia tem a vez, e não há queda aberta. O que o banco decide de verdade está em testes/sql/vigia.test.ts.
+      if (/\/rpc\/(vigia_(comecar|continua|terminar)|queda_acabou)$/.test(c.caminho)) return [200, true];
+      if (c.caminho.includes("/rpc/queda_aberta")) return [200, false];
+      if (/\/rpc\/vigia_(problemas|medir)$/.test(c.caminho)) return [200, []];
       return undefined;
     };
     respostaDoBanco = [200, "gravado"];
@@ -332,17 +335,16 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     respostaDaLimpeza = [500, {}];
     expect((await aviso()).status).toBe(500); // limpeza que falhou não conta como entregue
   });
-  it("a volta do vigia manda limpar as sessões antigas uma vez por hora, não a cada volta", async () => {
-    const outro = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", modoTeste: true, vigiaS: 3600 });
-    const base = await escutar(outro.servidor);
-    try {
-      for (let i = 0; i < 3; i++) await new Navegador().ir(`${base}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: { "x-chave-local": "chave-a" } });
-      expect(sb.teve("POST", "/rpc/limpar_identidades_estranhas").length).toBe(3);
-      expect(sb.teve("POST", "/rpc/limpar_sessoes_antigas").length).toBe(1);
-    } finally {
-      outro.parar();
-      outro.servidor.close();
-    }
+  it("o vigia só trabalha se o banco der a vez; a tarefa agendada o acorda por /vigia, com o segredo dela", async () => {
+    const antes = sb.responder;
+    sb.responder = (c) => (c.caminho.includes("/rpc/vigia_comecar") ? [200, false] : antes(c));
+    const acordar = (bearer: string) => new Navegador().ir(`${web}/vigia`, { metodo: "POST", json: {}, cabecalhos: { authorization: `Bearer ${bearer}` } });
+    for (const ruim of ["", "servico", "do-hub", "segredo-do-vigia-de-test"]) expect((await acordar(ruim)).status, ruim).toBe(401);
+    expect(sb.teve("POST", "/rpc/").length).toBe(0);
+    expect(JSON.parse((await acordar("segredo-do-vigia-de-teste")).texto)).toEqual({ trabalhou: false });
+    expect(sb.teve("POST", "/rpc/").length).toBe(1); // sem a vez, não fez mais nada
+    sb.responder = (c) => (c.caminho.includes("/rpc/vigia_comecar") ? [500, {}] : antes(c));
+    expect((await acordar("segredo-do-vigia-de-teste")).status).toBe(500);
   });
   it("o número da ligação que o Hub manda segue para o banco, no aviso e na entrada", async () => {
     hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: CONTA, estado_da_ligacao: "confirmada", versao: 42 }] : c.caminho.includes("/rpc/avisar_ligacao") ? [200, true] : undefined);
@@ -477,18 +479,27 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     const vigiar = () => new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: { "x-chave-local": "chave-a" } });
     const hubNormal = hubMentira.responder;
     hubMentira.responder = () => [500, {}];
-    await vigiar(); // uma falha: o Hub "caiu"
-    hubMentira.responder = (c) => (c.caminho.includes("ping_sistema") ? [200, true] : hubNormal(c));
-    linhaLocal = linhaAtiva();
+    await vigiar(); // uma falha: o Hub "caiu", e quem a conta é o banco
+    expect(sb.teve("POST", "/rpc/queda_falhou").length).toBe(1);
+    hubMentira.responder = (c) => (c.caminho.includes("sinal_do_vigia") ? [200, { vigia_do_hub_idade_s: 5 }] : hubNormal(c));
     const antes = sb.responder;
-    sb.responder = (c) => (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado") ? [500, {}] : antes(c));
+    let proximas: [number, unknown] = [500, {}];
+    sb.responder = (c) => {
+      if (c.caminho.includes("/rpc/queda_aberta")) return [200, true];
+      if (c.caminho.includes("/rpc/queda_proximas")) return proximas;
+      if (c.caminho.includes("/rpc/queda_acertou")) {
+        proximas = [200, []];
+        return [200, true];
+      }
+      return antes(c);
+    };
     await vigiar(); // voltou, mas a leitura falhou
-    expect(sb.teve("PATCH", "/rest/v1/hub_reserva").length).toBe(0);
+    expect(sb.teve("POST", "/rpc/queda_acabou").length).toBe(0);
     expect(gravouEstado().length).toBe(0);
-    sb.responder = antes;
-    await vigiar(); // agora lê: sincroniza e só então desliga a reserva automática
+    proximas = [200, [{ user_id: CONTA, hub_sub: SUB }]];
+    await vigiar(); // agora lê: sincroniza e só então manda encerrar a queda, que é o que desliga a reserva automática
     expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta", p_sub: SUB });
-    expect((sb.teve("PATCH", "/rest/v1/hub_reserva")[0]!.corpo as { ligado: boolean }).ligado).toBe(false);
+    expect(sb.teve("POST", "/rpc/queda_acabou").length).toBe(1);
   });
   it("faxina: roda quando a troca do código é recusada e a cada volta do vigia, e o que ela tira fica registrado", async () => {
     const antes = sb.responder;
@@ -654,7 +665,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     });
     it("o vigia confere os bloqueios e pergunta ao Hub por quem o banco lista", async () => {
       const hubNormal = hubMentira.responder;
-      hubMentira.responder = (c) => (c.caminho.includes("ping_sistema") ? [200, true] : hubNormal(c));
+      hubMentira.responder = (c) => (c.caminho.includes("sinal_do_vigia") ? [200, { vigia_do_hub_idade_s: 5 }] : hubNormal(c));
       bancoDiz({ pessoas_a_conferir: [200, ["SUB-FORA"]], conferir_bloqueios: [200, { bloqueadas: 1, sem_bloqueio_no_auth: [] }] });
       await new Navegador().ir(`${web}/__teste/vigiar`, { metodo: "POST", json: {}, cabecalhos: time });
       expect(sb.teve("POST", "/rpc/conferir_bloqueios").length).toBe(1);

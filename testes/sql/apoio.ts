@@ -111,11 +111,22 @@ export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promis
   return db;
 }
 
-/** O Hub como ele passa a se instalar: as duas migrações. */
+export const migracaoDoVigia = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261226000001_vigia.sql"), "utf8");
+
+/** O Hub como ele passa a se instalar: as três migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
   const db = await novoBanco("hub");
   await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261225000001_senha_e_equipe.sql"), "utf8"));
+  await db.exec(migracaoDoVigia("hub"));
   return db;
+}
+
+/** Faz de conta que `s` segundos passaram para o vigia: empurra para trás tudo o que ele guardou. */
+export async function passar(db: PGlite, s: number): Promise<void> {
+  const colunas = await db.query<{ t: string; c: string }>(
+    "select table_name t, column_name c from information_schema.columns where table_schema = 'public' and data_type like 'timestamp%' and table_name in ('hub_vigia','hub_vigia_problema','hub_queda','hub_vigia_dos_sistemas')",
+  );
+  for (const { t, c } of colunas.rows) await db.exec(`update public.${t} set ${c} = ${c} - interval '${s} seconds'`);
 }
 
 /** Uma sessão do Hub que passou pela segunda etapa, com o aparelho autorizado. Devolve as declarações do token dela. */
@@ -126,11 +137,12 @@ export async function sessaoDaEquipe(db: PGlite, pessoa: string): Promise<Record
   return { sub: pessoa, role: "authenticated", session_id: sessao, aal: "aal2" };
 }
 
-/** O sistema como ele passa a se instalar: as duas migrações, e nenhuma conta liberada. */
+/** O sistema como ele passa a se instalar: as três migrações, e nenhuma conta liberada. */
 export async function bancoComConvivencia(): Promise<PGlite> {
   const db = await bancoSemMigracao();
   await db.exec(migracao("sistema-a"));
   await db.exec(migracaoDaConvivencia());
+  await db.exec(migracaoDoVigia("sistema-a"));
   return db;
 }
 

@@ -43,6 +43,7 @@ type Escolhida = { tipo: "google"; quem: IdentidadeFalsa } | { tipo: "discord"; 
 export function criarFalso(clientId: string, clientSecret: string): Server {
   const codigos = new Map<string, Escolhida>();
   const tokens = new Map<string, Escolhida>();
+  const avisos: { quem: string; texto: string; em: string }[] = [];
 
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -113,6 +114,20 @@ export function criarFalso(clientId: string, clientSecret: string): Server {
       if (!quem || quem.tipo !== "discord") return enviar(401, { error: "invalid_token" });
       return enviar(200, []);
     }
+
+    // O canal de avisos do time, de mentira: guarda o que chega, para os casos conferirem.
+    if (req.method === "POST" && url.pathname === "/avisos") {
+      const partes: Buffer[] = [];
+      for await (const p of req) partes.push(p as Buffer);
+      try {
+        const { quem, texto } = JSON.parse(Buffer.concat(partes).toString("utf8")) as { quem?: unknown; texto?: unknown };
+        avisos.push({ quem: String(quem), texto: String(texto), em: new Date().toISOString() });
+        return enviar(200, { ok: true });
+      } catch {
+        return enviar(400, { erro: "não é JSON" });
+      }
+    }
+    if (req.method === "GET" && url.pathname === "/avisos") return enviar(200, { avisos });
 
     if (req.method === "GET" && url.pathname === "/saude") return enviar(200, { ok: true });
     enviar(404, { erro: "rota não existe" });

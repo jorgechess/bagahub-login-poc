@@ -11,6 +11,7 @@ mkdirSync(PASTA_SEGREDOS, { recursive: true });
 const segredos: Segredos = {
   chaveSistema: { a: segredoAleatorio(), b: segredoAleatorio() },
   hubParaSistema: { a: segredoAleatorio(), b: segredoAleatorio() },
+  vigia: segredoAleatorio(),
   segredoGoogleFalso: segredoAleatorio(),
   senhaDono: segredoAleatorio(18),
 };
@@ -27,7 +28,7 @@ writeFileSync(join(RAIZ, "hub", "supabase", ".env"), `POC_SEGREDO_GOOGLE_FALSO=$
 
 // No GitHub Actions: esconde cada valor dos registros e exporta o que o "supabase start" precisa.
 if (process.env.GITHUB_ACTIONS === "true") {
-  const todos = [...Object.values(segredos.chaveSistema), ...Object.values(segredos.hubParaSistema), segredos.segredoGoogleFalso, segredos.senhaDono, String(jwk.d)];
+  const todos = [...Object.values(segredos.chaveSistema), ...Object.values(segredos.hubParaSistema), segredos.vigia, segredos.segredoGoogleFalso, segredos.senhaDono, String(jwk.d)];
   for (const v of todos) console.log(`::add-mask::${v}`);
   if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, `POC_SEGREDO_GOOGLE_FALSO=${segredos.segredoGoogleFalso}\n`);
 }

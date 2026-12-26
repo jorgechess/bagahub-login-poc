@@ -181,6 +181,22 @@ describe("as mensagens que os casos procuram são as que o banco do sistema devo
   });
 });
 
+describe("os casos dos vigias", () => {
+  it("estão na lista, e o canal de mentira guarda o que chega", async () => {
+    for (const id of ["agenda", "dupla", "sistema", "hub", "protecao", "senha", "fora"]) expect(previstos.find((p) => p.id === `6.vigia.${id}`), id).toMatchObject({ pergunta: 6, nucleo: false });
+    const falso = criarFalso("c", "s");
+    await new Promise<void>((ok) => falso.listen(0, "127.0.0.1", () => ok()));
+    const base = `http://127.0.0.1:${(falso.address() as AddressInfo).port}/avisos`;
+    try {
+      expect((await fetch(base, { method: "POST", body: "{}{" })).status).toBe(400);
+      expect((await fetch(base, { method: "POST", body: '{"quem":"q","texto":"t"}' })).status).toBe(200);
+      expect(await (await fetch(base)).json()).toEqual({ avisos: [{ quem: "q", texto: "t", em: expect.any(String) }] });
+    } finally {
+      falso.close();
+    }
+  });
+});
+
 describe("os casos dos dois ataques e da troca de pessoa estão na lista", () => {
   it("código guardado, sessão da primeira ligação e troca de pessoa na conta, como casos de segurança", () => {
     for (const id of ["3c2.codigo", "3b.sessao", "3.troca"]) expect(previstos.find((p) => p.id === id), id).toMatchObject({ pergunta: 3, nucleo: false });

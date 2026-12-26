@@ -1,8 +1,10 @@
 // O "mundo" dos testes de integração: clientes, pessoas fictícias e os gestos que os casos repetem.
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { comoDonoDoBanco, exigirBancoLocal, modoMedido, SQL_ADIANTA_A_VOLTA, SQL_ANULA_FALHAR_FECHADO, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS, type Medida, type Modo } from "./modo.ts";
-import { HOST_INTERNO, MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
+import { HOST_INTERNO, MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, RAIZ, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
 import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
 import { enderecoInterno, novoPkce, segredoAleatorio } from "../lib/regras.ts";
 import { Navegador, type Visita } from "./navegador.ts";
@@ -715,6 +717,36 @@ export class Mundo {
     const confirmacoes: { status: number; comErro: boolean }[] = [];
     for (const l of links) confirmacoes.push(await this.confirmar(p, l));
     return { pedido: pedido.status, linksRecebidos: links.length, confirmacoes };
+  }
+
+  // --------------------------------------------------------------------------------------------- os vigias
+
+  /** O que o canal de avisos de mentira recebeu. */
+  async avisosDoTime(): Promise<{ quem: string; texto: string; em: string }[]> {
+    const r = await fetch(`http://127.0.0.1:${PORTAS.falso}/avisos`, { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`o canal de avisos respondeu ${r.status}`);
+    return ((await r.json()) as { avisos: { quem: string; texto: string; em: string }[] }).avisos;
+  }
+  /** Para ou religa os relógios de um servidor da prova. Parados, o vigia só anda se a tarefa agendada do banco o acordar. */
+  async pararRelogios(papel: Papel, parados: boolean): Promise<void> {
+    const status = papel === "hub" ? (await this.time("/__teste/relogios", { parados })).status : (await this.local(papel, "/__teste/relogios", { parados })).status;
+    if (status !== 200) throw new Error(`não consegui mudar os relógios de ${papel} (${status})`);
+  }
+  private readonly cofrePronto = new Set<Papel>();
+  /** Agenda o vigia com o MESMO arquivo que se usa no ar. O endereço é o servidor da prova, visto de dentro do contêiner. */
+  agendarVigia(papel: Papel): void {
+    if (!this.cofrePronto.has(papel)) {
+      this.sql(papel, `select vault.create_secret(${Mundo.lit(`http://${HOST_INTERNO}:${PORTAS[papel].web}/vigia`)}, 'vigia_url'); select vault.create_secret(${Mundo.lit(this.seg.vigia)}, 'vigia_segredo')`);
+      this.cofrePronto.add(papel);
+    }
+    this.sql(papel, readFileSync(join(RAIZ, "agendar", "vigia.sql"), "utf8"));
+  }
+  desagendarVigia = (papel: Papel) => this.sql(papel, "do $$ begin if to_regclass('cron.job') is not null then perform cron.unschedule(jobid) from cron.job where jobname like 'hub-vigia%'; end if; end $$");
+  voltasDoVigia = (papel: Papel) => Number(this.sql(papel, "select voltas from public.hub_vigia")[0]![0]);
+  /** Bate na porta do vigia, como a tarefa agendada faz. */
+  async acordarVigia(papel: Papel): Promise<{ status: number; trabalhou: boolean }> {
+    const r = await fetch(`${urlWeb(papel)}/vigia`, { method: "POST", headers: { authorization: `Bearer ${this.seg.vigia}` }, body: "{}", signal: AbortSignal.timeout(60_000) });
+    return { status: r.status, trabalhou: ((await r.json()) as { trabalhou?: boolean }).trabalhou === true };
   }
 
   // --------------------------------------------------------------------------------------------- Hub fora

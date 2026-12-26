@@ -59,6 +59,22 @@ begin
   end loop;
 end $$;
 
+-- O vigia: a tarefa agendada (se houver) e o que ele guardava. "if exists": a instalação dele é uma migração à parte.
+-- O vigia do Hub e o de fora vão avisar que este parou: tire o sistema deles também.
+do $$
+begin
+  if to_regclass('cron.job') is not null then
+    execute 'select cron.unschedule(jobid) from cron.job where jobname in (''hub-vigia'', ''hub-vigia-historico'')';
+  end if;
+end $$;
+drop table if exists public.hub_vigia, public.hub_vigia_problema, public.hub_queda;
+drop function if exists
+  public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
+  public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean), public.vigia_exigir_chave(text), public.vigia_dia(),
+  public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
+  public.vigia_de_fora_dia(text, boolean), public.vigia_nova_chave(), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(),
+  public.queda_acertou(uuid, uuid), public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir();
+
 -- Os ganchos ficam neutros.
 create or replace function public.gancho_token(event jsonb) returns jsonb
 language sql immutable as $$ select jsonb_build_object('claims', event -> 'claims') $$;

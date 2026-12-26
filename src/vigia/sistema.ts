@@ -1,0 +1,356 @@
+// O que um sistema faz sozinho: trazer do Hub o estado de cada pessoa, conferir as proteções do próprio banco, ligar e
+// desligar a reserva. O servidor das páginas usa as mesmas funções quando chega um aviso ou alguém navega.
+// Sem nada do Node nem pacote: a função agendada do Supabase (Deno) carrega este arquivo.
+//
+// Regra de gravação: o servidor NÃO lê o estado para decidir e depois grava por cima. Quem decide é o banco,
+// numa transação só (gravar_estado_do_hub, retirar_local, liberar_retirada_local, queda_falhou, queda_acabou). Erro de
+// leitura ou de gravação interrompe e é devolvido; nunca vira "pode gravar".
+import type { Sistema } from "../config.ts";
+import { Auth, Dados } from "../lib/supabase.ts";
+import { Medidas, SEM_SINAL_S, minutos, relatar, type Destino } from "./aviso.ts";
+
+export interface ConfigDoVigiaDoSistema {
+  sistema: Sistema;
+  api: string;
+  servico: string;
+  hubApi: string;
+  hubAnon: string;
+  /** Chave com que este sistema se apresenta ao Hub. */
+  chaveSistema: string;
+  aviso?: Destino;
+  /** Só no teste: o caminho até o Hub está cortado? */
+  cortado?: () => boolean;
+  /** Uma identidade errada saiu de uma conta. */
+  aoDesfazer?: (d: { conta: string; hub_sub: string }) => void;
+}
+
+export interface EstadoNoHub {
+  existe: boolean;
+  ativo: boolean;
+  papel?: string | null;
+  nivel?: string | null;
+  conta_ref?: string | null;
+  estado_da_ligacao?: string | null;
+  /** Número da ligação no Hub; cresce a cada mudança lá. */
+  versao?: number | null;
+  /** Número da senha que vale no Hub agora. Nulo: a pessoa ainda não escolheu a dela lá. */
+  senha_versao?: number | null;
+  nick?: string | null;
+  email_interno?: string | null;
+}
+
+/** O que a sincronização devolve. `erro` = algo não foi gravado: quem chamou não pode tratar como sucesso. */
+export interface Sincronia {
+  hubRespondeu: boolean;
+  resultado?: string;
+  erro?: string;
+  /** O erro não se resolve tentando de novo igual: a conta está com outra pessoa e o Hub não provou a troca. */
+  conflito?: boolean;
+  /** Foi gravado, mas o time precisa fazer algo: o Hub mostra esta frase para ele. */
+  atencao?: string;
+}
+
+/** O que o Hub mostra ao time quando retira quem ainda usa só o login de sempre: a retirada lá não vale aqui. */
+export const ATENCAO_NAO_VIROU = "ainda não virou; retire também no próprio sistema";
+/** E quando a conta já estava bloqueada lá (saiu do grupo, ou o time a tinha retirado): definir uma senha não a devolve. */
+export const ATENCAO_BLOQUEADA = "já estava bloqueada no próprio sistema; para voltar a entrar, o time precisa liberar de novo lá";
+
+/** Quem não virou usa o login de sempre e não depende do Hub para nada. */
+export const naoVirou = (situacao: string) => situacao === "nao_liberado" || situacao === "liberado";
+
+const motivoDe = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
+  const admin = new Auth(cfg.api, cfg.servico);
+  const banco = new Dados(cfg.api, cfg.servico);
+  const hub = new Dados(cfg.hubApi, cfg.hubAnon);
+  const chave = { p_sistema: cfg.sistema, p_chave: cfg.chaveSistema };
+  const cortado = cfg.cortado ?? (() => false);
+  const S = cfg.sistema.toUpperCase();
+
+  // ------------------------------------------------------------------------------------------ fala com o Hub
+
+  /** null = o Hub não respondeu (fora do ar, caminho cortado ou resposta inválida). */
+  async function estadoNoHub(sub: string): Promise<EstadoNoHub | null> {
+    if (cortado()) return null;
+    try {
+      const r = await hub.rpc<EstadoNoHub>("estado_da_pessoa", { ...chave, p_sub: sub }, 4000);
+      return r.ok && r.corpo && typeof r.corpo.ativo === "boolean" ? r.corpo : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Diz ao Hub qual senha vale na conta desta pessoa (null = nenhuma, ou uma vencida). Se não é a de agora, ele a manda. */
+  async function dizerSenha(sub: string, versao: number | null): Promise<void> {
+    if (cortado()) return;
+    try {
+      await hub.rpc<boolean>("dizer_senha", { ...chave, p_sub: sub, p_versao: versao }, 4000);
+    } catch {
+      /* o Hub sumiu: o vigia pergunta de novo, e o próprio Hub tem o envio na fila */
+    }
+  }
+  /**
+   * O Hub contou o número da senha que vale lá. Se a da conta ficou para trás, o banco para de aceitá-la na reserva e
+   * encerra as sessões (menos `sessao`, a que acabou de nascer), e o sistema pede a nova. Se quem ficou para trás foi o
+   * Hub, o banco anota, e o vigia avisa o time.
+   */
+  async function conferirSenha(userId: string, sub: string, e: EstadoNoHub, sessao: string | null = null): Promise<void> {
+    if (e.senha_versao === undefined) return;
+    const r = await banco.rpc<boolean>("senha_anunciada", { p_user: userId, p_sub: sub, p_versao: e.senha_versao, p_sessao: sessao });
+    if (!r.ok) console.error(`[sistema ${cfg.sistema}] não consegui conferir a senha da conta ${userId} (${r.status})`);
+    else if (r.corpo === false) await dizerSenha(sub, null);
+  }
+
+  /**
+   * Em que ponto da convivência a conta está. "sem_resposta" = o banco não soube dizer (a função falhou ou não
+   * existe): a página não barra ninguém por isso e deixa a leitura com o banco, que decide pela trava.
+   */
+  async function situacaoDe(userId: string): Promise<string> {
+    try {
+      const r = await banco.rpc<string>("situacao_da_conta", { p_user: userId });
+      return r.ok ? String(r.corpo) : "sem_resposta";
+    } catch {
+      return "sem_resposta";
+    }
+  }
+
+  /**
+   * Faxina: manda o banco tirar toda identidade do Hub que não é a que o time confirmou para a conta.
+   * É o que devolve a conta ao dono quando uma identidade errada nasceu por fora da página. Cada identidade
+   * que sai leva junto, no banco, os códigos de entrada pendentes da conta e uma suspensão da entrada pelo
+   * Hub nela (um código guardado não pode valer depois). Falha não derruba nada; fica registrada e a
+   * próxima volta tenta de novo.
+   * A mesma chamada confere os gatilhos de proteção e registra a volta deles. `protecoes` nulo = não deu para ver.
+   */
+  async function faxina(): Promise<{ rodou: boolean; protecoes: string | null }> {
+    try {
+      const r = await banco.rpc<{ ok: boolean; removidas?: { conta: string; hub_sub: string }[]; erro?: string; protecoes?: string }>("limpar_identidades_estranhas", {});
+      const protecoes = (r.ok && r.corpo?.protecoes) || null;
+      if (!r.ok || !r.corpo || r.corpo.ok !== true) {
+        console.error(`[sistema ${cfg.sistema}] faxina das identidades não rodou (${r.status}${r.corpo?.erro ? `: ${r.corpo.erro}` : ""})`);
+        return { rodou: false, protecoes };
+      }
+      for (const d of r.corpo.removidas ?? []) {
+        cfg.aoDesfazer?.(d);
+        console.error(`[sistema ${cfg.sistema}] identidade do Hub fora do previsto removida da conta ${d.conta}`);
+      }
+      return { rodou: true, protecoes };
+    } catch (e) {
+      console.error(`[sistema ${cfg.sistema}] faxina das identidades falhou: ${motivoDe(e)}`);
+      return { rodou: false, protecoes: null };
+    }
+  }
+
+  /**
+   * Traz do Hub o estado de uma pessoa e manda o banco gravar. É o que o aviso e a consulta fazem.
+   * Cria a conta quando o time marcou "a_criar". A retirada local é respeitada pelo banco.
+   */
+  async function sincronizar(sub: string, origem: "aviso" | "consulta"): Promise<Sincronia> {
+    const e = await estadoNoHub(sub);
+    if (!e) return { hubRespondeu: false };
+    let userId = e.conta_ref ?? null;
+
+    if (!userId && e.ativo && e.estado_da_ligacao === "a_criar" && e.email_interno && e.nick) {
+      // hub_criou: a prova, para o banco, de que foi este servidor que acabou de criar a conta. O Auth sorteia uma
+      // senha para ela, então "sem senha" não serviria.
+      const novo = await admin.criarUsuario({ email: e.email_interno, email_confirm: true, app_metadata: { hub_criou: true } });
+      // Só uma recusa do Auth quer dizer "já existe". Falha dele não é resposta: o aviso volta para a fila do Hub.
+      if (novo.status >= 500 || novo.status === 429) return { hubRespondeu: true, erro: `a conta nova não foi criada (${novo.status})` };
+      if (!novo.ok || !novo.corpo.id) return { hubRespondeu: true, resultado: "conta não criada (o endereço já existe neste sistema)" };
+      const perfil = await banco.inserir("perfis", { id: novo.corpo.id, nick: e.nick });
+      // Conta sem login de sempre: nasce virada, com todas as proteções.
+      const registrou = perfil.ok ? await banco.rpc<boolean>("registrar_conta_do_hub", { p_user: novo.corpo.id }) : null;
+      const avisou = registrou?.ok && registrou.corpo === true ? await hub.rpc<boolean>("avisar_ligacao", { ...chave, p_sub: sub, p_conta_ref: novo.corpo.id, p_entrou: false }) : null;
+      if (!avisou?.ok || avisou.corpo !== true) {
+        await admin.apagarUsuario(novo.corpo.id);
+        return { hubRespondeu: true, erro: "a conta nova não foi confirmada no Hub; desfeita" };
+      }
+      userId = novo.corpo.id;
+    }
+
+    if (!userId) {
+      // Sem conta prevista aqui (ligação apagada, ou acesso dado antes da ligação): limpa o que o hub_sub tinha.
+      const l = await banco.rpc<number>("limpar_hub_sub", { p_sub: sub });
+      if (!l.ok) return { hubRespondeu: true, erro: `limpeza não gravada (${l.status})` };
+      return { hubRespondeu: true, resultado: "sem conta prevista neste sistema", ...(await atencaoDaPessoa(sub)) };
+    }
+
+    const g = await banco.rpc<string>("gravar_estado_do_hub", {
+      p_user: userId,
+      p_sub: sub,
+      p_ativo: e.ativo,
+      p_papel: e.papel ?? null,
+      p_nivel: e.nivel ?? null,
+      p_origem: origem,
+      p_confirmada: e.estado_da_ligacao === "confirmada",
+      p_versao: e.versao ?? null,
+    });
+    if (!g.ok || typeof g.corpo !== "string") return { hubRespondeu: true, erro: `estado não gravado (${g.status})` };
+    if (g.corpo === "outra_pessoa") {
+      // O time deu a conta a esta pessoa e recusou antes de o aviso chegar: o próprio Hub diz que a ligação
+      // não vale. Não há troca a fazer, e tentar de novo daria sempre o mesmo. Tira o que ela tivesse neste
+      // sistema e o aviso conta como entregue.
+      if (e.estado_da_ligacao !== "confirmada") {
+        const l = await banco.rpc<number>("limpar_hub_sub", { p_sub: sub });
+        if (!l.ok) return { hubRespondeu: true, erro: `limpeza não gravada (${l.status})` };
+        return { hubRespondeu: true, resultado: "a ligação não está confirmada no Hub e a conta é de outra pessoa: nada a gravar nela", ...(await atencaoDaPessoa(sub)) };
+      }
+      // Confirmada, mas não mais nova que a que o sistema tem. Não é "entregue": aparece para o time. O Hub
+      // tenta mais algumas vezes, com espera crescente, e desiste (src/vigia/hub.ts).
+      return { hubRespondeu: true, conflito: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
+    }
+    if (g.corpo === "gravado") await conferirSenha(userId, sub, e);
+    return { hubRespondeu: true, resultado: g.corpo, ...(e.ativo ? {} : await atencaoDaConta(userId)) };
+  }
+
+  /** O Hub retirou a pessoa: sobra algo que só o time pode fazer neste sistema? */
+  async function atencaoDaConta(userId: string): Promise<{ atencao?: string }> {
+    const situacao = await situacaoDe(userId);
+    return naoVirou(situacao) ? { atencao: ATENCAO_NAO_VIROU } : situacao === "bloqueada" ? { atencao: ATENCAO_BLOQUEADA } : {};
+  }
+  /** O mesmo, quando o Hub já não diz qual é a conta (a ligação foi apagada lá). */
+  async function atencaoDaPessoa(sub: string): Promise<{ atencao?: string }> {
+    const r = await banco.rpc<string | null>("conta_da_pessoa", { p_sub: sub });
+    return r.ok && typeof r.corpo === "string" ? atencaoDaConta(r.corpo) : {};
+  }
+
+  // ------------------------------------------------------------------------------------------------- a volta
+
+  /** Repõe o bloqueio na conta do Auth de quem está retirado, se faltar. Devolve quantas ficaram sem, ou null se não viu. */
+  async function conferirBloqueios(): Promise<number | null> {
+    try {
+      const r = await banco.rpc<{ sem_bloqueio_no_auth?: string[] }>("conferir_bloqueios", {});
+      if (!r.ok || !r.corpo) return null;
+      const sem = r.corpo.sem_bloqueio_no_auth ?? [];
+      if (sem.length > 0) console.error(`[sistema ${cfg.sistema}] retiradas sem o bloqueio na conta do Auth: ${sem.join(", ")}`);
+      return sem.length;
+    } catch {
+      return null;
+    }
+  }
+
+  /** O Hub responde? Conta a ele a idade do último sinal daqui e ouve a do vigia dele. null = não respondeu. */
+  async function falarComOHub(): Promise<{ idadeDoVigiaDoHub: number | null; minhaIdade: number | null } | null> {
+    if (cortado()) return null;
+    try {
+      const minha = await banco.rpc<number | null>("vigia_idade_s", {});
+      const r = await hub.rpc<{ vigia_do_hub_idade_s?: number | null } | null>("sinal_do_vigia", { ...chave, p_idade_s: minha.ok ? minha.corpo : null }, 4000);
+      return r.ok && r.corpo && typeof r.corpo === "object" && "vigia_do_hub_idade_s" in r.corpo ? { idadeDoVigiaDoHub: r.corpo.vigia_do_hub_idade_s ?? null, minhaIdade: minha.ok ? minha.corpo : null } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * O Hub voltou de uma queda. Primeiro acerta o estado de todos com ele; só depois desliga a reserva automática.
+   * A retirada local não corre risco aqui: quem grava é o banco, que a respeita. Falso = não terminou (o Hub sumiu de novo,
+   * o tempo acabou ou a leitura falhou): a reserva continua, e a próxima volta segue de onde esta parou.
+   */
+  async function encerrarQueda(vez: string, fim: number): Promise<boolean> {
+    for (;;) {
+      const lote = await banco.rpc<{ user_id: string; hub_sub: string }[]>("queda_proximas", {});
+      if (!lote.ok || !Array.isArray(lote.corpo)) return false;
+      if (lote.corpo.length === 0) break;
+      for (const l of lote.corpo) {
+        if (Date.now() > fim) return false;
+        const s = await sincronizar(l.hub_sub, "consulta");
+        if (!s.hubRespondeu) return false;
+        if (s.erro) console.error(`[sistema ${cfg.sistema}] ao voltar do Hub: ${s.erro}`);
+        const a = await banco.rpc<boolean>("queda_acertou", { p_vez: vez, p_user: l.user_id });
+        if (!a.ok || a.corpo !== true) return false;
+      }
+    }
+    const f = await banco.rpc<boolean>("queda_acabou", { p_vez: vez });
+    return f.ok && f.corpo === true;
+  }
+
+  /**
+   * Pergunta ao Hub por quem não chega à página para que a página pergunte: quem ele retirou (e pode ter devolvido
+   * num aviso que se perdeu) e quem o time liberou com um aviso guardado. Quem diz a lista é o banco.
+   */
+  async function conferirQuemEstaFora(fim: number): Promise<void> {
+    const r = await banco.rpc<string[]>("pessoas_a_conferir", {});
+    if (!r.ok || !Array.isArray(r.corpo)) return;
+    for (const sub of r.corpo) if (Date.now() > fim || !(await sincronizar(sub, "consulta")).hubRespondeu) return;
+  }
+
+  /**
+   * Uma volta do vigia do sistema. Lança se nem conseguiu falar com o próprio banco. `trabalhou: false` = outra volta
+   * estava em curso, e esta não fez nada. Um passo que falha não impede os outros; ele vira um aviso ao time.
+   */
+  async function vigiar(duracaoMs = 20_000): Promise<{ trabalhou: boolean; terminou?: boolean; hub?: boolean; mandados?: number; faltam?: number }> {
+    const vez = crypto.randomUUID();
+    const c = await banco.rpc<boolean>("vigia_comecar", { p_vez: vez });
+    if (!c.ok) throw new Error(`o banco do sistema ${S} não respondeu ao vigia (${c.status})`);
+    if (c.corpo !== true) return { trabalhou: false };
+    const fim = Date.now() + duracaoMs;
+    const m = new Medidas();
+    const falhou: string[] = [];
+
+    // 1. O que não depende do Hub estar no ar.
+    const f = await faxina();
+    if (!f.rodou) falhou.push("a limpeza das identidades");
+    if (f.protecoes === null) falhou.push("as proteções");
+    else {
+      m.mediu("protecoes");
+      if (f.protecoes === "caida") m.ha("protecoes", `Uma proteção do banco do sistema ${S} caiu. A entrada pelo Hub está fechada nele; quem já está dentro continua. Confira quem mexeu no banco.`);
+      else if (f.protecoes !== "de_pe") m.ha("protecoes", `As proteções do banco do sistema ${S} foram mexidas e voltaram. A entrada pelo Hub reabre sozinha em uns 6 minutos. Se ninguém do time mexeu, investigue.`);
+    }
+    const sem = await conferirBloqueios();
+    if (sem === null) falhou.push("os bloqueios de quem foi retirado");
+    else {
+      m.mediu("sem_bloqueio");
+      if (sem > 0) m.ha("sem_bloqueio", `No sistema ${S}, ${sem} ${sem === 1 ? "pessoa retirada está" : "pessoas retiradas estão"} sem o bloqueio na conta do Auth. O acesso segue barrado pelo gancho, mas não sobreviveria se ele fosse desligado.`);
+    }
+    const l = await banco.rpc<number | null>("vigia_limpeza", {}).catch(() => null);
+    if (!l?.ok || l.corpo === -1) console.error(`[sistema ${cfg.sistema}] limpeza das sessões antigas não rodou (${l?.status ?? "sem resposta"})`);
+
+    // 2. O Hub.
+    const h = await falarComOHub();
+    try {
+      if (h) {
+        const idade = h.idadeDoVigiaDoHub;
+        // Quem acaba de acordar de uma parada não julga o outro: ele pode estar acordando também. Na próxima volta, sim.
+        const euParei = h.minhaIdade === null || h.minhaIdade > SEM_SINAL_S;
+        if (!euParei) m.mediu("vigia_hub");
+        if (!euParei && (idade === null || idade > SEM_SINAL_S)) m.ha("vigia_hub", `O vigia do Hub ${idade === null ? "nunca deu sinal" : `está há ${minutos(idade)} sem dar sinal`} ao sistema ${S}. Acesso novo e senha nova que não chegaram de primeira ficam parados até ele voltar.`);
+        const q = await banco.rpc<boolean>("queda_aberta", {});
+        if (q.ok && (q.corpo !== true || (await encerrarQueda(vez, fim)))) {
+          m.mediu("hub_fora", "sem_reserva");
+          await conferirQuemEstaFora(fim);
+        }
+      } else {
+        const q = await banco.rpc<{ fora: boolean; reserva_ligada: boolean } | null>("queda_falhou", { p_vez: vez });
+        if (!q.ok) falhou.push("a contagem de falhas do Hub");
+        if (q.ok && q.corpo?.fora) {
+          m.ha("hub_fora", `O Hub não responde ao sistema ${S}. ${q.corpo.reserva_ligada ? "A reserva está ligada: quem já entra pelo Hub usa a senha dele direto no sistema." : "A reserva NÃO está ligada."} Retirada de acesso, agora, só no próprio sistema.`);
+          m.mediu("sem_reserva");
+          if (!q.corpo.reserva_ligada) m.ha("sem_reserva", `O Hub continua fora e a reserva do sistema ${S} não está ligada (venceu, ou alguém a desligou): quem entra pelo Hub está sem acesso. Só o time liga de novo.`);
+        }
+      }
+    } catch (e) {
+      falhou.push("a conversa com o Hub");
+      console.error(`[sistema ${cfg.sistema}] a parte do Hub parou: ${motivoDe(e)}`);
+    }
+
+    // 3. O que só se vê neste banco.
+    const md = await banco.rpc<{ grupo: string; quantos: number }[]>("vigia_medir", {}).catch(() => null);
+    if (!md?.ok || !Array.isArray(md.corpo)) falhou.push("as senhas");
+    else {
+      m.mediu("hub_atras");
+      for (const x of md.corpo) if (x.grupo === "hub_atras") m.ha("hub_atras", `O sistema ${S} tem, de ${x.quantos} ${x.quantos === 1 ? "pessoa" : "pessoas"}, uma senha mais nova que a do Hub. O Hub foi restaurado de uma cópia? ${x.quantos === 1 ? "Peça a ela" : "Peça a elas"} para trocar a senha no Hub.`);
+    }
+
+    m.mediu("conferencia");
+    if (falhou.length > 0) m.ha("conferencia", `O vigia do sistema ${S} roda, mas não conseguiu conferir: ${falhou.join(", ")}. Veja o registro dele.`);
+
+    const minha = await banco.rpc<boolean>("vigia_continua", { p_vez: vez });
+    if (minha.corpo !== true) return { trabalhou: true, terminou: false, hub: h !== null };
+    const aviso = await relatar(banco, cfg.aviso ?? null, `vigia do sistema ${S}`, m);
+    const t = await banco.rpc<boolean>("vigia_terminar", { p_vez: vez });
+    return { trabalhou: true, terminou: t.ok && t.corpo === true, hub: h !== null, ...aviso };
+  }
+
+  return { estadoNoHub, dizerSenha, conferirSenha, situacaoDe, faxina, sincronizar, vigiar };
+}

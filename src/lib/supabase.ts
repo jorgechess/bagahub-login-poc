@@ -19,6 +19,15 @@ async function chamar<T>(url: string, init: RequestInit, tempoMs = 8000): Promis
   return { ok: r.ok, status: r.status, corpo: corpo as T };
 }
 
+/**
+ * As chaves novas do Supabase (sb_...) não são tokens: vão só em apikey, que é como o projeto hospedado as aceitou. As
+ * antigas vão nos dois. O token da pessoa, quando há, vai sempre em authorization.
+ */
+function cabecalhos(chave: string, bearer?: string): Record<string, string> {
+  const quem = bearer ?? (chave.startsWith("sb_") ? undefined : chave);
+  return { apikey: chave, "content-type": "application/json", ...(quem ? { authorization: `Bearer ${quem}` } : {}) };
+}
+
 export interface Tokens {
   access_token: string;
   refresh_token: string;
@@ -51,9 +60,7 @@ export class Auth {
     private readonly chave: string,
   ) {}
 
-  private cab(bearer?: string): Record<string, string> {
-    return { apikey: this.chave, authorization: `Bearer ${bearer ?? this.chave}`, "content-type": "application/json" };
-  }
+  private cab = (bearer?: string) => cabecalhos(this.chave, bearer);
   private post<T>(caminho: string, corpo: unknown, bearer?: string) {
     return chamar<T>(`${this.base}/auth/v1${caminho}`, { method: "POST", headers: this.cab(bearer), body: JSON.stringify(corpo) });
   }
@@ -127,7 +134,7 @@ export class Dados {
   ) {}
 
   private cab(extra: Record<string, string> = {}): Record<string, string> {
-    return { apikey: this.chave, authorization: `Bearer ${this.bearer ?? this.chave}`, "content-type": "application/json", ...extra };
+    return { ...cabecalhos(this.chave, this.bearer), ...extra };
   }
 
   ler<T = Record<string, unknown>>(tabela: string, consulta = "select=*") {

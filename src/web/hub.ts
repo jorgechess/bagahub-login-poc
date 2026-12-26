@@ -3,7 +3,12 @@ import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
 import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
 import { randomBytes } from "node:crypto";
 import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
+import type { Destino } from "../vigia/aviso.ts";
+import { criarVigiaDoHub } from "../vigia/hub.ts";
+import { atender } from "../vigia/pedido.ts";
 import { criarApp, html, json, redirecionar, texto, type App, type Ctx } from "./mini.ts";
+
+export { depoisDaTentativa } from "../vigia/hub.ts";
 
 export interface ConfigHub {
   api: string;
@@ -13,6 +18,10 @@ export interface ConfigHub {
   /** Segredo que o Hub apresenta a cada sistema (checagem de colisão e avisos). */
   hubParaSistema: Record<Sistema, string>;
   webDoSistema: Record<Sistema, string>;
+  /** Para onde vão os avisos ao time. */
+  aviso?: Destino;
+  /** O segredo com que a tarefa agendada acorda o vigia por aqui (POST /vigia). Sem ele, a rota recusa tudo. */
+  segredoDoVigia?: string;
   /** Liga os atalhos de teste (/__teste/...). Nunca em produção. */
   modoTeste: boolean;
 }
@@ -31,8 +40,6 @@ const PAPEIS_NO_SISTEMA = ["jogador", "coach", "admin"];
 /** Quantas vezes errar a senha atual, ou o código do celular, antes de a sessão acabar. */
 const ERROS_ATE_SAIR = 5;
 
-/** O que o sistema pode responder ao receber a senha. Fora desta lista, a resposta não vale. */
-const SITUACOES_DA_SENHA = ["valendo", "confirmada", "antiga", "sem_conta", "outra_pessoa", "nao_liberado", "bloqueada", "entrada_social", "senha_antiga"];
 /** O que dizer a quem está entrando quando o sistema não aceitou a senha dele. Nestes casos nada mudou no sistema. */
 const PORQUE_NAO_ENTRA: Record<string, string> = {
   nao_liberado: "Este sistema ainda não abriu a entrada pelo Hub para você. Use o login de sempre dele.",
@@ -56,28 +63,14 @@ const O_QUE_FALTA_NA_SENHA: Record<string, string> = {
   trocada_por_fora: "a senha do Hub foi mudada fora da página. Mande a pessoa trocar",
 };
 
-/** Quantas vezes insistir quando o sistema diz que a conta está com outra pessoa (409). */
-const TENTATIVAS_NO_CONFLITO = 5;
-
-/**
- * O que gravar no aviso depois de uma tentativa. Função pura. Falha faz esperar cada vez mais: 4, 8, 16...
- * segundos, até 1 minuto se o sistema não respondeu (a volta dele tem de ser percebida logo) e até 10 se
- * respondeu com erro. Conflito (409) não se resolve sozinho: depois de algumas vezes, desiste e fica à vista
- * do time. Os outros erros não desistem, mas a uma tentativa a cada 10 minutos não atrapalham ninguém.
- */
-export function depoisDaTentativa(status: number, erro: string | null, tentativas: number, agora: Date): Record<string, unknown> {
-  if (erro === null) return { entregue_em: agora.toISOString(), tentativas, ultimo_erro: null };
-  if (status === 409 && tentativas >= TENTATIVAS_NO_CONFLITO) return { tentativas, ultimo_erro: erro, desistiu_em: agora.toISOString() };
-  const esperaS = Math.min(status === 0 ? 60 : 600, 2 * 2 ** Math.min(tentativas, 20));
-  return { tentativas, ultimo_erro: erro, proxima_em: new Date(agora.getTime() + esperaS * 1000).toISOString() };
-}
-
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   const app = criarApp("sid_hub", cfg.web.startsWith("https://"));
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
   const caminhoCortado: Record<Sistema, boolean> = { a: false, b: false };
+  /** A entrega de avisos e senhas mora em src/vigia/hub.ts: a tarefa agendada usa a mesma, sem este servidor. */
+  const { entregarSenha, entregarAvisos, vigiar } = criarVigiaDoHub({ api: cfg.api, servico: cfg.servico, hubParaSistema: cfg.hubParaSistema, webDoSistema: cfg.webDoSistema, aviso: cfg.aviso, cortado: (s) => caminhoCortado[s] });
 
   async function pessoaDaSessao(c: Ctx): Promise<Pessoa | null> {
     const acesso = c.sessao.tokens?.access_token;
@@ -608,41 +601,6 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // ------------------------------------------------------------------------------------- entrega de avisos
 
-  interface Entrega {
-    /** 0 = o sistema não respondeu. */
-    status: number;
-    /** O que o sistema disse, da lista fechada. Sem ela, a senha não está entregue. */
-    situacao?: string;
-    /** Não há o que mandar: a pessoa ainda não escolheu senha, ou não tem acesso e conta confirmada lá. */
-    nada?: boolean;
-  }
-  /**
-   * Manda a um sistema a senha que vale AGORA, só embaralhada, pelo mesmo canal dos avisos. Pode repetir à vontade: o
-   * sistema decide pelo número dela. Não registra nem devolve a senha em lugar nenhum.
-   */
-  async function entregarSenha(s: Sistema, pessoaId: string): Promise<Entrega> {
-    try {
-      const p = await banco.rpc<{ senha?: string; versao?: number } | null>("senha_para_o_sistema", { p_pessoa: pessoaId, p_sistema: s });
-      if (!p.ok) return { status: p.status };
-      if (!ehEmbaralhado(p.corpo?.senha)) return { status: 200, nada: true };
-      if (caminhoCortado[s]) return { status: 0 };
-      const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/senha`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
-        body: JSON.stringify({ hub_sub: pessoaId, senha: p.corpo!.senha, versao: p.corpo!.versao }),
-        redirect: "error", // o embaralhado só vai para o endereço configurado
-        signal: AbortSignal.timeout(5000),
-      });
-      const situacao = r.ok ? ((await r.json().catch(() => null)) as { situacao?: unknown } | null)?.situacao : undefined;
-      if (typeof situacao !== "string" || !SITUACOES_DA_SENHA.includes(situacao)) return { status: r.ok ? 502 : r.status };
-      // Falso = ela trocou de novo enquanto esta ia: o aviso continua na fila, e leva a nova.
-      await banco.rpc("anotar_senha", { p_pessoa: pessoaId, p_sistema: s, p_versao: p.corpo!.versao, p_situacao: situacao });
-      return { status: r.status, situacao };
-    } catch {
-      return { status: 0 };
-    }
-  }
-
   /** Antes de a pessoa seguir para o sistema: a senha dela precisa estar lá. Devolve o motivo de não seguir, ou null. */
   async function senhaAntesDeEntrar(s: Sistema, pessoaId: string): Promise<string | null> {
     const e = await entregarSenha(s, pessoaId);
@@ -654,65 +612,27 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     return Array.isArray(antes) && antes[0]?.situacao === "valendo" ? null : PORQUE_NAO_ENTRA.sem_resposta!;
   }
 
-  // Cada sistema tem a sua fila, de 50 em 50, na ordem de "quando tentar". Um sistema fora do ar não segura os
-  // avisos do outro, e um aviso que falha sempre vai para trás em vez de ocupar um dos 50 lugares.
-  // Aviso é só um toque ("olhe esta pessoa"): o sistema lê o Hub na hora, então a ordem de entrega não importa
-  // e toda mudança nova no Hub gera um aviso novo. É isso que torna seguro desistir de um que não dá certo.
-  async function entregarDoSistema(s: Sistema): Promise<void> {
-    const fila = await banco.ler<{ id: number; pessoa_id: string; tipo: string; tentativas: number }>(
-      "fila_avisos",
-      `select=id,pessoa_id,tipo,tentativas&sistema_id=eq.${s}&entregue_em=is.null&desistiu_em=is.null&proxima_em=lte.${encodeURIComponent(new Date().toISOString())}&order=proxima_em,id&limit=50`,
-    );
-    if (!fila.ok) return;
-    for (const aviso of fila.corpo) {
-      if (aviso.tipo === "senha") {
-        // Entregue, quem dá baixa é o banco (anotar_senha), e só se ela ainda for a que vale.
-        const e = await entregarSenha(s, aviso.pessoa_id);
-        if (e.situacao) continue;
-        await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, depoisDaTentativa(e.status, e.nada ? null : e.status === 0 ? "o sistema não respondeu" : `o sistema respondeu ${e.status}`, aviso.tentativas + 1, new Date()));
-        if (e.status === 0) return;
-        continue;
-      }
-      let erro: string | null = null;
-      let atencao: string | null = null;
-      let status = 0; // 0 = o sistema não respondeu
-      try {
-        if (caminhoCortado[s]) throw new Error("caminho cortado (teste)");
-        const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/aviso`, {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
-          body: JSON.stringify({ hub_sub: aviso.pessoa_id, tipo: aviso.tipo }),
-          signal: AbortSignal.timeout(5000),
-        });
-        status = r.status;
-        if (!r.ok) erro = `o sistema respondeu ${r.status}`;
-        else atencao = ((await r.json().catch(() => null)) as { atencao?: string } | null)?.atencao ?? null;
-      } catch (e) {
-        erro = e instanceof Error ? e.message : String(e);
-      }
-      // Entregue, mas o sistema pediu a atenção do time: a frase fica no aviso, e a página a mostra.
-      const mudanca = depoisDaTentativa(status, erro, aviso.tentativas + 1, new Date());
-      await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, erro === null && atencao ? { ...mudanca, ultimo_erro: atencao.slice(0, 200) } : mudanca);
-      if (status === 0) return; // sem resposta: os outros avisos dele esperam a próxima volta
-    }
-  }
-
-  let entregando = false;
-  async function entregarAvisos(): Promise<void> {
-    if (entregando) return;
-    entregando = true;
-    try {
-      // O Hub pode estar parado durante o teste da reserva: a falha de um não derruba o outro nem a volta.
-      await Promise.allSettled([entregarDoSistema("a"), entregarDoSistema("b")]);
-    } finally {
-      entregando = false;
-    }
-  }
-  const relogio = setInterval(() => void entregarAvisos(), 2000);
+  // Este servidor só existe na prova. No ar não há servidor sempre ligado: quem acorda o vigia é a tarefa agendada do
+  // banco, na função do Supabase (hub/supabase/functions/vigia) ou nesta rota. Os relógios daqui fazem o papel dela.
+  app.post("/vigia", async (c) => {
+    const r = await atender(c.req.headers.authorization, cfg.segredoDoVigia, () => vigiar());
+    json(c.res, r.status, r.corpo);
+  });
+  let relogiosParados = false;
+  const relogios = [
+    setInterval(() => void (relogiosParados || entregarAvisos()), 2000),
+    setInterval(() => void (relogiosParados || vigiar().catch((e: unknown) => console.error("[hub] o vigia não terminou a volta:", e instanceof Error ? e.message : e))), 30_000),
+  ];
 
   // ------------------------------------------------------------------------------------------------ teste
 
   if (cfg.modoTeste) {
+    // Para ou religa os relógios deste servidor: sobra só a tarefa agendada do banco, se houver.
+    app.post("/__teste/relogios", async (c) => {
+      if (!(await exigirEquipe(c))) return;
+      relogiosParados = (await c.json()).parados === true;
+      json(c.res, 200, { parados: relogiosParados });
+    });
     // Corta ou religa a entrega de avisos a um sistema (teste 5 "só consulta" e teste 6f).
     app.post("/__teste/caminho", async (c) => {
       if (!(await exigirEquipe(c))) return;
@@ -732,5 +652,5 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     });
   }
 
-  return { ...app, parar: () => clearInterval(relogio) };
+  return { ...app, parar: () => relogios.forEach((r) => clearInterval(r)) };
 }

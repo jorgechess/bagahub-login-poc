@@ -14,7 +14,11 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `sistema-a/` | Supabase local de um sistema fictício de nick e senha |
 | `sistema-b/` | Supabase local de um sistema fictício de e-mail e senha |
 | `src/web/` | Um servidor pequeno com três papéis: as páginas do Hub (login, consentimento, time) e o servidor de cada sistema |
-| `src/falso/` | Provedor falso, no papel do Google e do Discord |
+| `src/vigia/` | O que anda sozinho: o vigia do Hub, o de cada sistema, o de fora, e o aviso ao time |
+| `hub/supabase/functions/`, `sistema-*/supabase/functions/` | O vigia como função do Supabase. **Ainda não publicada nem rodada** |
+| `api/`, `vercel.json` | O vigia de fora como rota agendada da Vercel. **Ainda não publicado nem rodado** |
+| `agendar/` | O SQL que agenda o vigia de dentro, e o passo a passo para ligar e desligar todos. Fora das migrações de propósito |
+| `src/falso/` | Provedor falso, no papel do Google e do Discord, e o canal de avisos de mentira |
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
 | `desinstalar/` | O roteiro para desligar tudo e tirar o Hub de um sistema, na ordem certa. Fora das migrações de propósito |
 | `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Essa ainda não rodou**: só foi ensaiada em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
@@ -71,7 +75,7 @@ npm run busca     # procura segredo e chave nos arquivos
 
 O modo `sem-gatilho` não é uma chave do sistema: nem a migração nem os servidores sabem que ele existe. Quem muda o banco é a própria prova (`src/prova/modo.ts`), por dentro do contêiner local, e ela se recusa fora do GitHub Actions ou num banco que não seja local.
 
-**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos novos devem somar de 1 a 3 minutos no modo padrão. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 45.
+**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos da convivência e da senha devem somar de 1 a 3 minutos no modo padrão, e os dos vigias, de 15 a 20, quase tudo espera de verdade. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 65.
 
 ## Como ler o resultado
 
@@ -95,7 +99,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.equipe.etapa; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
 | 4 | Quem não é cadastrado, ou não tem acesso, fica de fora, inclusive aprovando direto pela API? | 4a, 4b, 4f, 4g | 4c, 4d, 4e, 4h, 4i |
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
-| 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e |
+| 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e, 6.vigia.agenda, 6.vigia.dupla, 6.vigia.sistema, 6.vigia.hub, 6.vigia.protecao, 6.vigia.senha, 6.vigia.fora |
 
 **Últimas execuções** (Auth v2.200.0):
 
@@ -209,6 +213,44 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 
 **Nada disto rodou ainda contra o Supabase.** Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
 
+### Os vigias, e o aviso ao time
+
+O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendada em cada banco acorda o vigia dele a cada 30 segundos; ele trabalha e some. O que ele precisa lembrar mora no banco: a contagem de falhas, o último sinal, o que o time já sabe.
+
+- **O do Hub** (`src/vigia/hub.ts`) entrega avisos e senhas que não chegaram de primeira, e mede o que está errado.
+- **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos.
+- **O de fora** (`src/vigia/fora.ts`), feito para a Vercel, roda a cada minuto e só pergunta "os vigias deram sinal?". Tem uma chave que não abre mais nada. Não tem memória: guarda o que já disse nos bancos que vigia.
+- **Duas execuções ao mesmo tempo** são esperadas. Uma pega a vez, por 45 segundos renováveis; a outra sai sem fazer nada. Quem perdeu a vez no meio não consegue gravar.
+- **O sinal é o FIM de uma volta.** Vigia que começa e quebra conta como parado.
+- **O aviso** sai uma vez por problema, com um lembrete a cada 24 horas, e outro quando volta ao normal (depois de 1 minuto bom, para o que oscila não virar enxurrada). As frases são fixas, sem nome, nick, e-mail nem senha. O destino se troca por segredo do ambiente (`AVISO_TIPO`, `AVISO_URL`): um webhook do Discord ou um endereço que receba JSON. Sem destino, ou com ele fora do ar, o aviso espera.
+
+| O que parou | O que acontece | Quem avisa, e em quanto tempo |
+|---|---|---|
+| O vigia de um sistema, com o Hub no ar | Quem navega continua. A retirada vale em até 60 s na página e 4 minutos na leitura direta. Se as proteções caírem e voltarem, a entrada pelo Hub fica fechada | O do Hub, em até 3 minutos. O de fora também |
+| O vigia de um sistema, e o Hub também | A reserva não liga sozinha; quem está dentro para de ler em até 4 minutos, até o time ligá-la. A que já estava ligada fica até vencer, até o time desligar ou até o vigia voltar | O de fora, em até 3 minutos |
+| O vigia do Hub | O que falhou na primeira entrega não é reenviado: acesso novo não chega. A consulta do sistema cobre a retirada | Cada sistema, em até 3 minutos. O de fora também |
+| Os de dentro, todos | As linhas acima, juntas | O de fora, em até 3 minutos |
+| O de fora | Nada muda para ninguém | O dia sem o recado dele ("tudo certo", depois das 9 horas de Brasília) |
+| O Hub, com o vigia do sistema de pé | A reserva liga em cerca de 2 minutos | O do sistema, na mesma volta |
+
+Quem não virou para o Hub não é afetado por nenhuma dessas linhas.
+
+O time também é avisado de: proteção do banco caída, no sistema ou no Hub; aviso de acesso parado há mais de 3 minutos; senha nova há mais de 5 minutos sem chegar; sistema com senha mais nova que a do Hub (Hub restaurado de uma cópia); senha trocada por fora da página; reserva vencida com o Hub ainda fora; vigia que roda e não consegue conferir algo.
+
+Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória empurrando o relógio dos bancos. **Nem a tarefa agendada, nem as funções do Supabase, nem a rota da Vercel rodaram ainda nas plataformas delas.** O passo a passo para ligar e desligar está em `agendar/LEIA.md`.
+
+| Caso (modo com-gatilho) | O que faz | Controle |
+|---|---|---|
+| 6.vigia.agenda | Para os relógios dos servidores da prova e deixa só a tarefa agendada do banco | Sem a tarefa, ninguém trabalha por 35 segundos |
+| 6.vigia.dupla | Cinco execuções ao mesmo tempo, quatro vezes | Em pelo menos uma rodada, uma delas trabalha |
+| 6.vigia.sistema | Tira a tarefa de um sistema, espera o aviso, vê que não se repete, e religa | O sistema que não parou não aparece em aviso nenhum |
+| 6.vigia.hub | Tira a tarefa do Hub com uma retirada que falhou na primeira entrega | A pessoa lia antes; o aviso sai quando a tarefa volta |
+| 6.vigia.protecao | Desliga os gatilhos de um sistema | Não tem: o fechamento da entrada é medido no 3.fecha |
+| 6.vigia.senha | Corta o caminho e troca a senha (o teste envelhece o envio em 5 minutos) | A senha chega quando o caminho volta |
+| 6.vigia.fora | Tira as três tarefas e chama o vigia de fora, sem memória, a cada 30 segundos | Com todos vivos, ele não vê ninguém parado |
+
+**Nenhum deles rodou ainda contra o Supabase.** O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
+
 ### Casos da segunda leva
 
 | Caso | Modo | O que faz | Controle |
@@ -273,7 +315,7 @@ Quem prova o resto é a execução com os três Supabase.
 - Sessão aberta antes de a migração entrar não está registrada: não lê, não renova e não troca a senha. Ainda assim, numa instalação real, encerrá-las todas na virada: enquanto existem, falam com o Auth. E cadastrar o Hub como provedor só depois da migração.
 - O registro das sessões é limpo uma vez por hora: sai a que tem mais de um dia e o Auth já não tem. A que ainda existe no Auth fica, por mais velha que seja; quem nunca sai do sistema continua ocupando uma linha aqui e outra lá.
 - Se o Auth guardar as senhas cifradas (opção desligada por padrão), ele regrava a senha no login e a guarda recusaria. Conferir antes de ligar um sistema: o valor em `auth.users` começa por `$2`.
-- Com a proteção caída, o aviso vai só para o registro do servidor do sistema. Numa instalação real, avisar o time.
+- Se todos os avisos saem pelo mesmo canal e ele quebra, ninguém é avisado disso: o sinal é o dia sem o recado do vigia de fora. Se nenhum banco responde, o vigia de fora perde a memória do que já disse e pode repetir o aviso.
 - **Fila de avisos do Hub:** falha faz esperar cada vez mais (até 1 minuto se o sistema não respondeu, até 10 se respondeu com erro). Quando o sistema diz que a conta está com outra pessoa, o Hub desiste depois de 5 tentativas e mostra ao time. É seguro porque o aviso é só um toque, e toda mudança no Hub gera outro.
 - A tabela de controle `linha_de_base` não tem a trava, de propósito. Numa instalação real, toda tabela com dado precisa dela.
 - As telas e regras reais do Google e do Discord, carga, custo e entrega de e-mail de verdade não são testados.

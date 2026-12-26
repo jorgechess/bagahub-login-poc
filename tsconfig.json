@@ -10,5 +10,5 @@
     "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["src", "testes", "prova-hospedada"]
+  "include": ["src", "testes", "prova-hospedada", "api", "hub/supabase/functions", "sistema-a/supabase/functions", "sistema-b/supabase/functions"]
 }

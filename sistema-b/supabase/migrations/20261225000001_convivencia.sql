@@ -44,7 +44,9 @@ create table public.hub_senha (
   user_id  uuid primary key references auth.users (id) on delete cascade,
   hub_sub  uuid not null,
   versao   bigint,
-  esperada bigint not null
+  esperada bigint not null,
+  -- Desde quando o Hub diz valer uma mais velha que "esperada" (ou nenhuma). Só acontece se ele foi restaurado de uma cópia.
+  hub_atras_desde timestamptz
 );
 
 -- O time deste sistema: quem retira, libera e liga a reserva aqui. Entra com o login de sempre, para poder agir com o
@@ -742,7 +744,7 @@ language sql stable security definer set search_path = public as $$
     union all
     -- quem está com a senha vencida: a conversa com o Hub é o que a pede de novo
     select e.hub_sub, e.conferido_em from hub_estado e join hub_senha s on s.user_id = e.user_id and s.hub_sub = e.hub_sub
-      where e.ativo and s.versao is distinct from s.esperada
+      where e.ativo and (s.versao is distinct from s.esperada or s.hub_atras_desde is not null)
   ) q group by hub_sub order by min(em) limit 50;
 $$;
 
@@ -839,11 +841,17 @@ declare
   c hub_convivencia%rowtype;
   h hub_senha%rowtype;
 begin
-  if p_versao is null then return true; end if;   -- ninguém escolheu senha no Hub ainda
   select * into c from hub_convivencia where user_id = p_user for update;
   if c.estado is distinct from 'virou' or hub_sub_esperado(p_user) is distinct from p_sub then return true; end if;
   select * into h from hub_senha where user_id = p_user and hub_sub = p_sub for update;
-  if h.esperada >= p_versao then return h.versao is not distinct from h.esperada; end if;
+  if p_versao is null and h.esperada is null then return true; end if;   -- ninguém escolheu senha no Hub ainda
+  if h.esperada >= coalesce(p_versao, 0) then
+    -- O Hub diz uma mais velha que a que já conhecemos: anota desde quando, para o vigia avisar. Voltou ao certo: limpa.
+    if (h.hub_atras_desde is null) = (h.esperada > coalesce(p_versao, 0)) then
+      update hub_senha set hub_atras_desde = case when h.esperada > coalesce(p_versao, 0) then now() end where user_id = p_user;
+    end if;
+    return p_versao is null or h.versao is not distinct from h.esperada;
+  end if;
   insert into hub_senha (user_id, hub_sub, versao, esperada) values (p_user, p_sub, h.versao, p_versao)
     on conflict (user_id) do update set hub_sub = excluded.hub_sub, versao = excluded.versao, esperada = excluded.esperada;
   if not c.conta_do_hub then

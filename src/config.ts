@@ -66,13 +66,14 @@ export const MSG_S2_SENHA_VENCIDA = "A senha desta conta mudou no Hub";
 export const JANELA_CONSULTA_S = 60;
 export const JANELA_BANCO_S = 240;
 export const PRAZO_S = 300;
+/** O máximo de uma reserva. Quando a automática liga (3 falhas em 90 s) quem decide é o banco: queda_falhou. */
 export const RESERVA_HORAS = 12;
-export const RESERVA_FALHAS = 3;
-export const RESERVA_INTERVALO_S = 90;
 
 export interface Segredos {
   chaveSistema: Record<Sistema, string>;
   hubParaSistema: Record<Sistema, string>;
+  /** Com ele a tarefa agendada acorda o vigia. */
+  vigia: string;
   segredoGoogleFalso: string;
   senhaDono: string;
 }

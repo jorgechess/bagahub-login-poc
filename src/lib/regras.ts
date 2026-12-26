@@ -61,8 +61,8 @@ export function numeroDaSessao(token: string): string | null {
   }
 }
 
-/** Identificador recebido de fora só entra num filtro ou numa função depois de passar aqui. */
-export const ehUuid = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+export { ehEmbaralhado, ehUuid } from "./formatos.ts";
+import { ehEmbaralhado } from "./formatos.ts";
 
 /** Menos que isto é fácil demais de adivinhar por quem tiver o embaralhado. */
 export const SENHA_MINIMO = 8;
@@ -79,7 +79,6 @@ export function problemaDaSenha(senha: string): string | null {
 
 /** Custo 10, o mesmo do Auth: com outro, ele refaz a conta a cada login. */
 export const embaralhar = (senha: string) => bcrypt.hash(senha, 10);
-export const ehEmbaralhado = (v: unknown): v is string => typeof v === "string" && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(v);
 export async function senhaConfere(senha: string, embaralhada: string | null | undefined): Promise<boolean> {
   return ehEmbaralhado(embaralhada) && bcrypt.compare(senha, embaralhada);
 }
