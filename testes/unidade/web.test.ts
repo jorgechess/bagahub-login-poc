@@ -175,7 +175,7 @@ describe("páginas do Hub", () => {
     const { nav } = await logada();
     const v = await nav.ir(`${web}/equipe/acessos`, { metodo: "POST", json: { pessoa_id: "u-ana", sistema: "a" } });
     expect(v.status).toBe(403);
-    expect(sb.teve("POST", "/rest/v1/acessos").length).toBe(0);
+    expect(sb.teve("POST", "/rpc/dar_acesso").length).toBe(0);
     expect((await nav.ir(`${web}/__teste/caminho`, { metodo: "POST", json: {} })).status).toBe(404);
   });
 });
@@ -721,7 +721,7 @@ describe("Hub: a checagem de colisão vale também quando o time confirma uma co
         if (c.caminho.includes("nick=ilike.")) return [200, [{ id: "u-time", nick: "time_teste", ativo: true }]];
         return [200, [{ id: "u-time", nick: "time_teste", papel_hub: "equipe", ativo: true, trocar_senha: false }]];
       }
-      if (c.metodo === "POST" && c.caminho.startsWith("/rest/v1/contas_ligadas")) return [201, [{}]];
+      if (c.caminho.endsWith("/rpc/ligar_conta")) return [200, true];
       if (c.caminho.includes("/rpc/papel_em_vigor")) return [200, c.bearer === "tok-time" ? "equipe" : "nenhum"];
       return undefined;
     };
@@ -732,7 +732,7 @@ describe("Hub: a checagem de colisão vale também quando o time confirma uma co
     await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "time_teste", senha: "certa", next: "/" } });
     return nav.ir(`${web}/equipe/ligacoes`, { metodo: "POST", json: { pessoa_id: SUB, sistema: "a", ...corpo } });
   };
-  const gravou = () => sb.teve("POST", "/rest/v1/contas_ligadas").length;
+  const gravou = () => sb.teve("POST", "/rpc/ligar_conta").length;
 
   it("outra conta do sistema tem o nick ou o endereço da pessoa: para com 409 e nada é gravado", async () => {
     outraContaTem = true;

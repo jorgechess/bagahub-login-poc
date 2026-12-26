@@ -329,7 +329,7 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     it("um passo falha: a tela diz o que ficou feito e o que falta, e terminar pela página dele não duplica", async () => {
       const { nav } = await m.daEquipe("time_teste");
       // A conta em B não pôde ser ligada (o sistema caiu depois de achada); em A, tudo certo.
-      m.H.tropeco = (c, corpo) => (c.endsWith("/acessos") && corpo.sistema_id === "b" ? new Response("{}", { status: 500 }) : null);
+      m.H.tropeco = (c, corpo) => (c.endsWith("/rpc/dar_acesso") && corpo.p_sistema === "b" ? new Response("{}", { status: 500 }) : null);
       const fim = await preencher(nav, await abrir(nav, "/jogadores/cadastrar"), "/jogadores/cadastrar", { nick: "novo_teste", conta_a: "nova", entra_b: "sim", conta_b: "nova" });
       m.H.tropeco = null;
       expect(titulo(fim)).toBe("Cadastrado");
@@ -458,17 +458,8 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     const { nav } = await m.daEquipe("time_teste");
     const p = await m.pessoa("ana_teste", { conta: { a: "nova" } });
     const confirmar = await abrir(nav, `/jogador/retirar?id=${p.id}&sistema=a`);
-    m.H.tropeco = (c) => (c.endsWith("/acessos") ? new Response("{}", { status: 500 }) : null);
-    const ler = m.H.tropeco;
-    m.H.tropeco = (c, corpo) => (parado ? ler(c, corpo) : null);
-    let parado = false;
-    // Só o ato falha: a leitura de antes passa.
-    const real = globalThis.fetch;
-    const espiao = vi.spyOn(globalThis, "fetch").mockImplementation((u, i) => {
-      parado = i?.method === "DELETE";
-      return real(u, i);
-    });
-    const v = await preencher(nav, confirmar, "/jogador/retirar").finally(() => espiao.mockRestore());
+    m.H.tropeco = (c) => (c.endsWith("/rpc/retirar_acesso") ? new Response("{}", { status: 500 }) : null);
+    const v = await preencher(nav, confirmar, "/jogador/retirar");
     expect([v.status, titulo(v)]).toEqual([500, "Não consegui retirar"]);
     expect(lido(v)).toContain("Ele continua com acesso.");
   });
@@ -535,18 +526,30 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     const dela = campos(await abrir(nav, `/jogador/provisoria?id=${p.id}`));
     expect(titulo(await enviar(nav, "/jogador/provisoria", { ...dela, id: q.id }))).toBe("Esta página venceu");
   });
-  it("conta de alguém da equipe: só um dono; a própria, ninguém por aqui. A recusa é do banco, e a tela diz o motivo", async () => {
+  it("provisória para alguém da equipe: só um dono define", async () => {
     const equipe = await m.daEquipe("time_teste");
     const colega = await m.daEquipe("colega_teste");
     const dono = await m.daEquipe("dono_teste", "dono");
-    const tentar = async (nav: Navegador, p: PessoaDaTela) => preencher(nav, await abrir(nav, `/jogador/provisoria?id=${p.id}`), "/jogador/provisoria");
-    const nao = await tentar(equipe.nav, colega.p);
-    expect([nao.status, lido(nao).includes("Só um dono mexe na conta de alguém do time.")]).toEqual([403, true]);
-    const propria = await tentar(equipe.nav, equipe.p);
-    expect([propria.status, lido(propria).includes("Troque a sua pela página da sua conta.")]).toEqual([409, true]);
-    expect(botoes(await abrir(equipe.nav, `/jogador?id=${equipe.p.id}`))).toContainEqual(["Ir para a minha conta", "/conta"]);
-    expect((await m.entrar(new Navegador(), "colega_teste", CADASTRO)).status).toBe(200); // nada mudou
-    expect(titulo(await tentar(dono.nav, colega.p))).toBe("Senha definida");
+    for (const [p, saida] of [[colega.p, null], [equipe.p, "/conta"]] as const) {
+      expect((await abrir(equipe.nav, `/jogador/provisoria?id=${p.id}`)).status).toBe(403);
+      const pagina = await abrir(equipe.nav, `/jogador?id=${p.id}`);
+      expect(botoes(pagina).map(([t]) => t)).not.toContain("Definir senha provisória"); // nem o botão aparece
+      if (saida) expect(botoes(pagina)).toContainEqual(["Ir para a minha conta", saida]);
+    }
+    expect(titulo(await preencher(dono.nav, await abrir(dono.nav, `/jogador/provisoria?id=${colega.p.id}`), "/jogador/provisoria"))).toBe("Senha definida");
+  });
+  it("a recusa que vem do banco, porque o papel mudou com a página aberta, aparece com o motivo", async () => {
+    const equipe = await m.daEquipe("time_teste");
+    const p = await m.pessoa("ana_teste", { criouSenha: true });
+    const tela = await abrir(equipe.nav, `/jogador/provisoria?id=${p.id}`);
+    // Vira da equipe entre a conferência da página e o ato.
+    m.H.tropeco = async (c) => {
+      if (c.endsWith("/rpc/exigir_troca_de_senha")) await m.H.db.query("select public.por_papel($1, 'equipe')", [p.id]);
+      return null;
+    };
+    const v = await preencher(equipe.nav, tela, "/jogador/provisoria");
+    expect([v.status, lido(v).includes("Só um dono mexe na conta de alguém do time.")]).toEqual([403, true]);
+    expect((await m.entrar(new Navegador(), "ana_teste", CADASTRO)).status).toBe(200);
   });
 
   // ------------------------------------------------------------------------------------------- o que o sistema responde

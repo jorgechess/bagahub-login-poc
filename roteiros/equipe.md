@@ -4,6 +4,8 @@ Passo a passo para quem cuida do Hub e de um sistema ligado a ele. Cadastrar, li
 
 As rotas `/local/...` são do **sistema**: a pessoa do time entra nele com o login de sempre e confirma o código do celular em `/conta/duas-etapas`. As `/equipe/...` são do **Hub**, com a segunda etapa de lá.
 
+**Quem mexe em quem.** A equipe mexe no acesso, nas ligações e na senha de quem só joga. De quem é da equipe ou é dono, só um dono; e ninguém mexe no próprio acesso, nem o dono: quem faz é outro dono, ou o painel do banco. Desativar alguém também é pelo painel: `update public.pessoas set ativo = false where id = '<id>';`.
+
 ## 1. Liberar um jogador por vez
 
 Quem souber a senha antiga de alguém pode chegar antes do dono da conta e fazer a mudança no lugar dele. O que protege é a ordem: um por vez, avisado, e conferido no fim. Não libere o próximo antes de fechar este.

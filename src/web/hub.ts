@@ -293,6 +293,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const motivo = (r.corpo as { message?: unknown } | null)?.message;
     return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" } };
   }
+  /**
+   * Um ato que o banco não gravou. Recusa escrita por nós (PT4xx): o motivo e o status dela. O resto: o erro da rota, com o
+   * detalhe, que só as rotas JSON mostram.
+   */
+  function naoGravou(r: { ok: boolean; status: number; corpo: unknown }, erro: string): Saida {
+    const codigo = (r.corpo as { code?: unknown } | null)?.code;
+    return typeof codigo === "string" && codigo.startsWith("PT4") ? doBanco(r, {}) : { status: 400, corpo: { erro, detalhe: r.corpo } };
+  }
   const responderDoBanco = (c: Ctx, r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>) => {
     const s = doBanco(r, certo);
     json(c.res, s.status, s.corpo);
@@ -650,7 +658,10 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     }
   }
 
-  /** Cada ato é uma função só. A rota JSON confere quem pede e devolve a saída; a página (equipe.ts) confere do mesmo jeito. */
+  /**
+   * Acesso e ligações são gravados por funções do banco, com o token de quem pede: é ele que confere o papel, segura quem mexe
+   * em alguém da equipe ou em si, e anota. Cada ato é uma função só. A rota JSON confere quem pede e devolve a saída; a página (equipe.ts) confere do mesmo jeito.
+   */
   type Ato = (quem: Pessoa, f: Record<string, unknown>, c: Ctx) => Promise<Saida>;
   const rotaDaEquipe = (caminho: string, ato: Ato) =>
     app.post(caminho, async (c) => {
@@ -708,7 +719,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // nick e de endereço, contra qualquer conta; com conta_ref, de endereço, contra qualquer OUTRA conta (é
   // nela que o Auth do sistema ligaria a pessoa pelo endereço, em vez da conta que o time confirmou).
   // É um aviso cedo para o time. Quem barra de fato a ligação errada é o banco do sistema.
-  const ligarConta: Ato = async (quem, f) => {
+  const ligarConta: Ato = async (_quem, f, c) => {
     const ids = idsDe(f);
     if (!ids) return IDS_RUINS;
     const { pessoaId, sistema } = ids;
@@ -729,69 +740,51 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
         } };
       }
     }
-    const r = await banco.gravar(
-      "contas_ligadas",
-      { pessoa_id: pessoaId, sistema_id: sistema, conta_ref: aCriar ? null : f.conta_ref, estado: aCriar ? "a_criar" : "confirmada", confirmado_por: quem.id },
-      "pessoa_id,sistema_id",
-    );
-    if (!r.ok) return { status: 400, corpo: { erro: "ligação não gravada", detalhe: r.corpo } };
-    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao", alvo: { pessoa: pessoaId, sistema, aCriar } });
+    const r = await comoAPessoa(c).rpc<boolean>("ligar_conta", { p_pessoa: pessoaId, p_sistema: sistema, p_conta: aCriar ? null : f.conta_ref });
+    if (!r.ok) return naoGravou(r, "ligação não gravada");
     void entregarAvisos(); // a mudança na ligação gera aviso no banco (gatilho em contas_ligadas)
     return { status: 201, corpo: { ok: true } };
   };
   rotaDaEquipe("/equipe/ligacoes", ligarConta);
 
   // Recusa uma ligação (o time descobriu que a conta não é da pessoa). O sistema é avisado pelo gatilho.
-  app.post("/equipe/ligacoes/recusar", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
-    if (!pessoaESistema(c, f)) return;
-    const r = await banco.mudar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`, { estado: "recusada" });
-    if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não recusada", detalhe: r.corpo });
-    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_recusada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+  rotaDaEquipe("/equipe/ligacoes/recusar", async (_quem, f, c) => {
+    if (!idsDe(f)) return IDS_RUINS;
+    const r = await comoAPessoa(c).rpc<boolean>("recusar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
+    if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não recusada");
     void entregarAvisos();
-    json(c.res, 200, { ok: true });
+    return { status: 200, corpo: { ok: true } };
   });
 
   // Apaga uma ligação: a conta do sistema deixa de ser daquela pessoa. É o primeiro passo para o time dar
   // a mesma conta a outra pessoa (uma conta só cabe a uma pessoa por vez). O sistema é avisado pelo gatilho.
-  app.post("/equipe/ligacoes/apagar", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
-    if (!pessoaESistema(c, f)) return;
-    const r = await banco.apagar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
-    if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não apagada", detalhe: r.corpo });
-    await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_apagada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+  rotaDaEquipe("/equipe/ligacoes/apagar", async (_quem, f, c) => {
+    if (!idsDe(f)) return IDS_RUINS;
+    const r = await comoAPessoa(c).rpc<boolean>("apagar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
+    if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não apagada");
     void entregarAvisos();
-    json(c.res, 200, { ok: true });
+    return { status: 200, corpo: { ok: true } };
   });
 
-  const darAcesso: Ato = async (quem, f) => {
+  /** `so_se_faltar`: quem já tem acesso fica com o papel que tem. */
+  const darAcesso: Ato = async (_quem, f, c) => {
     if (!idsDe(f)) return IDS_RUINS;
     const papel = f.papel ?? "jogador";
     if (!PAPEIS_NO_SISTEMA.includes(papel as string) || !["undefined", "string"].includes(typeof (f.nivel ?? undefined))) return { status: 400, corpo: { erro: "papel ou nível inválido" } };
-    const r = await banco.gravar(
-      "acessos",
-      { pessoa_id: f.pessoa_id, sistema_id: f.sistema, papel, nivel: f.nivel ?? null, concedido_por: quem.id },
-      "pessoa_id,sistema_id",
-    );
-    if (!r.ok) return { status: 400, corpo: { erro: "acesso não gravado", detalhe: r.corpo } };
-    await banco.inserir("auditoria", { quem: quem.id, o_que: "concessao", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    const r = await comoAPessoa(c).rpc<boolean>("dar_acesso", { p_pessoa: f.pessoa_id, p_sistema: f.sistema, p_papel: papel, p_nivel: f.nivel ?? null, p_so_se_faltar: f.so_se_faltar === true });
+    if (!r.ok) return naoGravou(r, "acesso não gravado");
     void entregarAvisos();
     return { status: 201, corpo: { ok: true } };
   };
   rotaDaEquipe("/equipe/acessos", darAcesso);
 
   // Retirada: apagar a linha dispara, no banco, o aviso, a revogação do consentimento e das sessões do cliente.
-  const retirarAcesso: Ato = async (quem, f) => {
+  const retirarAcesso: Ato = async (_quem, f, c) => {
     if (!idsDe(f)) return IDS_RUINS;
-    const r = await banco.apagar("acessos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
-    if (!r.ok) return { status: 400, corpo: { erro: "acesso não retirado", detalhe: r.corpo } };
-    await banco.inserir("auditoria", { quem: quem.id, o_que: "retirada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
+    const r = await comoAPessoa(c).rpc<number>("retirar_acesso", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
+    if (!r.ok) return naoGravou(r, "acesso não retirado");
     void entregarAvisos();
-    return { status: 200, corpo: { retirados: r.corpo.length } };
+    return { status: 200, corpo: { retirados: r.corpo } };
   };
   rotaDaEquipe("/equipe/acessos/retirar", retirarAcesso);
 

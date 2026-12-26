@@ -1968,10 +1968,12 @@ export const GRUPOS: Grupo[] = [
         const renovacaoAntes = r0 ? await m.renovarNoHub("a", r0) : null;
         const r1 = renovacaoAntes?.status === 200 ? novoRefresh(renovacaoAntes.texto) : null;
         // (b) o time desativa a pessoa; a sessão do cliente continua existindo
-        const desativou = await m.hub.banco.mudar("pessoas", `id=eq.${fabi.hubId}`, { ativo: false });
+        // Pelo painel do banco: a chave do servidor não muda mais a linha de ninguém.
+        const mudarAtivo = (ativo: boolean) => m.sql("hub", `update public.pessoas set ativo = ${ativo} where id = ${Mundo.uuid(fabi.hubId)} returning ativo`)[0]?.[0] === (ativo ? "t" : "f");
+        const desativou = mudarAtivo(false);
         const renovacaoInativa = r1 ? await m.renovarNoHub("a", r1) : null;
         const decisaoInativa = renovacaoInativa ? recusaDoGancho(renovacaoInativa.status, renovacaoInativa.texto, MSG_H4_INATIVA) : "erro";
-        const reativou = await m.hub.banco.mudar("pessoas", `id=eq.${fabi.hubId}`, { ativo: true });
+        const reativou = mudarAtivo(true);
         // Token novo, para a parte da retirada.
         const segundo = await m.codigoPelaPagina(nav, "a");
         const tokenSegundo = segundo.codigo ? await m.trocarNoHub("a", segundo.codigo, segundo.verificador) : null;
@@ -1992,10 +1994,10 @@ export const GRUPOS: Grupo[] = [
             pelaPagina: { codigo: pagina.codigo !== null, token: tokenPagina?.ok ?? false, status: pagina.visita.status },
             pelaApi: { nota: api.nota, codigoEmitido: api.codigo !== null, status: tokenApi?.status, decisao: decisaoApi, corpo: tokenApi?.texto.slice(0, 200) },
           },
-          renovacaoDePessoaDesativada: { desativou: desativou.status, reativou: reativou.status, status: renovacaoInativa?.status ?? null, decisao: decisaoInativa, corpo: renovacaoInativa?.texto.slice(0, 200), quemRecusa: "o gancho do token" },
+          renovacaoDePessoaDesativada: { desativou, reativou, status: renovacaoInativa?.status ?? null, decisao: decisaoInativa, corpo: renovacaoInativa?.texto.slice(0, 200), quemRecusa: "o gancho do token" },
           renovacaoDepoisDaRetirada: { status: renovacaoDepois?.status ?? null, corpo: renovacaoDepois?.texto.slice(0, 200), quemRecusa: "a sessão foi apagada pela retirada; o gancho não chega a ser consultado" },
         };
-        const controleOk = tokenPrimeiro?.ok === true && renovacaoAntes?.status === 200 && r1 !== null && tokenSegundo?.ok === true && r2 !== null && desativou.ok && reativou.ok;
+        const controleOk = tokenPrimeiro?.ok === true && renovacaoAntes?.status === 200 && r1 !== null && tokenSegundo?.ok === true && r2 !== null && desativou && reativou;
         const depoisRecusada = renovacaoDepois !== null && renovacaoDepois.status >= 400 && renovacaoDepois.status < 500;
         if (!controleOk) reg("5d", { estado: "erro", evidencia: evidencia5d, motivo: "o controle falhou: antes de qualquer mudança, a pessoa não recebeu token, a renovação não funcionou, ou a pessoa não foi desativada e reativada" });
         else if (tokenPagina?.ok === true || decisaoApi === "deixou" || decisaoInativa === "deixou" || (renovacaoDepois !== null && renovacaoDepois.status < 300)) reg("5d", { estado: "falhou", evidencia: evidencia5d, motivo: "o Hub emitiu ou renovou token do sistema para quem perdeu o acesso ou foi desativada" });

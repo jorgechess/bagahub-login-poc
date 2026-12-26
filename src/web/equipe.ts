@@ -17,6 +17,8 @@ import { marca } from "./marca.ts";
 import { redirecionar, type App, type Ctx, type Entrega, type Sorteio } from "./mini.ts";
 import { ajuda, alerta, botao, campo, copiar, curto, depois, escondido, formulario, guia, h, link, opcao, placa, quandoFoi, recado, responder, secao, segredo, solto, type Html } from "./pagina.ts";
 
+/** Quem está pedindo, com o papel que vale nesta sessão. */
+type Quem = Pessoa & { papel: string };
 type Ato = (quem: Pessoa, f: Record<string, unknown>, c: Ctx) => Promise<Saida>;
 export interface PecasDoHub {
   app: App;
@@ -68,26 +70,33 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
   // ---------------------------------------------------------------------------------------------- quem pode
 
   /** Quem é da equipe, NESTA sessão e AGORA. Null: já respondeu com o que falta. */
-  async function soEquipe(c: Ctx): Promise<Pessoa | null> {
+  async function soEquipe(c: Ctx): Promise<Quem | null> {
     const p = await hub.pessoaDaSessao(c);
+    const papel = p?.ativo ? await hub.papelEmVigor(c) : "nenhum";
     const vindo = c.req.method === "GET" ? c.url.pathname + c.url.search : "/jogadores"; // um envio não se repete sozinho
     if (!p) redirecionar(c.res, `/login?next=${encodeURIComponent(vindo)}`);
-    else if (p.ativo && (await hub.papelEmVigor(c)) !== "nenhum") return p;
+    else if (papel !== "nenhum") return { ...p, papel };
     else if (p.papel_hub === "nenhum" || !p.ativo) aviso(c, 403, "Esta área é da equipe", "A sua conta não está na equipe agora. Se deveria estar, fale com um dono.", link("Ir para a minha conta", "/conta"));
     else if (c.req.method === "GET") redirecionar(c.res, p.trocar_senha ? hub.trocarAntesDe(vindo) : hub.etapaPara(vindo));
     else aviso(c, 403, "Confirme o código de novo", "Nada foi feito. Esta entrada não está com o código do celular confirmado.", link("Confirmar o código", hub.etapaPara(vindo)));
     return null;
   }
-  const pagina = (caminho: string, fazer: (c: Ctx, quem: Pessoa) => Promise<unknown>) =>
+  const pagina = (caminho: string, fazer: (c: Ctx, quem: Quem) => Promise<unknown>) =>
     app.get(caminho, async (c) => {
       const quem = await soEquipe(c);
       if (quem) await fazer(c, quem);
     });
-  const envio = (caminho: string, fazer: (c: Ctx, quem: Pessoa, f: Record<string, string>) => Promise<unknown>) =>
+  const envio = (caminho: string, fazer: (c: Ctx, quem: Quem, f: Record<string, string>) => Promise<unknown>) =>
     app.post(caminho, async (c) => {
       const quem = await soEquipe(c);
       if (quem) await fazer(c, quem, await c.corpo());
     });
+
+  /** Por que esta pessoa não mexe no acesso nem na senha daquela, ou null. Quem barra é o banco: aqui só se poupa o caminho. */
+  const naoMexe = (quem: Quem, p: Pessoa) =>
+    p.id === quem.id ? "Esta é a sua conta: ninguém mexe no próprio acesso. Peça a um dono."
+    : p.papel_hub !== "nenhum" && quem.papel !== "dono" ? "Ele é da equipe: só um dono mexe no acesso e na senha dele."
+    : null;
 
   // --------------------------------------------------------------------------------------- o que se sabe de cada um
 
@@ -191,8 +200,15 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
     if (!j) NAO_ACHEI(c);
     return j ?? null;
   }
-  async function jogadorESistema(c: Ctx, f: Record<string, unknown>): Promise<{ j: Jogador; em: NoSistema } | null> {
-    const j = await oJogador(c, f.id);
+  /** O mesmo, para as páginas e os envios que mudam algo nele: quem não pode recebe o motivo. */
+  async function emQuemMexo(c: Ctx, quem: Quem, id: unknown): Promise<Jogador | null> {
+    const j = await oJogador(c, id);
+    const motivo = j && naoMexe(quem, j.pessoa);
+    if (motivo) aviso(c, 403, "Só um dono faz isso", motivo, link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
+    return motivo ? null : j;
+  }
+  async function jogadorESistema(c: Ctx, quem: Quem, f: Record<string, unknown>): Promise<{ j: Jogador; em: NoSistema } | null> {
+    const j = await emQuemMexo(c, quem, f.id);
     if (!j) return null;
     const em = j.em.find((x) => x.sistema.id === f.sistema);
     if (!em) NAO_ACHEI(c);
@@ -332,7 +348,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
    * Liga a conta e dá o acesso num sistema, nesta ordem: sem conta, o acesso deixaria a pessoa parada na porta. O que já
    * está feito não se refaz. Devolve o que falta, em palavras, ou null.
    */
-  async function liberarEm(c: Ctx, quem: Pessoa, pessoaId: string, e: Escolha | { sistema: SistemaDoCadastro; modo: "ja" }, jaTemAcesso: boolean): Promise<string | null> {
+  async function liberarEm(c: Ctx, quem: Quem, pessoaId: string, e: Escolha | { sistema: SistemaDoCadastro; modo: "ja" }, jaTemAcesso: boolean): Promise<string | null> {
     const n = curto(e.sistema.nome);
     const alvo = { pessoa_id: pessoaId, sistema: e.sistema.id };
     if (e.modo !== "ja") {
@@ -345,7 +361,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
       }
     }
     if (jaTemAcesso) return null; // dar de novo trocaria o papel que ele tem lá
-    const r = await hub.darAcesso(quem, alvo, c);
+    const r = await hub.darAcesso(quem, { ...alvo, so_se_faltar: true }, c);
     if (r.status === 201) return null;
     console.error(`[hub] o acesso não foi dado (${r.status}): ${paraRegistro(r.corpo)}`);
     return `A conta do ${n} está certa, mas não consegui dar o acesso.`;
@@ -505,21 +521,22 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
     if (!j) return;
     const { pessoa, em } = j;
     const feito = await historico(pessoa.id, em.map((x) => x.sistema));
+    const naoPode = naoMexe(quem, pessoa);
     const da = (x: NoSistema) => `id=${pessoa.id}&sistema=${x.sistema.id}`;
     const cartao = (x: NoSistema) => {
       const n = curto(x.sistema.nome);
-      const liberar = !x.temAcesso || !x.temConta;
-      return h`<div class="sistema"><h3>${x.sistema.nome}</h3><p>${maiuscula(x.situacao)}.</p>${x.faltaNaPagina && h`<p class="falta">${x.faltaNaPagina}</p>`}${liberar && link(`Liberar no ${n}`, `/jogador/liberar?${da(x)}`, "linha")}${x.temAcesso && link(`Retirar do ${n}`, `/jogador/retirar?${da(x)}`, "linha")}</div>`;
+      const liberar = !naoPode && (!x.temAcesso || !x.temConta);
+      return h`<div class="sistema"><h3>${x.sistema.nome}</h3><p>${maiuscula(x.situacao)}.</p>${x.faltaNaPagina && h`<p class="falta">${x.faltaNaPagina}</p>`}${liberar && link(`Liberar no ${n}`, `/jogador/liberar?${da(x)}`, "linha")}${!naoPode && x.temAcesso && link(`Retirar do ${n}`, `/jogador/retirar?${da(x)}`, "linha")}</div>`;
     };
     responder(c.res, 200, {
       titulo: pessoa.nick,
       topo: JOGADORES,
       corpo: h`${!pessoa.ativo && alerta(h`<p>Conta desativada no ${marca.nome}: ele não entra em sistema nenhum.</p>`)}<section class="solto"><h1 class="nick-titulo">${pessoa.nick}</h1></section><div class="duas"><div>
-        ${secao("Onde ele entra", h`<div class="lado">${em.map(cartao)}</div>`)}
+        ${secao("Onde ele entra", h`${naoPode && ajuda(naoPode)}<div class="lado">${em.map(cartao)}</div>`)}
         ${secao("Senha", [
           pessoa.trocar_senha && h`<p class="falta">Ainda não criou a senha dele.</p>`,
-          ajuda(pessoa.id === quem.id ? "Esta é a sua conta. Troque a sua senha por lá." : "Para quem esqueceu a senha ou acha que outra pessoa sabe."),
-        ], pessoa.id === quem.id ? link("Ir para a minha conta", "/conta", "creme") : link("Definir senha provisória", `/jogador/provisoria?id=${pessoa.id}`, "creme"))}</div>
+          ajuda(pessoa.id === quem.id ? "Troque a sua pela página da sua conta." : naoPode ? "Só um dono define uma provisória para ele." : "Para quem esqueceu a senha ou acha que outra pessoa sabe."),
+        ], pessoa.id === quem.id ? link("Ir para a minha conta", "/conta", "creme") : !naoPode && link("Definir senha provisória", `/jogador/provisoria?id=${pessoa.id}`, "creme"))}</div>
         ${secao("O que a equipe fez", feito === null ? h`<p>Não consegui ler o histórico agora.</p>` : feito.length === 0 ? h`<p>Nada ainda.</p>` : h`<ul class="lista">${feito.map((l) => h`<li class="linha feito"><span>${l.frase}</span><time datetime="${l.em}">${quandoFoi(l.em).replace(", às", ",")}</time></li>`)}</ul>`)}</div>`,
     });
   });
@@ -540,12 +557,12 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
       ])),
     });
   }
-  pagina("/jogador/liberar", async (c) => {
-    const x = await jogadorESistema(c, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
+  pagina("/jogador/liberar", async (c, quem) => {
+    const x = await jogadorESistema(c, quem, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
     if (x) await telaDeLiberar(c, 200, x.j, x.em);
   });
   envio("/jogador/liberar", async (c, quem, f) => {
-    const x = await jogadorESistema(c, f);
+    const x = await jogadorESistema(c, quem, f);
     if (!x) return;
     const { j, em } = x;
     const s = em.sistema;
@@ -576,12 +593,12 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
     const falta = await liberarEm(c, quem, j.pessoa.id, e, em.temAcesso);
     if (!falta) return redirecionar(c.res, resultado);
     // O que ficou feito já aparece na página: ela é montada de novo do banco.
-    const agora = await jogadorESistema(c, f);
+    const agora = await jogadorESistema(c, quem, f);
     if (agora) await telaDeLiberar(c, 409, agora.j, agora.em, e.modo === "ja" ? undefined : e, undefined, falta);
   });
   // O resultado é lido do banco na hora: recarregar não repete nada.
-  pagina("/jogador/liberado", async (c) => {
-    const x = await jogadorESistema(c, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
+  pagina("/jogador/liberado", async (c, quem) => {
+    const x = await jogadorESistema(c, quem, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
     if (!x) return;
     const { j, em } = x;
     const n = curto(em.sistema.nome);
@@ -596,8 +613,8 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
 
   // ------------------------------------------------------------------------------------------------ 13b. retirar
 
-  pagina("/jogador/retirar", async (c) => {
-    const x = await jogadorESistema(c, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
+  pagina("/jogador/retirar", async (c, quem) => {
+    const x = await jogadorESistema(c, quem, { id: c.url.searchParams.get("id"), sistema: c.url.searchParams.get("sistema") });
     if (!x) return;
     const { j, em } = x;
     if (!em.temAcesso) return redirecionar(c.res, paginaDe(j.pessoa.id));
@@ -615,7 +632,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
     });
   });
   envio("/jogador/retirar", async (c, quem, f) => {
-    const x = await jogadorESistema(c, f);
+    const x = await jogadorESistema(c, quem, f);
     if (!x) return;
     // Já retirado (tocou duas vezes, ou outra pessoa retirou): não anota uma retirada que não aconteceu.
     const r = x.em.temAcesso ? await hub.retirarAcesso(quem, { pessoa_id: x.j.pessoa.id, sistema: x.em.sistema.id }, c) : null;
@@ -643,12 +660,12 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
       ])),
     });
   }
-  pagina("/jogador/provisoria", async (c) => {
-    const j = await oJogador(c, c.url.searchParams.get("id"));
+  pagina("/jogador/provisoria", async (c, quem) => {
+    const j = await emQuemMexo(c, quem, c.url.searchParams.get("id"));
     if (j) telaDaProvisoria(c, 200, j, sortear(c, j.pessoa.id, j.pessoa.nick));
   });
   envio("/jogador/provisoria", async (c, quem, f) => {
-    const j = await oJogador(c, f.id);
+    const j = await emQuemMexo(c, quem, f.id);
     if (!j) return;
     const s = sorteioDe(c, f.sorteio, j.pessoa.id);
     if (!s) return aviso(c, 409, "Esta página venceu", "Nada mudou agora. Se ainda precisa, comece de novo pela página dele.", link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
