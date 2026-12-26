@@ -17,6 +17,7 @@
     "agenda": "tsx src/prova/conferir-agenda.ts",
     "prova": "tsx src/prova/rodar.ts",
     "busca": "tsx src/prova/busca-segredos.ts",
+    "juntar": "tsx src/prova/juntar.ts",
     "limpar-registros": "tsx src/prova/limpar-registros.ts"
   },
   "dependencies": {
@@ -25,6 +26,7 @@
   "devDependencies": {
     "@electric-sql/pglite": "0.6.4",
     "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
     "tsx": "4.23.16",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
