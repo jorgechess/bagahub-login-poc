@@ -6,8 +6,8 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { bancoSemMigracao, como, gancho, migracao, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
-import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO } from "../../src/config.ts";
+import { bancoSemMigracao, como, gancho, migracao, mundo, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
+import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_SENHA_NO_HUB } from "../../src/config.ts";
 import { SQL_ADIANTA_A_VOLTA, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS } from "../../src/prova/modo.ts";
 
 const P = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; // a pessoa do Hub dona da conta
@@ -52,7 +52,7 @@ beforeEach(async () => {
   await reserva(false);
   await db.exec("update hub_reserva set encerrada_em = null; delete from auth.users; delete from auth.sessions; delete from auth.flow_state; delete from hub_sessao");
   conta = await novoUsuario(db, "dono@exemplo.test");
-  await db.query("update auth.users set encrypted_password = 'senha-antiga' where id = $1", [conta]);
+  await db.exec(`begin; select set_config('hub.trocando_senha', '1', true); update auth.users set encrypted_password = 'senha-antiga' where id = '${conta}'; commit`);
   await db.query("insert into registros (dono, texto) values ($1,'registro do dono')", [conta]);
 });
 
@@ -217,6 +217,14 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
   const senha = async () => (await db.query<{ s: string }>("select encrypted_password as s from auth.users where id = $1", [conta])).rows[0]!.s;
   const tempoPassa = () => db.exec("update hub_credencial set ate = now() - interval '1 second'; update hub_reserva set encerrada_em = null");
   const recusada = new RegExp(MSG_CREDENCIAL);
+  /**
+   * O controle: a trava desta seção abriu, e a dona troca. Com a convivência instalada, quem virou troca a senha no Hub:
+   * a troca direta é recusada, mas por OUTRO motivo, e é a mensagem que mostra que a trava daqui já não segura.
+   */
+  const donaTroca = async (valor: string) => {
+    if (mundo.todosViraram) return expect(trocar("encrypted_password", valor)).rejects.toThrow(new RegExp(MSG_SENHA_NO_HUB));
+    await trocar("encrypted_password", valor);
+  };
 
   it("na sessão da primeira ligação: senha, e-mail, pedido de troca de e-mail e telefone são recusados", async () => {
     await gravar(P, true);
@@ -251,15 +259,15 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
     await expect(trocar("encrypted_password", "nova")).rejects.toThrow(recusada); // encerrada agora: o pedido em curso não passa
     await tempoPassa();
     await emite("oauth");
-    await trocar("encrypted_password", "nova"); // controle: sem ela, a dona troca
+    await donaTroca("nova"); // controle: sem ela, a dona troca
   });
   it("a troca legítima: a dona, dentro pelo Hub, troca a senha e o e-mail", async () => {
     await contaLigada();
     await tempoPassa();
-    await trocar("encrypted_password", "senha-da-dona");
+    await donaTroca("senha-da-dona");
     await trocar("email_change", "nova@exemplo.test");
     await trocar("email", "nova@exemplo.test");
-    expect(await senha()).toBe("senha-da-dona");
+    expect(await senha()).toBe(mundo.todosViraram ? "senha-antiga" : "senha-da-dona");
   });
   it("só sessão nascida pelo Hub libera a troca: a que nasceu na reserva, mesmo registrada, segura", async () => {
     await contaLigada();
@@ -280,7 +288,7 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
     expect(semACondicao).not.toBe(f);
     await db.exec(semACondicao);
     try {
-      await trocar("encrypted_password", "passou-sem-a-condicao");
+      await donaTroca("passou-sem-a-condicao");
     } finally {
       await db.exec(f);
     }
@@ -296,7 +304,7 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
     await reserva(false);
     await expect(trocar("encrypted_password", "nova")).rejects.toThrow(recusada); // acabou agora há pouco
     await tempoPassa();
-    await trocar("encrypted_password", "nova");
+    await donaTroca("nova");
   });
   it("a reserva que vence sozinha também deixa a folga", async () => {
     await contaLigada();
@@ -331,7 +339,7 @@ describe("quem só sabe a senha antiga não tranca o dono", () => {
     expect((await como(db, "authenticated", { sub: conta }, "select public.trocar_senha_pelo_time($1, $2)", [conta, hash])).erro).toMatch(/permission denied/);
   });
   it("conta sem relação com o Hub e sem sessão aberta segue como antes; apagar a conta também", async () => {
-    await trocar("encrypted_password", "nova");
+    await donaTroca("nova");
     await gravar(P, true);
     await db.query("delete from auth.users where id = $1", [conta]);
     expect((await db.query("select 1 from hub_credencial")).rows.length).toBe(0);

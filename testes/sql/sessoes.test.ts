@@ -76,6 +76,8 @@ beforeEach(async () => {
   await gatilhos(false);
   await semTrava("delete from hub_estado; delete from hub_ligacao_pendente; delete from auth.identities; delete from auth.sessions; delete from auth.flow_state");
   await db.exec("do $$ begin delete from public.hub_sessao; delete from public.hub_quarentena; exception when undefined_table then null; end $$");
+  // A conta é a mesma em todos os casos, e alguns a passam de uma pessoa a outra: cada caso começa com a senha dela.
+  await db.exec("do $$ begin update public.hub_convivencia set conta_do_hub = false; delete from public.hub_senha; exception when undefined_table then null; end $$");
   await gatilhos(true);
   await reserva(false);
 });

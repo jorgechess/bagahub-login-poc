@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { GRUPOS, MSG_H4_INATIVA, julgarBarreira, lerSequencia, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
-import { linksNoCorpo } from "../../src/prova/mundo.ts";
+import { codigoTotp, linksNoCorpo } from "../../src/prova/mundo.ts";
+import { ehEmbaralhado, ehUuid, embaralhar, problemaDaSenha, senhaConfere } from "../../src/lib/regras.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
@@ -41,6 +42,29 @@ describe("lista de casos", () => {
   });
   it("a mensagem que o 5d procura na renovação recusada é a que o gancho do Hub devolve", () => {
     expect(ler("hub", "supabase", "migrations", "20261224000001_hub.sql")).toContain(`nega('${MSG_H4_INATIVA}`);
+  });
+});
+
+describe("a senha e os identificadores, antes de chegarem ao banco", () => {
+  it("o código do celular bate com o exemplo da norma (RFC 6238)", () => {
+    expect(codigoTotp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59_000)).toBe("287082");
+    expect(codigoTotp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1111111109_000)).toBe("081804");
+  });
+  it("senha curta, longa demais para o bcrypt (em bytes, não em letras) ou com caractere nulo não serve", () => {
+    for (const ruim of ["1234567", "ã".repeat(37), "boa-senha\0fim"]) expect(problemaDaSenha(ruim), ruim).toBeTruthy();
+    for (const boa of ["12345678", "ã".repeat(36), "com espaço no meio"]) expect(problemaDaSenha(boa), boa).toBeNull();
+  });
+  it("a senha embaralhada confere só com ela mesma, e um valor que não é bcrypt nunca confere", async () => {
+    const h = await embaralhar("uma-senha-boa");
+    expect(ehEmbaralhado(h)).toBe(true);
+    expect(await senhaConfere("uma-senha-boa", h)).toBe(true);
+    expect(await senhaConfere("outra", h)).toBe(false);
+    for (const x of ["", null, undefined, "uma-senha-boa"]) expect(await senhaConfere("uma-senha-boa", x)).toBe(false);
+  });
+  it("só um UUID inteiro passa por identificador", () => {
+    const id = "c0c0c0c0-0000-4000-8000-000000000001";
+    expect(ehUuid(id)).toBe(true);
+    for (const x of [`${id} `, `${id}\n`, `${id}&x=1`, `(${id})`, id.slice(1), "", null, {}]) expect(ehUuid(x), String(x)).toBe(false);
   });
 });
 

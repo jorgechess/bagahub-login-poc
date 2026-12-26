@@ -58,6 +58,11 @@ double_confirm_changes = true
 # sem servidor de e-mail próprio, a ferramenta local fixa esse limite bem alto e ignora auth.rate_limit.
 max_frequency = "1s"
 
+# A segunda etapa do time: código de um aplicativo no celular. Quem decide quem é do time é o banco.
+[auth.mfa.totp]
+enroll_enabled = true
+verify_enabled = true
+
 [auth.oauth_server]
 enabled = true
 authorization_url_path = "/oauth/consent"

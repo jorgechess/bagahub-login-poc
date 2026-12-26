@@ -1,6 +1,6 @@
 // O "mundo" dos testes de integração: clientes, pessoas fictícias e os gestos que os casos repetem.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { comoDonoDoBanco, exigirBancoLocal, modoMedido, SQL_ADIANTA_A_VOLTA, SQL_ANULA_FALHAR_FECHADO, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS, type Medida, type Modo } from "./modo.ts";
 import { HOST_INTERNO, MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
 import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
@@ -124,23 +124,65 @@ export class Mundo {
     }
   }
   tirarSocial = (s: Sistema, conta: string) => this.sql(s, `delete from auth.identities where user_id = ${Mundo.uuid(conta)} and provider = 'google'`);
-  /** Faz o papel do envio da senha do Hub ao sistema, que ainda não existe: entrega o embaralhado direto ao banco. */
-  confirmarSenhaNova = (s: Sistema, conta: string, sub: string, hash: string) =>
-    this.sql(s, `select public.confirmar_senha_nova(${Mundo.uuid(conta)}, ${Mundo.uuid(sub)}, ${Mundo.lit(hash)})`)[0]?.[0] ?? "";
+  /**
+   * A pessoa troca a própria senha pela página do Hub, no navegador em que está logada nele. O Hub a manda aos sistemas.
+   * Falso = a página não trocou. Daqui em diante, a senha dela é a nova.
+   */
+  async trocarSenhaNoHub(nav: Navegador, p: PessoaTeste, nova: string): Promise<boolean> {
+    const v = await nav.ir(`${urlWeb("hub")}/trocar-senha`, { metodo: "POST", formulario: { atual: p.senha, senha: nova, repetir: nova, next: "/" } });
+    if (v.status !== 200 || !v.texto.includes("já vale no Hub")) return false;
+    p.senha = nova;
+    return true;
+  }
+  /** O que o Hub anotou da última resposta de um sistema sobre a senha da pessoa. */
+  situacaoDaSenha = (p: PessoaTeste, s: Sistema) => this.sql("hub", `select situacao from public.senhas_nos_sistemas where pessoa_id = ${Mundo.uuid(p.hubId)} and sistema_id = ${Mundo.lit(s)}`)[0]?.[0] ?? "";
+  /** O mesmo valor guardado no Hub e no sistema? Compara resumos, sem escrever nenhum dos dois. */
+  mesmaSenhaNosDois = (p: PessoaTeste, s: Sistema) =>
+    this.sql("hub", `select md5(encrypted_password) from auth.users where id = ${Mundo.uuid(p.hubId)}`)[0]?.[0] === this.senhaNoBanco(s, p.conta[s]!.id);
 
-  /** O primeiro membro do time não tem quem o cadastre: nasce direto pelo servidor. */
+  /** A chave do "celular" do dono, para o caso que entra de novo com ela. Só na memória desta execução. */
+  chaveDoDono = "";
+  /**
+   * Liga a segunda etapa pelas páginas, com o código calculado aqui, como o aplicativo do celular faria. Devolve a
+   * chave, ou null se o Hub não a deu.
+   */
+  async ligarSegundaEtapa(nav: Navegador): Promise<{ chave: string | null; status: number }> {
+    const v = await nav.ir(`${urlWeb("hub")}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} });
+    const chave = /id="chave">([^<]+)</.exec(v.texto)?.[1] ?? null;
+    return chave ? { chave, status: (await this.confirmarSegundaEtapa(nav, chave)).status } : { chave: null, status: v.status };
+  }
+  confirmarSegundaEtapa = (nav: Navegador, chave: string) => nav.ir(`${urlWeb("hub")}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoTotp(chave) } });
+
+  /** O primeiro dono: nasce pelo servidor, liga a segunda etapa, e quem lhe dá o papel é o banco, como no painel. */
   async semearDono(): Promise<void> {
     const nick = "dono_teste";
     const email = enderecoInterno(nick);
     await this.hub.banco.gravar("enderecos_autorizados", { email }, "email");
     const u = await this.hub.admin.criarUsuario({ email, password: this.seg.senhaDono, email_confirm: true });
     if (!u.ok || !u.corpo.id) throw new Error(`dono não criado: ${JSON.stringify(u.corpo)}`);
-    const p = await this.hub.banco.inserir("pessoas", { id: u.corpo.id, nick, papel_hub: "dono" });
+    const p = await this.hub.banco.inserir("pessoas", { id: u.corpo.id, nick });
     if (!p.ok) throw new Error(`dono não gravado: ${JSON.stringify(p.corpo)}`);
     this.dono = { nick, hubId: u.corpo.id, senha: this.seg.senhaDono, email, conta: {} };
     this.pessoas.set(nick, this.dono);
     const v = await this.entrarNoHub(this.equipe, nick, this.seg.senhaDono);
     if (!v.texto.includes(`logado: ${nick}`)) throw new Error("o dono não conseguiu entrar no Hub");
+    const etapa = await this.ligarSegundaEtapa(this.equipe);
+    if (!etapa.chave || etapa.status !== 200) throw new Error(`o dono não conseguiu ligar a segunda etapa (${etapa.status})`);
+    this.chaveDoDono = etapa.chave;
+    this.sql("hub", `select public.nomear_dono_pelo_painel(${Mundo.uuid(u.corpo.id)})`);
+    const abriu = await this.equipe.ir(`${urlWeb("hub")}/equipe/senhas`);
+    if (abriu.status !== 200) throw new Error(`o dono, com a segunda etapa, não abriu as rotas do time (${abriu.status})`);
+    for (const s of ["a", "b"] as const) await this.semearTimeDoSistema(s);
+  }
+
+  private readonly timeDoSistema: Record<Sistema, Navegador> = { a: new Navegador(), b: new Navegador() };
+  /** Alguém do time de um sistema: conta que nunca vira, na lista do time, logada pelo login de sempre dela. */
+  private async semearTimeDoSistema(s: Sistema): Promise<void> {
+    const conta = await this.contaNoSistema(s, "time_teste", "time_teste@exemplo.test", false);
+    this.sql(s, `insert into public.hub_time (user_id) values (${Mundo.uuid(conta.id)})`);
+    await this.timeDoSistema[s].ir(`${urlWeb(s)}/entrar-antigo`, { metodo: "POST", formulario: { identificador: conta.email, senha: conta.senha } });
+    const v = await this.timeDoSistema[s].ir(`${urlWeb(s)}/local/grupo`);
+    if (v.status !== 200) throw new Error(`o time do sistema ${s} não conseguiu entrar (${v.status})`);
   }
 
   async time<T = Record<string, unknown>>(caminho: string, corpo: unknown): Promise<{ status: number; corpo: T }> {
@@ -225,7 +267,9 @@ export class Mundo {
     if (v.status !== 200 || (JSON.parse(v.texto) as { cortado: boolean }).cortado !== cortado) throw new Error(`não consegui mudar o caminho do sistema ${s} (${v.status})`);
   }
 
+  /** Um pedido do time do sistema, com a sessão dele. Os atalhos do teste (/__teste) usam a chave no cabeçalho. */
   local(s: Sistema, caminho: string, corpo: unknown) {
+    if (!caminho.startsWith("/__teste/")) return this.timeDoSistema[s].ir(`${urlWeb(s)}${caminho}`, { metodo: "POST", json: corpo });
     return new Navegador().ir(`${urlWeb(s)}${caminho}`, { metodo: "POST", json: corpo, cabecalhos: { "x-chave-local": this.seg.chaveSistema[s] } });
   }
 
@@ -699,6 +743,17 @@ export interface TentativaDireta {
   status: number;
   corpo: string;
   fim: string;
+}
+
+/** O código de 6 números que o aplicativo do celular mostra agora para uma chave (RFC 6238: SHA-1, 30 segundos). */
+export function codigoTotp(chave: string, agora = Date.now()): string {
+  const letras = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bits = [...chave.toUpperCase().replace(/=+$/, "")].map((l) => letras.indexOf(l).toString(2).padStart(5, "0")).join("");
+  const segredo = Buffer.from((bits.match(/.{8}/g) ?? []).map((b) => parseInt(b, 2)));
+  const passo = Buffer.alloc(8);
+  passo.writeBigUInt64BE(BigInt(Math.floor(agora / 30_000)));
+  const h = createHmac("sha1", segredo).update(passo).digest();
+  return String((h.readUInt32BE(h[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 export interface LinkDeConfirmacao {

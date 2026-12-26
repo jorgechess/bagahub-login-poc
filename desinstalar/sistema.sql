@@ -66,7 +66,8 @@ create or replace function public.gancho_antes_de_criar(event jsonb) returns jso
 language sql immutable as $$ select '{}'::jsonb $$;
 
 drop table public.hub_estado, public.hub_sessao, public.hub_quarentena, public.hub_reserva, public.hub_ligacao_pendente,
-  public.hub_credencial, public.hub_protecao, public.hub_convivencia, public.hub_virada, public.hub_aviso_guardado;
+  public.hub_credencial, public.hub_protecao, public.hub_convivencia, public.hub_virada, public.hub_aviso_guardado,
+  public.hub_senha, public.hub_time;
 -- hub_bloqueio fica só com quem segue bloqueado.
 
 drop function
@@ -84,9 +85,11 @@ drop function
   public.amr_tem_oauth(jsonb), public.entrada_social_de_sempre(uuid), public.sessao_nao_e_de_sempre(uuid, jsonb),
   public.encerrar_todas_as_sessoes(uuid), public.deve_bloquear(uuid), public.acertar_bloqueio(uuid),
   public.bloqueio_acompanha(), public.conferir_bloqueios(), public.liberar_para_o_hub(uuid),
-  public.registrar_conta_do_hub(uuid), public.confirmar_senha_nova(uuid, uuid, text), public.concluir_virada(uuid, uuid, uuid),
+  public.registrar_conta_do_hub(uuid), public.confirmar_senha_nova(uuid, uuid, text, bigint), public.concluir_virada(uuid, uuid, uuid, bigint),
   public.tirar_do_grupo(uuid, text), public.pessoas_no_grupo(), public.pessoas_a_conferir(),
   public.conferir_desligamento(interval), public.identidade_social(uuid), public.retirada_de_novo(uuid),
-  public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid);
+  public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid), public.senha_nao_vale(uuid), public.definir_senha(uuid, text),
+  public.receber_senha_do_hub(uuid, text, bigint), public.senha_anunciada(uuid, uuid, bigint, uuid),
+  public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub();
 
 commit;

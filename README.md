@@ -92,7 +92,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 0 | Três Supabase sobem juntos no mesmo executor, e o sistema aceita o Hub como provedor? | 0.1, 0.2a | |
 | 1 | Entrou no Hub uma vez: o segundo sistema abre sem senha? | 1 | 1h |
 | 2 | A senha embaralhada (bcrypt) de um sistema entra no Hub sem a pessoa trocar? | 2 | |
-| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
+| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.equipe.etapa; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
 | 4 | Quem não é cadastrado, ou não tem acesso, fica de fora, inclusive aprovando direto pela API? | 4a, 4b, 4f, 4g | 4c, 4d, 4e, 4h, 4i |
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
 | 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e |
@@ -138,9 +138,9 @@ Qualquer pessoa pode falar direto com o Auth de um sistema e com a API de dados 
 
 Quem sabe a senha antiga de uma conta ainda não ligada consegue abrir a sessão da primeira ligação. Ela não lê nada, mas falava com o Auth, e podia trocar a senha e o e-mail. Exigir a senha atual não resolve: ele a conhece. O gatilho em `auth.users` recusa a troca de senha, e-mail ou telefone enquanto a primeira ligação está pendente, enquanto existe na conta alguma sessão que não nasceu pelo Hub, enquanto a reserva está ligada, e por 2 minutos depois de qualquer dessas situações acabar (um pedido já em curso no Auth não pode passar).
 
-- **A dona, dentro pelo Hub, troca normalmente**, passados os 2 minutos da primeira ligação. A troca de e-mail precisa ser pedida com PKCE: sem ele, o Auth abre uma sessão no fim da confirmação, o gancho a nega e a troca é desfeita.
+- **A dona troca a senha no Hub**, e só lá (ver "Uma senha só"). O e-mail ela troca no sistema, dentro pelo Hub, passados os 2 minutos da primeira ligação. A troca de e-mail precisa ser pedida com PKCE: sem ele, o Auth abre uma sessão no fim da confirmação, o gancho a nega e a troca é desfeita.
 - **O time** usa a função `trocar_senha_pelo_time`, que vale sempre e encerra as sessões da conta. A API de administrador do Auth também é recusada nas situações acima.
-- **O que isto não fecha:** a senha antiga continua abrindo a reserva, com leitura, até ser trocada. Numa instalação real, pedir uma senha nova logo depois da primeira ligação.
+- **O que isto não fechava:** a senha antiga abria a reserva até ser trocada. Com a convivência instalada, a virada exige a senha nova.
 
 ### Os dois logins convivendo
 
@@ -153,7 +153,7 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 | Virou | Não entra; a senha nova abre só a reserva | É a entrada dela, com todas as regras acima |
 | Retirada depois de virar, ou pelo time | Bloqueada | Bloqueada |
 
-- **A virada é inteira ou não acontece.** Precisa de uma entrada pelo Hub conferida e da senha nova confirmada. Uma transação só troca a senha, encerra as sessões antigas, apaga pedidos guardados e liga as proteções. Parou antes, nada mudou. **O envio da senha nova pelo Hub ainda não existe**: sem ele, a virada para em "falta criar a senha nova".
+- **A virada é inteira ou não acontece.** Precisa de uma entrada pelo Hub conferida e da senha nova confirmada. Uma transação só troca a senha, encerra as sessões antigas, apaga pedidos guardados e liga as proteções. Parou antes, nada mudou. A senha nova vem do Hub (ver "Uma senha só").
 - **Quem não virou não depende do Hub.** Se uma tabela ou função daqui falhar, essa pessoa continua entrando e lendo, e quem virou ou foi retirado fica de fora. O que separa os dois nessa hora é uma marca na conta do Auth (`app_metadata`).
 - **O bloqueio de quem foi retirado mora também na conta do Auth** (`banned_until`), e sobrevive ao gancho desligado e à desinstalação. O bloqueio que o time já tinha posto por outro motivo é devolvido como estava. Efeito a saber: o Auth recusa a pessoa bloqueada antes de a página conferir, então a própria entrada não a devolve mais. Se o aviso da devolução se perder, quem a devolve é a pergunta que o vigia faz ao Hub a cada volta.
 - **Tirar uma pessoa do grupo** pergunta ao Hub na hora. Ativa: volta ao login de sempre com a senha que a conta tem. Retirada, sem resposta do Hub, ou criada pelo Hub e sem senha: fica bloqueada até o time agir.
@@ -173,11 +173,47 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 
 O 5e mudou: a segunda parte media a entrada pelo Hub devolvendo o acesso sozinha; agora mede o vigia. Nos outros casos, as contas nascem já viradas, para medirem o que sempre mediram. **Nada disto rodou ainda contra o Supabase.** A `prova-hospedada/` instala só a primeira migração, num commit fixo, e continua valendo como está; para repeti-la com a convivência, falta uma lista de conferência das funções novas.
 
+### Uma senha só
+
+Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige uma nova, e ela passa a valer no Hub e em cada sistema ligado.
+
+- **O caminho.** O banco do Hub grava a senha e dá a ela um número que só cresce. O Hub manda a cada sistema só o embaralhado (bcrypt) e o número, pelo canal dos avisos, com nova tentativa. Antes da virada o sistema só guarda, por 15 minutos; depois dela, põe na conta na hora.
+- **O número resolve a ordem.** Envio repetido não muda nada, e um atrasado não passa por cima de um mais novo. O Hub manda sempre a senha que vale na hora do envio.
+- **Por fora não troca.** Um gatilho em `auth.users`, no Hub e no sistema, recusa a troca feita direto no Auth, pela pessoa, pela API de administrador ou pelo painel.
+- **Quem não recebeu percebe.** Em toda consulta o Hub diz o número da senha que vale. O sistema que está atrás para de aceitar a antiga na reserva, encerra as sessões da conta e pede a nova. Vale também para um sistema restaurado de uma cópia.
+- **A escolha escrita:** um sistema que não recebeu o envio **e** não consegue perguntar ao Hub não tem como saber da troca, e a reserva dele ainda abre com a senha de antes. O Hub mostra isso ao time em `/equipe/senhas`. O contrário (recusar a troca enquanto um sistema estiver fora do ar) deixaria a pessoa presa a uma senha que pode ter vazado.
+- **Conta criada pelo Hub** abre a reserva a partir do momento em que a pessoa escolhe a senha dela. **Conta que mudou de pessoa** não abre com a senha da anterior.
+- **O time manda trocar** em `/equipe/senha`, com ou sem uma provisória. A provisória não vai a sistema nenhum, e a pessoa não pode voltar para a senha de antes.
+
+| Parou em | No Hub vale | No sistema vale | Quem resolve |
+|---|---|---|---|
+| Antes de o Hub gravar | a de antes | a de antes | a pessoa repete |
+| O sistema fora do ar, ou a resposta se perdeu | a nova | a de antes, no login de sempre | o Hub reenvia sozinho; a pessoa entra de novo |
+| Criou a senha e não foi ao sistema, ou os 15 minutos venceram | a nova | a de antes, no login de sempre | a próxima entrada manda de novo |
+| A virada falhou no fim | a nova | a de antes, no login de sempre | a pessoa entra de novo |
+| A virada valeu e a resposta se perdeu | a nova | a nova | a pessoa entra de novo |
+
+### O time, com segunda etapa
+
+- **No Hub**, papel de equipe e de dono vale só na sessão que passou pelo código do celular. Quem confere é o banco (`papel_em_vigor`), pela sessão e pelo aparelho que um dono autorizou. Só com a senha, a conta de um dono é a de um jogador.
+- **Só um dono dá papel**, e só a quem já ligou a segunda etapa. Nem a chave do servidor muda papel. O primeiro dono é nomeado no painel do banco (`nomear_dono_pelo_painel`).
+- **Perdeu o celular:** um dono tira a segunda etapa, e a pessoa sai do time. Ela entra como jogador, liga o aparelho novo, e um dono devolve o papel depois de conferir com ela. Dono único: pelo painel do banco. Por isso convém ter dois.
+- **No sistema**, o time entra com o login de sempre, com a conta dele, e precisa estar em `hub_time`. A chave única no cabeçalho deixou de valer. Conta do time não vira para o Hub: ela é a que age quando o Hub cai, e assim ninguém do Hub consegue tomar a conta de quem manda no sistema.
+
+| Caso (modo com-gatilho) | O que faz | Controle |
+|---|---|---|
+| 3.senha.nova | Cria a senha pela página do Hub e entra no sistema: o valor guardado é o mesmo, e a de antes não entra em lugar nenhum | A nova entra no Hub e na reserva |
+| 3.senha.direta | Quatro trocas por fora: no Hub e no sistema, pela pessoa e pelo administrador | A troca pela página, na mesma conta, passou |
+| 3.senha.atraso | Corta o caminho, troca, vê a diferença na lista do time, religa e espera | As senhas estavam iguais antes e ficam diferentes no corte |
+| 3.equipe.etapa | O dono só com a senha abre uma rota do time e tenta ligar outro aparelho | Com o código do aparelho dele, a rota abre |
+
+**Nada disto rodou ainda contra o Supabase.** Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
+
 ### Casos da segunda leva
 
 | Caso | Modo | O que faz | Controle |
 |---|---|---|---|
-| 3.credencial | os dois | Com a sessão da primeira ligação, tenta trocar a senha e o e-mail, antes e depois de a dona ligar a conta | A dona, dentro pelo Hub, troca a senha pelo mesmo caminho; a nova abre a reserva e a antiga não |
+| 3.credencial | os dois | Com a sessão da primeira ligação, tenta trocar a senha e o e-mail, antes e depois de a dona ligar a conta | A dona troca a senha no Hub, e ela chega à mesma conta; a nova abre a reserva e a antiga não. Direto no sistema, nem ela troca mais |
 | 3.renovacao | os dois | Tira uma sessão só do registro do sistema, deixando-a no Auth, e tenta renovar: quem recusa tem de ser o gancho | A mesma sessão renovava e lia antes |
 | 3e (refeito) | os dois | A tentativa pela sessão do Hub agora usa PKCE. Antes, mesmo sem a proteção do e-mail, o gancho do token teria desfeito a troca | Outra conta ligada, pelo mesmo caminho, troca para um endereço comum |
 | 3.fecha | com-gatilho | Desliga os gatilhos de um sistema: a entrada para, direto e pela página, e a primeira ligação também; quem está dentro continua e a reserva abre. Religa: segue parada até a espera passar (o teste adianta o relógio) | A mesma entrada funciona antes e depois |
@@ -230,7 +266,8 @@ Quem prova o resto é a execução com os três Supabase.
 ## Limites desta prova
 
 - O servidor web é mínimo (`node:http`, sessão em memória) e as chamadas ao Supabase são HTTP puro. Serve para o teste, não para uso.
-- Qualquer membro do time fictício cadastra pessoa com qualquer papel; os identificadores recebidos não são validados antes de entrar em filtros; o cookie de sessão não é trocado no login. Tudo isso teria de ser resolvido antes de qualquer uso real.
+- Um sistema ligado recebe o embaralhado da senha de cada pessoa que tem acesso a ele, e ela é a mesma do Hub. Quem roubar o banco de um sistema pode tentar adivinhar senhas fracas fora do ar e usá-las no Hub. Ligar um sistema de terceiro pede essa conversa antes.
+- O time do sistema entra só com a senha dele: a segunda etapa existe no Hub, não no sistema.
 - Um sistema ligado ao Hub consegue ler a conta da pessoa no Hub com o token que recebe (`GET /auth/v1/user`), inclusive as identidades que ela ligou. O teste 4h mede isso.
 - A conferência da conta mora no banco do sistema (ver "Onde mora a conferência da conta"); a do servidor é a segunda. O que continua só no servidor do sistema ou do Hub, e pode ser pulado por quem fala direto com o Auth: a página de consentimento (quem barra é o gancho do token do Hub), a checagem de colisão ao cadastrar e ao confirmar conta (quem barra é o banco do sistema), a renovação da conferência a cada 60 segundos (sem ela a trava fecha sozinha em 240) e a faxina.
 - Sessão aberta antes de a migração entrar não está registrada: não lê, não renova e não troca a senha. Ainda assim, numa instalação real, encerrá-las todas na virada: enquanto existem, falam com o Auth. E cadastrar o Hub como provedor só depois da migração.

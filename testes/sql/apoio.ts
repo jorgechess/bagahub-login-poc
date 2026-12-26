@@ -49,7 +49,17 @@ create table auth.sessions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null,
   oauth_client_id uuid,
+  factor_id uuid,
+  aal text default 'aal1',
   created_at timestamptz default now()
+);
+create table auth.mfa_factors (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users (id) on delete cascade,
+  friendly_name text,
+  factor_type text not null default 'totp',
+  status text not null default 'unverified',
+  created_at timestamptz not null default now()
 );
 create table auth.flow_state (
   id uuid primary key default gen_random_uuid(),
@@ -99,6 +109,21 @@ export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promis
   await db.exec(migracao(qual));
   if (mundo.todosViraram && qual !== "hub") await db.exec(migracaoDaConvivencia(qual) + TODA_CONTA_NASCE_VIRADA);
   return db;
+}
+
+/** O Hub como ele passa a se instalar: as duas migrações. */
+export async function bancoDoHub(): Promise<PGlite> {
+  const db = await novoBanco("hub");
+  await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261225000001_senha_e_equipe.sql"), "utf8"));
+  return db;
+}
+
+/** Uma sessão do Hub que passou pela segunda etapa, com o aparelho autorizado. Devolve as declarações do token dela. */
+export async function sessaoDaEquipe(db: PGlite, pessoa: string): Promise<Record<string, unknown>> {
+  const fator = (await db.query<{ id: string }>("insert into auth.mfa_factors (user_id, status) values ($1, 'verified') returning id", [pessoa])).rows[0]!.id;
+  await db.query("insert into fatores_da_equipe (pessoa_id, fator_id) values ($1, $2) on conflict (pessoa_id) do update set fator_id = excluded.fator_id", [pessoa, fator]);
+  const sessao = (await db.query<{ id: string }>("insert into auth.sessions (user_id, aal, factor_id) values ($1, 'aal2', $2) returning id", [pessoa, fator])).rows[0]!.id;
+  return { sub: pessoa, role: "authenticated", session_id: sessao, aal: "aal2" };
 }
 
 /** O sistema como ele passa a se instalar: as duas migrações, e nenhuma conta liberada. */

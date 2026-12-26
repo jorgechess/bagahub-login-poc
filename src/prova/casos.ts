@@ -54,7 +54,7 @@ async function acessoDoHub(m: Mundo, p: PessoaTeste): Promise<string> {
 /** Cadastra no Hub uma pessoa sem conta em sistema nenhum. */
 async function cadastrar(m: Mundo, nick: string, extra: Record<string, unknown> = {}): Promise<PessoaTeste> {
   const senha = segredoAleatorio(18);
-  const r = await m.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick, senha, ...extra });
+  const r = await m.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick, senha, trocar_senha: false, ...extra });
   if (r.status !== 201 || !r.corpo.id || !r.corpo.email) throw new Error(`cadastro de ${nick} falhou (${r.status})`);
   const p: PessoaTeste = { nick, hubId: r.corpo.id, senha, email: r.corpo.email, conta: {} };
   m.pessoas.set(nick, p);
@@ -415,7 +415,7 @@ export const GRUPOS: Grupo[] = [
       const origem = await m.sis.a.admin.criarUsuario({ email: enderecoInterno("origem_senha"), password: senha, email_confirm: true });
       if (!origem.ok || !origem.corpo.id) throw new Error("conta de origem não criada no Sistema A");
       const hash = m.sql("a", `select encrypted_password from auth.users where id = ${Mundo.uuid(origem.corpo.id)}`)[0]![0]!;
-      const cad = await m.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick: "senha_teste", password_hash: hash });
+      const cad = await m.time<{ id?: string; email?: string }>("/equipe/pessoas", { nick: "senha_teste", password_hash: hash, trocar_senha: false });
       const entrou = cad.corpo.email ? (await m.hub.auth.senha(cad.corpo.email, senha)).ok : false;
       const comSenhaErrada = cad.corpo.email ? (await m.hub.auth.senha(cad.corpo.email, segredoAleatorio(18))).ok : true;
       const noHub = cad.corpo.id ? m.sql("hub", `select encrypted_password from auth.users where id = ${Mundo.uuid(cad.corpo.id)}`)[0]?.[0] : null;
@@ -424,7 +424,7 @@ export const GRUPOS: Grupo[] = [
       for (const prefixo of ["$2a$", "$2b$", "$2y$"]) {
         const s = segredoAleatorio(18);
         const h = bcrypt.hashSync(s, 10).replace(/^\$2[aby]\$/, prefixo);
-        const r = await m.time<{ email?: string }>("/equipe/pessoas", { nick: `fmt_${prefixo.slice(1, 3)}`, password_hash: h });
+        const r = await m.time<{ email?: string }>("/equipe/pessoas", { nick: `fmt_${prefixo.slice(1, 3)}`, password_hash: h, trocar_senha: false });
         formatos[prefixo] = r.corpo.email ? (await m.hub.auth.senha(r.corpo.email, s)).ok : false;
       }
       const evidencia = { cadastro: cad.status, entrouComASenhaAntiga: entrou, senhaErradaRecusada: !comSenhaErrada, mesmoValorNoHub: noHub === hash, prefixoDeOrigem: hash.slice(0, 4), formatos };
@@ -981,7 +981,7 @@ export const GRUPOS: Grupo[] = [
       {
         const antes = m.contarContas("a");
         const senha = segredoAleatorio(18);
-        const cad = await m.time<{ email?: string }>("/equipe/pessoas", { nick: "naoconf_teste", senha, sem_confirmar: true });
+        const cad = await m.time<{ email?: string }>("/equipe/pessoas", { nick: "naoconf_teste", senha, trocar_senha: false, sem_confirmar: true });
         const r = cad.corpo.email ? await m.hub.auth.senha(cad.corpo.email, senha) : null;
         const evidencia = { loginNoHub: r?.status, contasNoA: [antes, m.contarContas("a")] };
         if (r === null || r.ok || m.contarContas("a") !== antes) reg("3f", { estado: "falhou", evidencia, motivo: "conta com e-mail não confirmado conseguiu sessão no Hub" });
@@ -1281,20 +1281,24 @@ export const GRUPOS: Grupo[] = [
         const donaLogoDepois = await tentar(dona.acesso, { password: segredoAleatorio(18) }); // a folga de 2 minutos vale para ela também
         m.vencerTravaDaSenha("b", conta.id);
         const nova = segredoAleatorio(18);
-        const daDona = await tentar(dona.acesso, { password: nova });
-        const donaTrocou = daDona.ok && m.senhaNoBanco("b", conta.id) !== original;
+        // Direto no sistema, nem a dona troca mais, passada a trava: a senha é uma só, e é trocada no Hub.
+        const donaDireto = await tentar(dona.acesso, { password: segredoAleatorio(18) });
+        const pelaPagina = await m.trocarSenhaNoHub(dona.nav, wanda, nova);
+        const chegouEmS = await m.esperar(() => m.senhaNoBanco("b", conta.id) !== original, 30, 1);
+        const donaTrocou = pelaPagina && chegouEmS !== null && m.mesmaSenhaNosDois(wanda, "b");
         // A reserva não pode quebrar: com ela ligada, a senha nova abre e a antiga não; e ninguém troca senha.
         let reserva = { comANova: false, comAAntiga: false, trocaComAReservaLigada: null as Troca | null };
         await m.local("b", "/local/reserva", { ligado: true, horas: 1 });
         try {
-          reserva = { comANova: (await m.sis.b.auth.senha(conta.email, nova)).ok, comAAntiga: (await m.sis.b.auth.senha(conta.email, conta.senha)).ok, trocaComAReservaLigada: await tentar(dona.acesso, { password: segredoAleatorio(18) }) };
+          const pelaReserva = await m.sis.b.auth.senha(conta.email, nova);
+          reserva = { comANova: pelaReserva.ok, comAAntiga: (await m.sis.b.auth.senha(conta.email, conta.senha)).ok, trocaComAReservaLigada: pelaReserva.ok ? await tentar(pelaReserva.corpo.access_token, { password: segredoAleatorio(18) }) : null };
         } finally {
           await m.local("b", "/local/reserva", { ligado: false });
         }
-        const tentativas = [antesDeLigar.senha, antesDeLigar.email, depoisDeLigar, donaLogoDepois, ...(reserva.trocaComAReservaLigada ? [reserva.trocaComAReservaLigada] : [])];
+        const tentativas = [antesDeLigar.senha, antesDeLigar.email, depoisDeLigar, donaLogoDepois, donaDireto, ...(reserva.trocaComAReservaLigada ? [reserva.trocaComAReservaLigada] : [])];
         reg("3.credencial", {
           ...vereditoDaCredencial({ tentativas, senhaIntacta, bancoRecusa, donaTrocou, reservaComASenhaNova: reserva.comANova, reservaComASenhaAntiga: reserva.comAAntiga }),
-          evidencia: { antesDeLigar, oBancoAceitariaATroca: bancoRecusa, depoisDeADonaLigar: depoisDeLigar, senhaIntacta, donaNosPrimeiros2Minutos: donaLogoDepois, controleDonaTrocou: { ...daDona, mudouNoBanco: donaTrocou }, reserva, relogioAdiantado: "a trava de 2 minutos depois da primeira ligação foi vencida pelo teste" },
+          evidencia: { antesDeLigar, oBancoAceitariaATroca: bancoRecusa, depoisDeADonaLigar: depoisDeLigar, senhaIntacta, donaNosPrimeiros2Minutos: donaLogoDepois, donaDiretoNoSistema: donaDireto, controleDonaTrocouNoHub: { pelaPagina, chegouEmS, iguaisNosDois: donaTrocou }, reserva, relogioAdiantado: "a trava de 2 minutos depois da primeira ligação foi vencida pelo teste" },
         });
       } catch (e) {
         reg("3.credencial", { estado: "erro", motivo: `o caso parou: ${mensagem(e)}` });
@@ -1480,7 +1484,7 @@ export const GRUPOS: Grupo[] = [
 
   // -------------------------------------------------------------------------- a convivência dos dois logins
   {
-    // Só no modo padrão, no Sistema A. A senha nova é entregue por SQL: o envio dela pelo Hub ainda não existe.
+    // Só no modo padrão, no Sistema A. A senha nova é criada pela página do Hub, que a manda ao sistema.
     nome: "3 · convivência dos dois logins e volta atrás",
     precisaProvedor: true,
     previstos: [
@@ -1490,6 +1494,10 @@ export const GRUPOS: Grupo[] = [
       c("3.convive.bloqueio", 3, false, "O bloqueio na conta do Auth recusa senha e renovação sozinho, sem depender do gancho"),
       c("3.convive.nova", 3, false, "Conta criada pelo servidor sem senha: o Auth sorteia uma, e o banco a reconhece como nova"),
       c("3.convive.social", 3, false, "Entrada social própria e Hub não ficam na mesma conta: liberar recusa, e a ligação é recusada dos dois lados"),
+      c("3.senha.nova", 3, false, "A senha criada no Hub vale nos dois lugares: a de antes não entra em nenhum, e a reserva abre com a nova"),
+      c("3.senha.direta", 3, false, "Trocar a senha direto no Auth, no Hub e no sistema, pela pessoa e pelo administrador, é recusado"),
+      c("3.senha.atraso", 3, false, "Com o caminho cortado a troca vale no Hub, o time vê o que falta, e o sistema recebe sozinho quando o caminho volta"),
+      c("3.equipe.etapa", 3, false, "Dono sem a segunda etapa não faz nada de equipe; com ela, faz; e quem só tem a senha não liga outro aparelho"),
     ],
     async rodar(m, reg) {
       const s = "a" as const;
@@ -1498,7 +1506,6 @@ export const GRUPOS: Grupo[] = [
       const auth = m.sis.a.auth;
       const ligadas = () => m.identidadesHubNoBanco(s, conta.id).length;
       const novaSenha = segredoAleatorio(18);
-      const novaEmbaralhada = bcrypt.hashSync(novaSenha, 10);
       const nav = new Navegador();
       await m.entrarNoHub(nav, p.nick, p.senha);
 
@@ -1518,7 +1525,7 @@ export const GRUPOS: Grupo[] = [
       const senhaAntes = m.senhaNoBanco(s, conta.id);
       const parou = await m.entrarPeloHub(nav, p, s);
       const noMeio = { pagina: parou.status, motivo: motivoDaPagina(parou.texto), situacao: m.situacaoDaConta(s, conta.id), senhaIntacta: m.senhaNoBanco(s, conta.id) === senhaAntes, sessaoDeSempreLe: await m.bancoEntrega(s, aberta.corpo.access_token), loginDeSempre: (await auth.senha(conta.email, conta.senha)).status };
-      const confirmou = m.confirmarSenhaNova(s, conta.id, p.hubId, novaEmbaralhada);
+      const confirmou = (await m.trocarSenhaNoHub(nav, p, novaSenha)) ? m.situacaoDaSenha(p, s) : "a página não trocou";
       const virou = await m.entrarPeloHub(nav, p, s);
       const renovaAntiga = await auth.renovar(aberta.corpo.refresh_token);
       const depois = {
@@ -1541,7 +1548,7 @@ export const GRUPOS: Grupo[] = [
       await m.esperarSuspensao(s, conta.id);
       await m.local(s, "/local/grupo/liberar", { user_id: conta.id });
       const outraSenha = segredoAleatorio(18);
-      m.confirmarSenhaNova(s, conta.id, p.hubId, bcrypt.hashSync(outraSenha, 10));
+      if (!(await m.trocarSenhaNoHub(nav, p, outraSenha))) throw new Error("a segunda troca de senha no Hub não aconteceu");
       const revirou = m.entrouNoSistema(await m.entrarPeloHub(nav, p, s), s);
       await m.retirar(p, s);
       const caiu = await m.esperar(() => m.estadoNoSistema(s, conta.id)?.ativo === false, 30);
@@ -1574,7 +1581,7 @@ export const GRUPOS: Grupo[] = [
         const semSocial = (await liberar()).status; // controle
         const entre = { ligou: m.ligarSocial(s, id), peloHub: (await m.entrarPeloHub(navQ, q, s)).status, ligacoesDoHub: m.identidadesHubNoBanco(s, id).length };
         m.tirarSocial(s, id);
-        m.confirmarSenhaNova(s, id, q.hubId, bcrypt.hashSync(segredoAleatorio(18), 10));
+        if (!(await m.trocarSenhaNoHub(navQ, q, segredoAleatorio(18)))) throw new Error("a troca de senha no Hub não aconteceu");
         const virou = m.entrouNoSistema(await m.entrarPeloHub(navQ, q, s), s); // controle: pelo mesmo caminho, sem a social
         const depois = m.ligarSocial(s, id);
         const evidencia = { antesDeLiberar: antes, controleLiberar: semSocial, entreALiberacaoEAVirada: entre, controleVirou: virou, depoisDaVirada: depois };
@@ -1595,6 +1602,74 @@ export const GRUPOS: Grupo[] = [
         const evidencia = { controleAntes: antes.status, senha: senha.status, recusa: JSON.stringify(senha.corpo).slice(0, 200), renovacao: renovar?.status ?? null, controleDepois: livre.status };
         if (!antes.ok || !livre.ok || senha.status >= 500 || (renovar !== null && renovar.status >= 500)) reg("3.convive.bloqueio", { estado: "erro", evidencia, motivo: "um controle falhou, ou o Auth respondeu com erro do servidor: isso não é recusa" });
         else reg("3.convive.bloqueio", veredito(!senha.ok && renovar !== null && !renovar.ok, evidencia, "o Auth deixou entrar ou renovar uma conta com o bloqueio posto"));
+      }
+
+      // A senha nos dois lugares, com o Auth de verdade nos dois. Em memória, quem confere a senha é a imitação dele.
+      {
+        const r = await m.semearPessoa("rute_teste", { a: "existente" }, { naoVirou: true });
+        const cr = r.conta.a!;
+        const navR = new Navegador();
+        const [antigaDoHub, antigaDoSistema, nova] = [r.senha, cr.senha, segredoAleatorio(18)];
+        await m.entrarNoHub(navR, r.nick, r.senha);
+        const lib2 = await m.local(s, "/local/grupo/liberar", { user_id: cr.id });
+        const trocou = await m.trocarSenhaNoHub(navR, r, nova);
+        const entrou = m.entrouNoSistema(await m.entrarPeloHub(navR, r, s), s);
+        const iguais = m.mesmaSenhaNosDois(r, s);
+        await m.local(s, "/local/reserva", { ligado: true, horas: 1 });
+        let reserva = { nova: 0, antiga: 0 };
+        let direto: Record<string, { status: number; recusa: string }> = {};
+        const resumo = (x: { ok: boolean; status: number; corpo: unknown }) => ({ status: x.status, recusa: x.ok ? "" : JSON.stringify(x.corpo).slice(0, 250) });
+        try {
+          const pelaReserva = await auth.senha(cr.email, nova);
+          reserva = { nova: pelaReserva.status, antiga: (await auth.senha(cr.email, antigaDoSistema)).status };
+          const noHub = await m.hub.auth.senha(r.email, nova);
+          if (noHub.ok) direto = { hubPelaPessoa: resumo(await m.hub.auth.atualizar(noHub.corpo.access_token, { password: segredoAleatorio(18) })) };
+          if (pelaReserva.ok) direto.sistemaPelaPessoa = resumo(await auth.atualizar(pelaReserva.corpo.access_token, { password: segredoAleatorio(18) }));
+        } finally {
+          await m.local(s, "/local/reserva", { ligado: false });
+        }
+        const noHub = { nova: (await m.hub.auth.senha(r.email, nova)).status, antiga: (await m.hub.auth.senha(r.email, antigaDoHub)).status };
+        const ev = { liberar: lib2.status, trocou, entrou, iguais, hub: noHub, reserva, situacao: m.situacaoDaSenha(r, s) };
+        if (lib2.status !== 200 || !trocou) reg("3.senha.nova", { estado: "erro", evidencia: ev, motivo: "o preparo falhou: a conta não foi liberada, ou a página do Hub não trocou a senha" });
+        else reg("3.senha.nova", veredito(entrou && iguais && noHub.nova === 200 && noHub.antiga === 400 && reserva.nova === 200 && reserva.antiga === 400, ev, "a senha nova não entrou em algum dos dois lugares, ou a de antes ainda entrou"));
+
+        // O administrador, com a chave de serviço, como faria o painel. O controle é a própria troca acima, que passou.
+        for (const [onde, cliente, id] of [["hub", m.hub.admin, r.hubId], ["sistema", m.sis[s].admin, cr.id]] as const) direto[`${onde}PeloAdministrador`] = resumo(await cliente.mudarUsuario(id, { password: segredoAleatorio(18) }));
+        const continuamIguais = m.mesmaSenhaNosDois(r, s);
+        const todas = Object.values(direto);
+        const evDireta = { direto, continuamIguais };
+        if (!trocou || todas.length !== 4 || todas.some((x) => x.status >= 500)) reg("3.senha.direta", { estado: "erro", evidencia: evDireta, motivo: "faltou uma das quatro tentativas, ou o Auth respondeu com erro do servidor: isso não é recusa" });
+        else reg("3.senha.direta", veredito(todas.every((x) => x.status === 403) && continuamIguais, evDireta, "uma troca feita por fora passou, ou as duas senhas ficaram diferentes"));
+
+        // Caminho cortado. A pessoa já virou: a troca vale no Hub e o sistema fica para trás até o caminho voltar.
+        await m.cortarAvisos(s, true);
+        let cortado = { trocou: false, iguais: true, timeVe: false };
+        try {
+          const t = await m.trocarSenhaNoHub(navR, r, segredoAleatorio(18));
+          const lista = await m.equipe.ir(`${urlWeb("hub")}/equipe/senhas`);
+          cortado = { trocou: t, iguais: m.mesmaSenhaNosDois(r, s), timeVe: lista.status === 200 && lista.texto.includes(r.nick) };
+        } finally {
+          await m.cortarAvisos(s, false);
+        }
+        const chegouEmS = await m.esperar(() => m.mesmaSenhaNosDois(r, s), 90, 2);
+        const evAtraso = { cortado, chegouEmS };
+        if (!cortado.trocou || cortado.iguais) reg("3.senha.atraso", { estado: "erro", evidencia: evAtraso, motivo: "o preparo falhou: a troca não aconteceu, ou o corte não segurou o envio" });
+        else reg("3.senha.atraso", veredito(cortado.timeVe && chegouEmS !== null, evAtraso, "o time não viu a diferença, ou a senha não chegou sozinha em 90 s"));
+      }
+
+      // A segunda etapa, com o Auth de verdade: é ele que põe aal no token e o aparelho na sessão.
+      {
+        const semEtapa = new Navegador();
+        await m.entrarNoHub(semEtapa, m.dono.nick, m.dono.senha);
+        const senhas = async () => (await semEtapa.ir(`${urlWeb("hub")}/equipe/senhas`)).status;
+        const soSenha = await senhas();
+        const outroAparelho = await m.ligarSegundaEtapa(semEtapa);
+        await m.confirmarSegundaEtapa(semEtapa, m.chaveDoDono);
+        const comEtapa = await senhas();
+        const sessoes = m.sql("hub", `select count(*) from auth.sessions s join public.fatores_da_equipe f on f.fator_id = s.factor_id where s.user_id = ${Mundo.uuid(m.dono.hubId)} and s.aal::text = 'aal2'`)[0]![0];
+        const evidencia = { rotaDoTimeSoComASenha: soSenha, outroAparelhoSoComASenha: outroAparelho.chave === null ? outroAparelho.status : "o Hub deu a chave", rotaDoTimeComOCodigo: comEtapa, sessoesNaSegundaEtapa: Number(sessoes) };
+        if (comEtapa !== 200) reg("3.equipe.etapa", { estado: "erro", evidencia, motivo: "o controle falhou: com o código do aparelho, o dono também não abriu a rota do time" });
+        else reg("3.equipe.etapa", veredito(soSenha === 403 && outroAparelho.chave === null, evidencia, "a conta do dono agiu como time só com a senha, ou ligou outro aparelho sem o primeiro"));
       }
     },
   },

@@ -42,6 +42,7 @@ export interface Usuario {
   email_confirmed_at?: string;
   identities?: Identidade[];
   app_metadata?: Record<string, unknown>;
+  factors?: { id: string; status: string; factor_type?: string }[];
 }
 
 export class Auth {
@@ -102,8 +103,16 @@ export class Auth {
   consentir = (acesso: string, id: string, action: "approve" | "deny") =>
     this.post<{ redirect_url?: string }>(`/oauth/authorizations/${encodeURIComponent(id)}/consent`, { action }, acesso);
 
+  // Verificação em duas etapas, por aplicativo de códigos (TOTP).
+  ligarFator = (acesso: string, nome: string) => this.post<{ id?: string; totp?: { secret?: string; uri?: string } }>("/factors", { factor_type: "totp", friendly_name: nome }, acesso);
+  desafiarFator = (acesso: string, id: string) => this.post<{ id?: string }>(`/factors/${encodeURIComponent(id)}/challenge`, {}, acesso);
+  conferirFator = (acesso: string, id: string, challenge_id: string, code: string) => this.post<Tokens>(`/factors/${encodeURIComponent(id)}/verify`, { challenge_id, code }, acesso);
+
   // Administrador (só com a chave de serviço).
+  apagarFator = (usuario: string, id: string) =>
+    chamar<unknown>(`${this.base}/auth/v1/admin/users/${encodeURIComponent(usuario)}/factors/${encodeURIComponent(id)}`, { method: "DELETE", headers: this.cab() });
   criarUsuario = (corpo: Record<string, unknown>) => this.post<Usuario & { msg?: string; message?: string }>("/admin/users", corpo);
+  mudarUsuario = (id: string, corpo: Record<string, unknown>) => chamar<unknown>(`${this.base}/auth/v1/admin/users/${id}`, { method: "PUT", headers: this.cab(), body: JSON.stringify(corpo) });
   apagarUsuario = (id: string) => chamar<unknown>(`${this.base}/auth/v1/admin/users/${id}`, { method: "DELETE", headers: this.cab() });
   criarClienteOAuth = (corpo: Record<string, unknown>) => this.post<{ client_id?: string; client_secret?: string }>("/admin/oauth/clients", corpo);
   criarProvedor = (corpo: Record<string, unknown>) => this.post<{ id?: string; message?: string; msg?: string; error_code?: string }>("/admin/custom-providers", corpo);

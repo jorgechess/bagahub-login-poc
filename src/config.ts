@@ -57,6 +57,12 @@ export const MSG_CREDENCIAL = "não podem ser trocados agora";
 /** Gancho do token, na conta que o time ainda não abriu para o Hub (migração da convivência). */
 export const MSG_S2_NAO_LIBERADA = "ainda não abriu a entrada pelo Hub";
 
+/** A guarda da senha: no sistema, em conta que já virou; no Hub, em qualquer conta. */
+export const MSG_SENHA_NO_HUB = "A senha desta conta é trocada no Hub";
+export const MSG_SENHA_SO_PELA_PAGINA = "A senha do Hub só é trocada pela página do Hub";
+/** Gancho do token do sistema: a reserva não abre com senha que o Hub já trocou. */
+export const MSG_S2_SENHA_VENCIDA = "A senha desta conta mudou no Hub";
+
 export const JANELA_CONSULTA_S = 60;
 export const JANELA_BANCO_S = 240;
 export const PRAZO_S = 300;

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { como, evento, gancho, novoBanco, novoUsuario } from "./apoio.ts";
+import { bancoDoHub, como, evento, gancho, novoUsuario, sessaoDaEquipe } from "./apoio.ts";
 import { hashDaChave } from "../../src/lib/regras.ts";
 
 const CLIENTE_A = "11111111-1111-4111-8111-111111111111";
@@ -11,7 +11,7 @@ let db: PGlite;
 let dono: string, ana: string, dani: string, eva: string, inativa: string, semCadastro: string;
 
 beforeAll(async () => {
-  db = await novoBanco("hub");
+  db = await bancoDoHub();
   dono = await novoUsuario(db, "dono_teste@contas.interno.test");
   ana = await novoUsuario(db, "ana_teste@contas.interno.test");
   dani = await novoUsuario(db, "dani_teste@contas.interno.test");
@@ -92,9 +92,11 @@ describe("Permissões do Hub", () => {
     const r = await como<{ nick: string }>(db, "authenticated", { sub: ana }, "select nick from pessoas");
     expect(r.linhas.map((l) => l.nick)).toEqual(["ana_teste"]);
   });
-  it("a equipe lê todas", async () => {
-    const r = await como<{ nick: string }>(db, "authenticated", { sub: dono }, "select nick from pessoas");
+  it("a equipe lê todas, na sessão que passou pela segunda etapa; sem ela, só a própria linha", async () => {
+    const r = await como<{ nick: string }>(db, "authenticated", await sessaoDaEquipe(db, dono), "select nick from pessoas");
     expect(r.linhas.length).toBe(5);
+    const sem = await como<{ nick: string }>(db, "authenticated", { sub: dono }, "select nick from pessoas");
+    expect(sem.linhas.map((l) => l.nick)).toEqual(["dono_teste"]);
   });
   it("token de sistema (com client_id) não lê nenhuma tabela, nem a da própria pessoa", async () => {
     const claims = { sub: ana, client_id: CLIENTE_A };

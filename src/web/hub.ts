@@ -1,7 +1,8 @@
 // Páginas e servidor do Hub: login, troca de senha, consentimento, ligar Google, equipe e entrega de avisos.
 import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
 import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
-import { destinoSeguro, enderecoInterno, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce } from "../lib/regras.ts";
+import { randomBytes } from "node:crypto";
+import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
 import { criarApp, html, json, redirecionar, texto, type App, type Ctx } from "./mini.ts";
 
 export interface ConfigHub {
@@ -24,6 +25,37 @@ interface Pessoa {
   trocar_senha: boolean;
 }
 
+const SISTEMAS = ["a", "b"] as const satisfies readonly Sistema[];
+const ehSistema = (v: unknown): v is Sistema => (SISTEMAS as readonly unknown[]).includes(v);
+const PAPEIS_NO_SISTEMA = ["jogador", "coach", "admin"];
+/** Quantas vezes errar a senha atual, ou o código do celular, antes de a sessão acabar. */
+const ERROS_ATE_SAIR = 5;
+
+/** O que o sistema pode responder ao receber a senha. Fora desta lista, a resposta não vale. */
+const SITUACOES_DA_SENHA = ["valendo", "confirmada", "antiga", "sem_conta", "outra_pessoa", "nao_liberado", "bloqueada", "entrada_social", "senha_antiga"];
+/** O que dizer a quem está entrando quando o sistema não aceitou a senha dele. Nestes casos nada mudou no sistema. */
+const PORQUE_NAO_ENTRA: Record<string, string> = {
+  nao_liberado: "Este sistema ainda não abriu a entrada pelo Hub para você. Use o login de sempre dele.",
+  bloqueada: "Seu acesso está retirado neste sistema. Fale com o time.",
+  entrada_social: "Sua conta neste sistema tem outra entrada social ligada (Google, por exemplo). Use o login de sempre dele e fale com o time.",
+  sem_conta: "Sua conta neste sistema ainda não foi confirmada. Tente de novo em instantes ou fale com o time.",
+  outra_pessoa: "Sua conta neste sistema ainda não foi confirmada. Tente de novo em instantes ou fale com o time.",
+  sem_resposta: "O sistema não respondeu, e a mudança não aconteceu nele: lá, o seu login de sempre e a sua senha de sempre continuam valendo. No Hub já vale a senha nova. Tente de novo em instantes.",
+};
+/** O que o time lê sobre uma senha que não é a mesma nos dois lugares. */
+const O_QUE_FALTA_NA_SENHA: Record<string, string> = {
+  por_enviar: "a senha nova ainda não chegou ao sistema; o Hub continua tentando. Se a antiga vazou, retire o acesso no próprio sistema até ela chegar",
+  confirmada: "o sistema guardou a senha nova e espera a pessoa entrar pelo Hub; até lá, vale nele o login de sempre",
+  nao_liberado: "o sistema não abriu o Hub para esta pessoa: ela usa o login e a senha de lá",
+  bloqueada: "a pessoa está retirada no próprio sistema",
+  entrada_social: "a conta tem outra entrada social ligada no sistema; tire essa ligação lá",
+  antiga: "o sistema tem uma senha mais nova que a do Hub (o Hub foi restaurado de uma cópia?); peça à pessoa para trocar a senha",
+  sem_conta: "o sistema não tem conta desta pessoa; confira a ligação",
+  outra_pessoa: "no sistema, a conta está com outra pessoa; confira a ligação",
+  falta_a_pessoa_trocar: "o time mandou trocar, e a pessoa ainda não escolheu a nova; no sistema a de antes não abre mais a reserva",
+  trocada_por_fora: "a senha do Hub foi mudada fora da página. Mande a pessoa trocar",
+};
+
 /** Quantas vezes insistir quando o sistema diz que a conta está com outra pessoa (409). */
 const TENTATIVAS_NO_CONFLITO = 5;
 
@@ -41,7 +73,7 @@ export function depoisDaTentativa(status: number, erro: string | null, tentativa
 }
 
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
-  const app = criarApp("sid_hub");
+  const app = criarApp("sid_hub", cfg.web.startsWith("https://"));
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
@@ -59,13 +91,43 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     return p.ok ? (p.corpo[0] ?? null) : null;
   }
 
+  /** A API de dados com o token da própria pessoa: quem decide o que ela pode é o banco, pelo token conferido. */
+  const comoAPessoa = (c: Ctx) => new Dados(cfg.api, cfg.anon, c.sessao.tokens!.access_token);
+
+  /** O papel que vale nesta sessão. Sem a segunda etapa, "nenhum", qualquer que seja o papel da pessoa. */
+  async function papelEmVigor(c: Ctx): Promise<string> {
+    if (!c.sessao.tokens) return "nenhum";
+    const r = await comoAPessoa(c).rpc<string>("papel_em_vigor", {});
+    return r.ok && (r.corpo === "equipe" || r.corpo === "dono") ? r.corpo : "nenhum";
+  }
+
   async function exigirEquipe(c: Ctx): Promise<Pessoa | null> {
     const p = await pessoaDaSessao(c);
-    if (!p || !p.ativo || !["equipe", "dono"].includes(p.papel_hub)) {
-      json(c.res, 403, { erro: "só o time" });
+    if (!p || !p.ativo || (await papelEmVigor(c)) === "nenhum") {
+      json(c.res, 403, { erro: "só o time, com a segunda etapa" });
       return null;
     }
     return p;
+  }
+  /** Identificadores de fora: pessoa é UUID, sistema é da lista. Responde 400 e devolve null se não forem. */
+  function pessoaESistema(c: Ctx, f: Record<string, unknown>): { pessoaId: string; sistema: Sistema } | null {
+    if (ehUuid(f.pessoa_id) && ehSistema(f.sistema)) return { pessoaId: f.pessoa_id, sistema: f.sistema };
+    json(c.res, 400, { erro: "pessoa ou sistema inválido" });
+    return null;
+  }
+  /** Repassa a resposta de uma função que o banco executou com o token da pessoa: a recusa dele já vem com o motivo. */
+  function responderDoBanco(c: Ctx, r: { ok: boolean; status: number; corpo: unknown }, certo: unknown): void {
+    if (r.ok) return json(c.res, 200, certo);
+    const motivo = (r.corpo as { message?: unknown } | null)?.message;
+    json(c.res, [400, 403, 404, 409].includes(r.status) ? r.status : 500, { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" });
+  }
+  /** Conta um erro de senha ou de código nesta sessão. Passou do limite, a sessão acaba, aqui e no Auth. */
+  async function errou(c: Ctx, mensagem: string, titulo: string): Promise<void> {
+    c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
+    if (c.sessao.errosDeSenha < ERROS_ATE_SAIR) return html(c.res, 400, titulo, `<p id="erro">${texto(mensagem)}</p>`);
+    if (c.sessao.tokens) await auth.sairDaqui(c.sessao.tokens.access_token);
+    c.trocarSessao();
+    html(c.res, 401, titulo, `<p id="erro">Erros demais. Entre de novo.</p>`);
   }
 
   /** Nick -> e-mail interno da conta. Nick inválido, inexistente ou inativo vira endereço que não existe. */
@@ -90,7 +152,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   app.get("/", async (c) => {
     const p = await pessoaDaSessao(c);
-    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p>` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
+    const time = p && p.papel_hub !== "nenhum" ? `<a href="/conta/duas-etapas">Entrar como time</a>` : "";
+    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p><a href="/trocar-senha">Trocar a senha</a>${time}` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
   });
 
   app.get("/login", (c) => {
@@ -110,7 +173,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const next = destinoSeguro(f.next);
     const r = await auth.senha(await enderecoDoLogin(f.nick ?? ""), f.senha ?? "");
     if (!r.ok) return html(c.res, 401, "Não entrou", `<p id="erro">Nick ou senha incorretos.</p>`);
-    c.sessao.tokens = r.corpo;
+    c.trocarSessao({ tokens: r.corpo, provouSenha: true });
     const p = await pessoaDaSessao(c);
     if (p?.trocar_senha) return redirecionar(c.res, `/trocar-senha?next=${encodeURIComponent(next)}`);
     redirecionar(c.res, next);
@@ -134,31 +197,97 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
     if (!r.ok) return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
-    c.sessao.tokens = r.corpo;
-    redirecionar(c.res, c.sessao.fluxo === "ligar" ? "/conta" : (c.sessao.depois ?? "/"));
+    const para = c.sessao.fluxo === "ligar" ? "/conta" : (c.sessao.depois ?? "/");
+    c.trocarSessao({ tokens: r.corpo });
+    redirecionar(c.res, para);
   });
 
+  // A senha vale no Hub e em todos os sistemas. Quem a grava é o banco do Hub, numa transação só; daqui ela segue, já
+  // embaralhada, para cada sistema (entregarSenha). Direto no Auth o banco recusa a troca.
+  // A pessoa prova a senha atual: ou acabou de entrar com ela (troca obrigatória), ou digita de novo.
+  const precisaDaAtual = (c: Ctx, p: Pessoa) => !(p.trocar_senha && c.sessao.provouSenha === true);
+
   app.get("/trocar-senha", async (c) => {
-    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login");
+    const p = await pessoaDaSessao(c);
     const next = destinoSeguro(c.url.searchParams.get("next"));
-    html(c.res, 200, "Trocar a senha", `<form method="post" action="/trocar-senha"><input type="hidden" name="next" value="${texto(next)}">
-      <input name="senha" type="password" placeholder="nova senha"><button>Trocar</button></form>`);
+    if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(`/trocar-senha?next=${encodeURIComponent(next)}`)}`);
+    html(c.res, 200, "Criar a senha nova", `<p>Ela passa a valer no Hub e nos sistemas ligados a ele. Não pode ser a de agora.</p>
+      <form method="post" action="/trocar-senha"><input type="hidden" name="next" value="${texto(next)}">
+      ${precisaDaAtual(c, p) ? `<input name="atual" type="password" placeholder="senha atual">` : ""}
+      <input name="senha" type="password" placeholder="senha nova"><input name="repetir" type="password" placeholder="senha nova, de novo"><button>Trocar</button></form>`);
   });
 
   app.post("/trocar-senha", async (c) => {
     const p = await pessoaDaSessao(c);
     if (!p) return redirecionar(c.res, "/login");
     const f = await c.corpo();
-    const r = await auth.atualizar(c.sessao.tokens!.access_token, { password: f.senha ?? "" });
-    if (!r.ok) return html(c.res, 400, "Senha não trocada", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
-    await banco.mudar("pessoas", `id=eq.${p.id}`, { trocar_senha: false });
-    redirecionar(c.res, destinoSeguro(f.next));
+    const nao = (motivo: string, status = 400) => html(c.res, status, "Senha não trocada", `<p id="erro">${texto(motivo)}</p>`);
+    const senha = f.senha ?? "";
+    const g = await banco.rpc<{ atual: string | null; proibida: string | null } | null>("senha_para_conferir", { p_pessoa: p.id });
+    if (!g.ok || !g.corpo) return nao("Não consegui conferir a senha atual. Nada mudou; tente de novo.", 503);
+    if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, "A senha atual não confere.", "Senha não trocada");
+    const problema = problemaDaSenha(senha);
+    if (problema) return nao(problema);
+    if (f.repetir !== undefined && f.repetir !== senha) return nao("As duas senhas novas não são iguais.");
+    if ((await senhaConfere(senha, g.corpo.atual)) || (await senhaConfere(senha, g.corpo.proibida))) return nao("A senha nova precisa ser diferente da anterior.");
+
+    const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: numeroDaSessao(c.sessao.tokens!.access_token) });
+    if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return nao("Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", 409);
+    if (!r.ok || r.corpo !== "trocada") return nao("Não consegui trocar. Tente entrar com a senha nova; se não der, a de antes continua valendo.", 500);
+    c.sessao.errosDeSenha = 0;
+    // Já vale no Hub. Tenta entregar a todos agora; quem não responder recebe pela fila.
+    const entregas = await Promise.all(SISTEMAS.map(async (s) => ({ s, e: await entregarSenha(s, p.id) })));
+    const next = destinoSeguro(f.next);
+    if (next !== "/") return redirecionar(c.res, next);
+    const faltam = entregas.filter(({ e }) => !e.nada && !e.situacao).map(({ s }) => s.toUpperCase());
+    html(c.res, 200, "Senha trocada", `<p id="feito">A senha nova já vale no Hub.</p>${faltam.length > 0 ? `<p id="falta">Ainda não chegou ao sistema ${faltam.join(" e ")}: chega sozinha assim que ele responder.</p>` : ""}<a href="/">Voltar</a>`);
   });
 
   app.post("/sair", async (c) => {
     if (c.sessao.tokens) await auth.sair(c.sessao.tokens.access_token);
-    c.sessao.tokens = undefined;
+    c.trocarSessao();
     redirecionar(c.res, "/");
+  });
+
+  // ------------------------------------------------------------------------------------ a segunda etapa do time
+  // Qualquer pessoa pode ligar. Ela só dá poder a quem tem papel, e só o aparelho que um dono conferiu.
+
+  app.get("/conta/duas-etapas", async (c) => {
+    const p = await pessoaDaSessao(c);
+    if (!p) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
+    const u = await auth.usuario(c.sessao.tokens!.access_token);
+    const ligada = (u.corpo.factors ?? []).some((x) => x.status === "verified");
+    const papel = await papelEmVigor(c);
+    html(c.res, 200, "Segunda etapa", `<p id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : texto(papel)}</p>${
+      ligada
+        ? `<form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código do celular"><button>Confirmar</button></form>`
+        : `<form method="post" action="/conta/duas-etapas/ligar"><button>Ligar no meu celular</button></form>`
+    }`);
+  });
+
+  app.post("/conta/duas-etapas/ligar", async (c) => {
+    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
+    const r = await auth.ligarFator(c.sessao.tokens!.access_token, `aparelho-${randomBytes(4).toString("hex")}`);
+    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return html(c.res, 400, "Não ligou", `<p id="erro">Não consegui ligar a segunda etapa. Se você já tem uma e perdeu o celular, fale com um dono.</p>`);
+    c.sessao.fatorNovo = r.corpo.id;
+    html(c.res, 200, "Ligar a segunda etapa", `<p>Ponha esta chave no aplicativo de códigos do celular:</p><p id="chave">${texto(r.corpo.totp.secret)}</p>
+      <form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código que apareceu"><button>Confirmar</button></form>`);
+  });
+
+  app.post("/conta/duas-etapas/confirmar", async (c) => {
+    if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
+    const f = await c.corpo();
+    const acesso = c.sessao.tokens!.access_token;
+    const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
+    if (!fator) return html(c.res, 400, "Não confirmou", `<p id="erro">Ligue a segunda etapa primeiro.</p>`);
+    const codigo = (f.codigo ?? "").trim();
+    if (!/^\d{6}$/.test(codigo)) return errou(c, "O código tem 6 números.", "Não confirmou");
+    const d = await auth.desafiarFator(acesso, fator);
+    const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
+    if (!r?.ok || !r.corpo.access_token) return errou(c, "O código não confere.", "Não confirmou");
+    // O Auth sobe esta sessão de nível e encerra as outras. O número do cookie também troca.
+    c.trocarSessao({ tokens: r.corpo, provouSenha: c.sessao.provouSenha });
+    redirecionar(c.res, "/conta/duas-etapas");
   });
 
   // Consentimento. Cortesia, não trava: quem chamar a API direto pula esta página. A trava é o gancho do token.
@@ -182,6 +311,10 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       p.ativo &&
       sistema !== undefined &&
       (await banco.ler("acessos", `select=sistema_id&pessoa_id=eq.${p.id}&sistema_id=eq.${sistema}`)).corpo.length === 1;
+
+    // A senha nova vai na frente da pessoa. Se o sistema não a aceita, ela não segue: nada muda nele.
+    const barra = temAcesso ? await senhaAntesDeEntrar(sistema!, p.id) : null;
+    if (barra) return html(c.res, 403, "Ainda não", `<p id="erro">${texto(barra)}</p>`);
 
     if (!d.corpo.authorization_id && d.corpo.redirect_url) {
       // Consentimento antigo: o Auth já aprovou e devolveu só o endereço. Sem acesso, não segue.
@@ -260,6 +393,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const f = await c.json();
     const nick = String(f.nick ?? "");
     if (!nickValido(nick)) return json(c.res, 400, { erro: "nick fora do formato" });
+    // Ninguém nasce com papel: a pessoa liga a segunda etapa, e só então um dono o dá (/equipe/papel).
+    if (f.papel_hub !== undefined && f.papel_hub !== "nenhum") return json(c.res, 400, { erro: "cadastre como jogador; o papel é dado depois, por um dono, com a segunda etapa ligada" });
+    if (f.password_hash !== undefined && !ehEmbaralhado(f.password_hash)) return json(c.res, 400, { erro: "a senha trazida precisa estar embaralhada em bcrypt" });
     const email = typeof f.email === "string" ? f.email.toLowerCase() : enderecoInterno(nick);
 
     const jaExiste = await banco.ler("pessoas", `select=id&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
@@ -272,14 +408,15 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const u = await admin.criarUsuario(corpo);
     if (!u.ok || !u.corpo.id) {
       await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
-      return json(c.res, 400, { erro: "conta não criada", detalhe: u.corpo });
+      return json(c.res, 400, { erro: `conta não criada (${u.status})` });
     }
     const p = await banco.inserir<Pessoa>("pessoas", {
       id: u.corpo.id,
       nick,
-      papel_hub: f.papel_hub ?? "nenhum",
-      trocar_senha: f.trocar_senha === true,
-      email_contato: f.email_contato ?? null,
+      papel_hub: "nenhum",
+      // A senha do cadastro alguém mais conhece, ou é a do sistema antigo: a pessoa sempre cria a dela. Só a prova dispensa.
+      trocar_senha: !(cfg.modoTeste && f.trocar_senha === false),
+      email_contato: typeof f.email_contato === "string" ? f.email_contato : null,
     });
     if (!p.ok) {
       await admin.apagarUsuario(u.corpo.id);
@@ -299,11 +436,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const quem = await exigirEquipe(c);
     if (!quem) return;
     const f = await c.json();
-    const sistema = f.sistema as Sistema;
-    const pessoaId = String(f.pessoa_id ?? "");
+    const ids = pessoaESistema(c, f);
+    if (!ids) return;
+    const { pessoaId, sistema } = ids;
     const aCriar = f.a_criar === true;
-    if (!["a", "b"].includes(sistema)) return json(c.res, 400, { erro: "sistema desconhecido" });
-    if (!aCriar && typeof f.conta_ref !== "string") return json(c.res, 400, { erro: "informe conta_ref ou a_criar" });
+    if (!aCriar && !ehUuid(f.conta_ref)) return json(c.res, 400, { erro: "informe conta_ref (o número da conta no sistema) ou a_criar" });
 
     if (!(cfg.modoTeste && f.pular_colisao === true)) {
       const p = await banco.ler<Pessoa>("pessoas", `select=id,nick&id=eq.${pessoaId}`);
@@ -335,6 +472,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const quem = await exigirEquipe(c);
     if (!quem) return;
     const f = await c.json();
+    if (!pessoaESistema(c, f)) return;
     const r = await banco.mudar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`, { estado: "recusada" });
     if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não recusada", detalhe: r.corpo });
     await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_recusada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
@@ -348,6 +486,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const quem = await exigirEquipe(c);
     if (!quem) return;
     const f = await c.json();
+    if (!pessoaESistema(c, f)) return;
     const r = await banco.apagar("contas_ligadas", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
     if (!r.ok || r.corpo.length !== 1) return json(c.res, 400, { erro: "ligação não apagada", detalhe: r.corpo });
     await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao_apagada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
@@ -359,9 +498,12 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const quem = await exigirEquipe(c);
     if (!quem) return;
     const f = await c.json();
+    if (!pessoaESistema(c, f)) return;
+    const papel = f.papel ?? "jogador";
+    if (!PAPEIS_NO_SISTEMA.includes(papel as string) || !["undefined", "string"].includes(typeof (f.nivel ?? undefined))) return json(c.res, 400, { erro: "papel ou nível inválido" });
     const r = await banco.gravar(
       "acessos",
-      { pessoa_id: f.pessoa_id, sistema_id: f.sistema, papel: f.papel ?? "jogador", nivel: f.nivel ?? null, concedido_por: quem.id },
+      { pessoa_id: f.pessoa_id, sistema_id: f.sistema, papel, nivel: f.nivel ?? null, concedido_por: quem.id },
       "pessoa_id,sistema_id",
     );
     if (!r.ok) return json(c.res, 400, { erro: "acesso não gravado", detalhe: r.corpo });
@@ -375,6 +517,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const quem = await exigirEquipe(c);
     if (!quem) return;
     const f = await c.json();
+    if (!pessoaESistema(c, f)) return;
     const r = await banco.apagar("acessos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
     if (!r.ok) return json(c.res, 400, { erro: "acesso não retirado", detalhe: r.corpo });
     await banco.inserir("auditoria", { quem: quem.id, o_que: "retirada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
@@ -382,10 +525,60 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, 200, { retirados: r.corpo.length });
   });
 
+  // As três rotas abaixo rodam no banco com o token de quem pede: é ele que confere a segunda etapa e o papel.
+
+  // Um dono dá ou tira o papel de alguém. A resposta diz quando a pessoa ligou a segunda etapa, para ele conferir com ela.
+  app.post("/equipe/papel", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const f = await c.json();
+    if (!ehUuid(f.pessoa_id) || !["nenhum", "equipe", "dono"].includes(f.papel as string)) return json(c.res, 400, { erro: "pessoa ou papel inválido" });
+    const r = await comoAPessoa(c).rpc<{ segunda_etapa_ligada_em?: string | null }>("mudar_papel", { p_pessoa: f.pessoa_id, p_papel: f.papel });
+    responderDoBanco(c, r, {
+      papel: f.papel,
+      segunda_etapa_ligada_em: r.ok ? (r.corpo.segunda_etapa_ligada_em ?? null) : null,
+      ...(f.papel === "nenhum" ? {} : { confira: "Confirme com a pessoa, por outro meio, que foi ela quem ligou a segunda etapa nessa hora. Se não foi, tire o papel e a segunda etapa." }),
+    });
+  });
+
+  // Alguém do time perdeu o celular: a segunda etapa sai, e a pessoa sai do time até um dono devolver o papel.
+  app.post("/equipe/duas-etapas/tirar", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const f = await c.json();
+    if (!ehUuid(f.pessoa_id)) return json(c.res, 400, { erro: "pessoa inválida" });
+    const r = await comoAPessoa(c).rpc<string[]>("tirar_segunda_etapa", { p_pessoa: f.pessoa_id });
+    const sobraram: number[] = [];
+    if (r.ok && Array.isArray(r.corpo)) for (const id of r.corpo) if (ehUuid(id) && !(await admin.apagarFator(f.pessoa_id, id)).ok) sobraram.push(1);
+    responderDoBanco(c, r, sobraram.length > 0 ? { tirada: false, erro: "a pessoa já saiu do time, mas o aparelho antigo não saiu da conta; repita" } : { tirada: true, proximo: "ela entra com a senha, liga o celular novo, e um dono devolve o papel" });
+  });
+
+  // Manda alguém trocar a senha. `senha`: uma provisória, para quem esqueceu a dela; quem digita é o time, e a resposta
+  // não a repete. Sem ela, a pessoa entra com a de agora e só consegue criar outra.
+  app.post("/equipe/senha", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const f = await c.json();
+    if (!ehUuid(f.pessoa_id)) return json(c.res, 400, { erro: "pessoa inválida" });
+    if (f.senha !== undefined) {
+      const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha) : "senha inválida";
+      if (problema) return json(c.res, 400, { erro: problema });
+    }
+    const r = await comoAPessoa(c).rpc<string>("exigir_troca_de_senha", { p_pessoa: f.pessoa_id, p_hash: f.senha === undefined ? null : await embaralhar(f.senha as string) });
+    if (r.ok) void entregarAvisos();
+    responderDoBanco(c, r, { exigida: true });
+  });
+
+  // De quem a senha não é a mesma no Hub e num sistema, por quê, e o que fazer. Vazio = todas iguais.
+  app.get("/equipe/senhas", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const r = await banco.rpc<{ pessoa_id: string; nick: string; sistema_id: string | null; situacao: string; desde: string }[]>("senhas_diferentes", {});
+    if (!r.ok || !Array.isArray(r.corpo)) return json(c.res, 500, { erro: "não consegui conferir as senhas" });
+    json(c.res, 200, { diferentes: r.corpo.map((l) => ({ ...l, ordem: `${l.sistema_id ? `Sistema ${l.sistema_id}, ` : ""}${l.nick}: ${O_QUE_FALTA_NA_SENHA[l.situacao] ?? l.situacao}.` })) });
+  });
+
   // Avisos não entregues, com a ordem para o time. `idade` em segundos (padrão 60).
   app.get("/equipe/avisos", async (c) => {
     if (!(await exigirEquipe(c))) return;
-    const idade = Number(c.url.searchParams.get("idade") ?? "60");
+    const pedida = Number(c.url.searchParams.get("idade") ?? "60");
+    const idade = Number.isFinite(pedida) ? Math.min(Math.max(pedida, 0), 30 * 86400) : 60;
     const limite = new Date(Date.now() - idade * 1000).toISOString();
     const r = await banco.ler<{ id: number; sistema_id: string; pessoa_id: string; tipo: string; tentativas: number; ultimo_erro: string | null; desistiu_em: string | null }>(
       "fila_avisos",
@@ -406,12 +599,60 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
           ? `O sistema ${a.sistema_id} tem essa conta com outra pessoa, e o Hub parou de tentar. Confira de quem é a conta e refaça a ligação.`
           : a.tipo === "retirada"
             ? `Aviso não chegou ao sistema ${a.sistema_id}. Retire o acesso no próprio sistema.`
+            : a.tipo === "senha"
+            ? `A senha nova não chegou ao sistema ${a.sistema_id}: se a reserva dele ligar, a antiga pode abrir. Se ela vazou, retire o acesso no próprio sistema até a nova chegar.`
             : `Aviso não chegou ao sistema ${a.sistema_id}.`,
       })),
     });
   });
 
   // ------------------------------------------------------------------------------------- entrega de avisos
+
+  interface Entrega {
+    /** 0 = o sistema não respondeu. */
+    status: number;
+    /** O que o sistema disse, da lista fechada. Sem ela, a senha não está entregue. */
+    situacao?: string;
+    /** Não há o que mandar: a pessoa ainda não escolheu senha, ou não tem acesso e conta confirmada lá. */
+    nada?: boolean;
+  }
+  /**
+   * Manda a um sistema a senha que vale AGORA, só embaralhada, pelo mesmo canal dos avisos. Pode repetir à vontade: o
+   * sistema decide pelo número dela. Não registra nem devolve a senha em lugar nenhum.
+   */
+  async function entregarSenha(s: Sistema, pessoaId: string): Promise<Entrega> {
+    try {
+      const p = await banco.rpc<{ senha?: string; versao?: number } | null>("senha_para_o_sistema", { p_pessoa: pessoaId, p_sistema: s });
+      if (!p.ok) return { status: p.status };
+      if (!ehEmbaralhado(p.corpo?.senha)) return { status: 200, nada: true };
+      if (caminhoCortado[s]) return { status: 0 };
+      const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/senha`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
+        body: JSON.stringify({ hub_sub: pessoaId, senha: p.corpo!.senha, versao: p.corpo!.versao }),
+        redirect: "error", // o embaralhado só vai para o endereço configurado
+        signal: AbortSignal.timeout(5000),
+      });
+      const situacao = r.ok ? ((await r.json().catch(() => null)) as { situacao?: unknown } | null)?.situacao : undefined;
+      if (typeof situacao !== "string" || !SITUACOES_DA_SENHA.includes(situacao)) return { status: r.ok ? 502 : r.status };
+      // Falso = ela trocou de novo enquanto esta ia: o aviso continua na fila, e leva a nova.
+      await banco.rpc("anotar_senha", { p_pessoa: pessoaId, p_sistema: s, p_versao: p.corpo!.versao, p_situacao: situacao });
+      return { status: r.status, situacao };
+    } catch {
+      return { status: 0 };
+    }
+  }
+
+  /** Antes de a pessoa seguir para o sistema: a senha dela precisa estar lá. Devolve o motivo de não seguir, ou null. */
+  async function senhaAntesDeEntrar(s: Sistema, pessoaId: string): Promise<string | null> {
+    const e = await entregarSenha(s, pessoaId);
+    if (e.nada || e.situacao === "valendo" || e.situacao === "confirmada") return null;
+    if (e.situacao) return PORQUE_NAO_ENTRA[e.situacao] ?? null;
+    // Sem resposta. Quem já virou segue: a entrada dela não depende da senha, e o sistema já não aceita a de antes se
+    // souber da troca. Quem não virou para aqui, sem nada mudado lá.
+    const antes = (await banco.ler<{ situacao: string }>("senhas_nos_sistemas", `select=situacao&pessoa_id=eq.${pessoaId}&sistema_id=eq.${s}`)).corpo;
+    return Array.isArray(antes) && antes[0]?.situacao === "valendo" ? null : PORQUE_NAO_ENTRA.sem_resposta!;
+  }
 
   // Cada sistema tem a sua fila, de 50 em 50, na ordem de "quando tentar". Um sistema fora do ar não segura os
   // avisos do outro, e um aviso que falha sempre vai para trás em vez de ocupar um dos 50 lugares.
@@ -424,6 +665,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     );
     if (!fila.ok) return;
     for (const aviso of fila.corpo) {
+      if (aviso.tipo === "senha") {
+        // Entregue, quem dá baixa é o banco (anotar_senha), e só se ela ainda for a que vale.
+        const e = await entregarSenha(s, aviso.pessoa_id);
+        if (e.situacao) continue;
+        await banco.mudar("fila_avisos", `id=eq.${aviso.id}`, depoisDaTentativa(e.status, e.nada ? null : e.status === 0 ? "o sistema não respondeu" : `o sistema respondeu ${e.status}`, aviso.tentativas + 1, new Date()));
+        if (e.status === 0) return;
+        continue;
+      }
       let erro: string | null = null;
       let atencao: string | null = null;
       let status = 0; // 0 = o sistema não respondeu
@@ -468,13 +717,15 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     app.post("/__teste/caminho", async (c) => {
       if (!(await exigirEquipe(c))) return;
       const f = await c.json();
-      caminhoCortado[f.sistema as Sistema] = f.cortado === true;
+      if (!ehSistema(f.sistema)) return json(c.res, 400, { erro: "sistema desconhecido" });
+      caminhoCortado[f.sistema] = f.cortado === true;
       json(c.res, 200, { ...caminhoCortado });
     });
     // Reentrega um aviso já entregue (teste 6g: aviso antigo não reativa retirada local).
     app.post("/__teste/reentregar", async (c) => {
       if (!(await exigirEquipe(c))) return;
       const f = await c.json();
+      if (!pessoaESistema(c, f)) return;
       const r = await banco.mudar("fila_avisos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}&tipo=eq.concessao`, { entregue_em: null, desistiu_em: null, proxima_em: new Date().toISOString() });
       void entregarAvisos();
       json(c.res, 200, { reabertos: r.corpo.length });

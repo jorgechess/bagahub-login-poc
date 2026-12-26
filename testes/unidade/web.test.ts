@@ -11,6 +11,10 @@ import { Navegador } from "../../src/prova/navegador.ts";
 import { DOMINIO_INTERNO, PROVEDOR_HUB, retornoDoSistema } from "../../src/config.ts";
 import { enderecoInterno } from "../../src/lib/regras.ts";
 
+/** Todo identificador que chega de fora é conferido: os testes usam números de verdade, inventados. */
+const CONTA = "c0c0c0c0-0000-4000-8000-000000000001";
+const SUB = "5b5b5b5b-0000-4000-8000-000000000001";
+
 interface Chamada {
   metodo: string;
   caminho: string;
@@ -55,7 +59,7 @@ const escutar = async (s: Server): Promise<string> => {
   return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
 };
 
-const identidadeDoHub = (id: string, sub: string) => ({ identity_id: id, id, user_id: "conta-1", provider: PROVEDOR_HUB, identity_data: { sub } });
+const identidadeDoHub = (id: string, sub: string) => ({ identity_id: id, id, user_id: CONTA, provider: PROVEDOR_HUB, identity_data: { sub } });
 
 // ------------------------------------------------------------------------------------------------- Hub
 
@@ -181,10 +185,12 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   const sb = new Mentira();
   const hubMentira = new Mentira();
   let sis: ReturnType<typeof criarSistema>;
+  const navTime = new Navegador();
+  const comoTime = (caminho: string, corpo: unknown, nav = navTime) => nav.ir(`${web}${caminho}`, { metodo: "POST", json: corpo });
   let web = "";
-  let contaPrevista: string | null = "conta-1";
+  let contaPrevista: string | null = CONTA;
   let linhaLocal: Record<string, unknown>[] = [];
-  let identidades = [identidadeDoHub("iid-1", "SUB-X")];
+  let identidades = [identidadeDoHub("iid-1", SUB)];
   /** O que o banco responde à função que grava o estado (a decisão é dele, não do servidor). */
   let respostaDoBanco: [number, unknown] = [200, "gravado"];
   let respostaDaLimpeza: [number, unknown] = [200, 0];
@@ -195,6 +201,9 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     await hubMentira.ligar();
     sis = criarSistema({ sistema: "a", api: sb.base, web: "http://sis.invalid", anon: "anon", servico: "servico", hubApi: hubMentira.base, hubAnon: "hub-anon", chaveSistema: "chave-a", segredoDoHub: "do-hub", modoTeste: true, vigiaS: 3600 });
     web = await escutar(sis.servidor);
+    // Alguém do time entra com o login de sempre: a sessão dela é o que abre as rotas do time.
+    sb.responder = (c) => (c.caminho.includes("grant_type=password") ? [200, { access_token: "tok-time", refresh_token: "r" }] : undefined);
+    await navTime.ir(`${web}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "time@exemplo.test", senha: "s" }, pararEm: () => true });
   });
   afterAll(async () => {
     sis.parar();
@@ -203,21 +212,22 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     await hubMentira.desligar();
   });
   beforeEach(() => {
-    contaPrevista = "conta-1";
+    contaPrevista = CONTA;
     linhaLocal = [];
-    identidades = [identidadeDoHub("iid-1", "SUB-X")];
+    identidades = [identidadeDoHub("iid-1", SUB)];
     sb.chamadas = [];
     hubMentira.chamadas = [];
     sb.responder = (c) => {
+      if (c.caminho.includes("/rpc/eh_do_time")) return [200, c.bearer === "tok-time"];
       if (c.metodo === "POST" && c.caminho.includes("grant_type=pkce")) return [200, { access_token: "tok", refresh_token: "r", provider_token: "token-do-hub" }];
-      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "conta-1", identities: identidades }];
-      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: "conta-1", email: "x@exemplo.test" }];
+      if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: CONTA, identities: identidades }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: CONTA, email: "x@exemplo.test" }];
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_estado")) return [200, linhaLocal];
       if (c.metodo === "POST" && c.caminho.includes("/rpc/identidades_hub")) return [200, identidades.map((i) => i.identity_data.sub)];
       if (c.metodo === "POST" && c.caminho.includes("/rpc/gravar_estado_do_hub")) return respostaDoBanco;
       if (c.metodo === "POST" && c.caminho.includes("/rpc/limpar_hub_sub")) return respostaDaLimpeza;
       if (c.metodo === "POST" && c.caminho.includes("/rpc/retirar_local")) return [200, true];
-      if (c.metodo === "POST" && c.caminho.includes("/rpc/liberar_retirada_local")) return [200, { liberado: true, hub_sub: "SUB-X" }];
+      if (c.metodo === "POST" && c.caminho.includes("/rpc/liberar_retirada_local")) return [200, { liberado: true, hub_sub: SUB }];
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/registros")) return respostaDosRegistros;
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ ligado: true, motivo: "automatica" }]];
       if (c.metodo === "PATCH" && c.caminho.startsWith("/rest/v1/hub_reserva")) return [200, [{ id: true }]];
@@ -244,9 +254,9 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   }
   const gravouEstado = () => sb.teve("POST", "/rpc/gravar_estado_do_hub");
   const removidasPeloBanco = () => sb.teve("POST", "/rpc/remover_identidade_hub").map((c) => (c.corpo as { p_sub: string }).p_sub);
-  const aviso = (bearer = "do-hub", corpo: unknown = { hub_sub: "SUB-X", tipo: "concessao" }) =>
+  const aviso = (bearer = "do-hub", corpo: unknown = { hub_sub: SUB, tipo: "concessao" }) =>
     new Navegador().ir(`${web}/api/hub/aviso`, { metodo: "POST", json: corpo, cabecalhos: { authorization: `Bearer ${bearer}` } });
-  const linhaAtiva = () => [{ user_id: "conta-1", hub_sub: "SUB-X", ativo: true, origem: "entrada", conferido_em: new Date().toISOString() }];
+  const linhaAtiva = () => [{ user_id: CONTA, hub_sub: SUB, ativo: true, origem: "entrada", conferido_em: new Date().toISOString() }];
 
   it("começa a entrada pelo provedor do Hub, com PKCE", async () => {
     const v = await new Navegador().ir(`${web}/entrar`, { pararEm: () => true });
@@ -259,8 +269,8 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     const v = await entrar();
     expect(v.status).toBe(302);
     expect(v.destino).toBe(`${web}/`);
-    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: "conta-1", p_sub: "SUB-X", p_ativo: true, p_origem: "entrada", p_confirmada: true });
-    expect((hubMentira.teve("POST", "avisar_ligacao")[0]!.corpo as { p_entrou: boolean; p_conta_ref: string })).toMatchObject({ p_entrou: true, p_conta_ref: "conta-1" });
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: CONTA, p_sub: SUB, p_ativo: true, p_origem: "entrada", p_confirmada: true });
+    expect((hubMentira.teve("POST", "avisar_ligacao")[0]!.corpo as { p_entrou: boolean; p_conta_ref: string })).toMatchObject({ p_entrou: true, p_conta_ref: CONTA });
   });
   it("o servidor nunca grava hub_estado direto: toda gravação passa pela função do banco", async () => {
     await entrar();
@@ -283,7 +293,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     contaPrevista = "conta-de-outra-pessoa";
     const v = await entrar();
     expect(v.status).toBe(403);
-    expect(removidasPeloBanco()).toEqual(["SUB-X"]);
+    expect(removidasPeloBanco()).toEqual([SUB]);
     expect(sb.teve("DELETE", "/auth/v1/user/identities/").length).toBe(0); // nunca pelo "desligar" do Auth
     expect(sb.teve("POST", "/auth/v1/logout").length).toBe(1);
     expect(sb.teve("POST", "/rpc/encerrar_sessoes").length).toBe(1);
@@ -292,7 +302,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   it("ligação ainda 'a_criar' na entrada (nick igual): não vale; desfaz", async () => {
     contaPrevista = null;
     expect((await entrar()).status).toBe(403);
-    expect(removidasPeloBanco()).toEqual(["SUB-X"]);
+    expect(removidasPeloBanco()).toEqual([SUB]);
     expect(gravouEstado().length).toBe(0);
   });
   it("conta com duas identidades do Hub: desfaz só a que não confere e encerra a sessão", async () => {
@@ -300,7 +310,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     hubMentira.responder = (c) => {
       if (!c.caminho.includes("/rpc/estado_da_pessoa")) return undefined;
       const sub = (c.corpo as { p_sub: string }).p_sub;
-      return [200, { existe: true, ativo: true, conta_ref: sub === "SUB-X" ? "conta-1" : null, estado_da_ligacao: sub === "SUB-X" ? "confirmada" : "a_criar" }];
+      return [200, { existe: true, ativo: true, conta_ref: sub === SUB ? CONTA : null, estado_da_ligacao: sub === SUB ? "confirmada" : "a_criar" }];
     };
     expect((await entrar()).status).toBe(403);
     expect(removidasPeloBanco()).toEqual(["SUB-INTRUSA"]);
@@ -316,9 +326,9 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   });
   it("o time deu a conta e recusou antes de o aviso chegar: nada a gravar, entregue, sem laço", async () => {
     respostaDoBanco = [200, "outra_pessoa"];
-    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "recusada", versao: 9 }] : undefined);
+    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: CONTA, estado_da_ligacao: "recusada", versao: 9 }] : undefined);
     expect((await aviso()).status).toBe(200); // antes: 500 para sempre
-    expect(sb.teve("POST", "/rpc/limpar_hub_sub").map((c) => (c.corpo as { p_sub: string }).p_sub)).toEqual(["SUB-X"]);
+    expect(sb.teve("POST", "/rpc/limpar_hub_sub").map((c) => (c.corpo as { p_sub: string }).p_sub)).toEqual([SUB]);
     respostaDaLimpeza = [500, {}];
     expect((await aviso()).status).toBe(500); // limpeza que falhou não conta como entregue
   });
@@ -335,7 +345,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     }
   });
   it("o número da ligação que o Hub manda segue para o banco, no aviso e na entrada", async () => {
-    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: "conta-1", estado_da_ligacao: "confirmada", versao: 42 }] : c.caminho.includes("/rpc/avisar_ligacao") ? [200, true] : undefined);
+    hubMentira.responder = (c) => (c.caminho.includes("/rpc/estado_da_pessoa") ? [200, { existe: true, ativo: true, conta_ref: CONTA, estado_da_ligacao: "confirmada", versao: 42 }] : c.caminho.includes("/rpc/avisar_ligacao") ? [200, true] : undefined);
     await aviso();
     await entrar();
     expect(gravouEstado().map((c) => (c.corpo as { p_versao: number }).p_versao)).toEqual([42, 42]);
@@ -397,7 +407,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
 
     const normal = await aviso();
     expect(normal.status).toBe(200);
-    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: "conta-1", p_sub: "SUB-X", p_origem: "aviso", p_ativo: true, p_confirmada: true });
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_user: CONTA, p_sub: SUB, p_origem: "aviso", p_ativo: true, p_confirmada: true });
 
     respostaDoBanco = [200, "retirada_local"];
     const comBloqueio = await aviso();
@@ -423,7 +433,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     contaPrevista = null;
     hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: null, estado_da_ligacao: null }] : undefined);
     expect((await aviso()).status).toBe(200);
-    expect((sb.teve("POST", "/rpc/limpar_hub_sub")[0]!.corpo as { p_sub: string }).p_sub).toBe("SUB-X");
+    expect((sb.teve("POST", "/rpc/limpar_hub_sub")[0]!.corpo as { p_sub: string }).p_sub).toBe(SUB);
     expect(gravouEstado().length).toBe(0);
     respostaDaLimpeza = [500, { message: "falha" }];
     expect((await aviso()).status).toBe(500);
@@ -434,17 +444,24 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     expect(gravouEstado().length).toBe(0);
   });
   it("aviso de retirada e de recusa: o banco recebe inativo e 'não confirmada'", async () => {
-    hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "recusada" }] : undefined);
-    await aviso("do-hub", { hub_sub: "SUB-X", tipo: "mudanca" });
+    hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: CONTA, estado_da_ligacao: "recusada" }] : undefined);
+    await aviso("do-hub", { hub_sub: SUB, tipo: "mudanca" });
     expect(gravouEstado()[0]!.corpo).toMatchObject({ p_ativo: false, p_confirmada: false });
   });
-  it("retirada e liberação locais exigem a chave do time e passam pelas funções do banco", async () => {
-    const sem = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" } });
-    expect(sem.status).toBe(401);
-    const com = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+  it("retirada e liberação locais exigem alguém do time com sessão aqui, e passam pelas funções do banco", async () => {
+    expect((await comoTime("/local/retirar", { user_id: CONTA }, new Navegador())).status).toBe(401);
+    // A chave única do sistema no cabeçalho deixou de valer, e quem entrou e não é do time também não passa.
+    expect((await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: CONTA }, cabecalhos: { "x-chave-local": "chave-a" } })).status).toBe(401);
+    const jogador = new Navegador();
+    await jogador.ir(`${web}/entrar`, { pararEm: () => true });
+    await jogador.ir(`${web}/auth/retorno?code=abc`, { pararEm: () => true });
+    expect((await comoTime("/local/retirar", { user_id: CONTA }, jogador)).status).toBe(401);
+    expect(sb.teve("POST", "/rpc/retirar_local").length).toBe(0);
+    sb.chamadas = [];
+    const com = await comoTime("/local/retirar", { user_id: CONTA });
     expect(com.status).toBe(200);
-    expect((sb.teve("POST", "/rpc/retirar_local")[0]!.corpo as { p_user: string }).p_user).toBe("conta-1");
-    const lib = await new Navegador().ir(`${web}/local/liberar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+    expect((sb.teve("POST", "/rpc/retirar_local")[0]!.corpo as { p_user: string }).p_user).toBe(CONTA);
+    const lib = await comoTime("/local/liberar", { user_id: CONTA });
     expect(lib.status).toBe(200);
     expect(sb.teve("POST", "/rpc/liberar_retirada_local").length).toBe(1);
     expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta" });
@@ -452,7 +469,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
   it("retirada local que o banco não gravou responde erro, não 'retirado'", async () => {
     const antes = sb.responder;
     sb.responder = (c) => (c.caminho.includes("/rpc/retirar_local") ? [500, {}] : antes(c));
-    const v = await new Navegador().ir(`${web}/local/retirar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: { "x-chave-local": "chave-a" } });
+    const v = await comoTime("/local/retirar", { user_id: CONTA });
     expect(v.status).toBe(500);
     expect(v.texto).toContain('"retirado":false');
   });
@@ -470,7 +487,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     expect(gravouEstado().length).toBe(0);
     sb.responder = antes;
     await vigiar(); // agora lê: sincroniza e só então desliga a reserva automática
-    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta", p_sub: "SUB-X" });
+    expect(gravouEstado()[0]!.corpo).toMatchObject({ p_origem: "consulta", p_sub: SUB });
     expect((sb.teve("PATCH", "/rest/v1/hub_reserva")[0]!.corpo as { ligado: boolean }).ligado).toBe(false);
   });
   it("faxina: roda quando a troca do código é recusada e a cada volta do vigia, e o que ela tira fica registrado", async () => {
@@ -508,10 +525,10 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     const antes = sb.responder;
     sb.responder = (c) => (c.caminho.includes("/rpc/existe_conta") ? [200, true] : antes(c));
     const perguntar = (corpo: unknown) => new Navegador().ir(`${web}/api/hub/existe`, { metodo: "POST", json: corpo, cabecalhos: { authorization: "Bearer do-hub" } });
-    expect((await perguntar({ nick: "n_teste", email: "e@exemplo.test", exceto: "conta-1" })).texto).toContain('"existe":true');
+    expect((await perguntar({ nick: "n_teste", email: "e@exemplo.test", exceto: CONTA })).texto).toContain('"existe":true');
     expect((await perguntar({ nick: "n_teste", email: "e@exemplo.test" })).status).toBe(200);
     const corpos = sb.teve("POST", "/rpc/existe_conta").map((c) => (c.corpo as { p_exceto: string | null }).p_exceto);
-    expect(corpos).toEqual(["conta-1", null]);
+    expect(corpos).toEqual([CONTA, null]);
   });
 
   // ---------------------------------------------------------------- a convivência dos dois logins, na página
@@ -571,7 +588,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     it("a virada: o servidor manda concluir com a sessão desta entrada, e só entra se o banco disser que virou", async () => {
       bancoDiz({ situacao_da_conta: [200, "liberado"], concluir_virada: [200, "virou"] });
       expect((await entrar()).status).toBe(302);
-      expect(sb.teve("POST", "/rpc/concluir_virada")[0]!.corpo).toEqual({ p_user: "conta-1", p_sub: "SUB-X", p_sessao: "sessao-7" });
+      expect(sb.teve("POST", "/rpc/concluir_virada")[0]!.corpo).toEqual({ p_user: CONTA, p_sub: SUB, p_sessao: "sessao-7" });
       expect(hubMentira.teve("POST", "avisar_ligacao").length).toBe(1);
     });
     it("a virada que não acontece não entra, não avisa o Hub e encerra só esta sessão, nunca as outras da pessoa", async () => {
@@ -591,7 +608,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
       expect(hubMentira.teve("POST", "avisar_ligacao").length).toBe(0);
     });
     it("retirada no Hub de quem não virou: o aviso é entregue com o pedido para o time retirar aqui também", async () => {
-      hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }] : undefined);
+      hubMentira.responder = (c) => (c.caminho.includes("estado_da_pessoa") ? [200, { existe: true, ativo: false, conta_ref: CONTA, estado_da_ligacao: "confirmada" }] : undefined);
       bancoDiz({ situacao_da_conta: [200, "liberado"] });
       const v = await aviso();
       expect(v.status).toBe(200);
@@ -601,31 +618,37 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
     });
     it("tirar do grupo pergunta ao Hub na hora; mudo, ou com a conta em outra pessoa, vira 'sem resposta'", async () => {
       const respostas: [unknown, string][] = [
-        [[200, { existe: true, ativo: true, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }], "ativa"],
-        [[200, { existe: true, ativo: false, conta_ref: "conta-1", estado_da_ligacao: "confirmada" }], "retirada"],
+        [[200, { existe: true, ativo: true, conta_ref: CONTA, estado_da_ligacao: "confirmada" }], "ativa"],
+        [[200, { existe: true, ativo: false, conta_ref: CONTA, estado_da_ligacao: "confirmada" }], "retirada"],
         [[200, { existe: true, ativo: true, conta_ref: "outra", estado_da_ligacao: "confirmada" }], "sem_resposta"],
         [[500, {}], "sem_resposta"],
       ];
-      bancoDiz({ pessoas_no_grupo: [200, [{ user_id: "conta-1", hub_sub: "SUB-X" }, { user_id: "conta-2", hub_sub: null }]], tirar_do_grupo: [200, "login_de_sempre"], conferir_desligamento: [200, []] });
-      const pedir = (caminho: string, corpo: unknown, cabecalhos: Record<string, string> = time) => new Navegador().ir(`${web}${caminho}`, { metodo: "POST", json: corpo, cabecalhos });
+      bancoDiz({ pessoas_no_grupo: [200, [{ user_id: CONTA, hub_sub: SUB }, { user_id: "conta-2", hub_sub: null }]], tirar_do_grupo: [200, "login_de_sempre"], conferir_desligamento: [200, []] });
+      const pedir = comoTime;
       for (const [r, esperado] of respostas) {
         sb.chamadas = [];
         hubMentira.responder = () => r as [number, unknown];
-        expect((await pedir("/local/grupo/tirar", { user_id: "conta-1" })).status).toBe(200);
-        expect(sb.teve("POST", "/rpc/tirar_do_grupo").map((c) => c.corpo)).toEqual([{ p_user: "conta-1", p_hub: esperado }]);
+        expect((await pedir("/local/grupo/tirar", { user_id: CONTA })).status).toBe(200);
+        expect(sb.teve("POST", "/rpc/tirar_do_grupo").map((c) => c.corpo)).toEqual([{ p_user: CONTA, p_hub: esperado }]);
       }
-      expect((await pedir("/local/grupo/tirar", { user_id: "conta-9" })).status).toBe(404);
+      expect((await pedir("/local/grupo/tirar", { user_id: SUB })).status).toBe(404);
+      // O que não é um identificador não chega ao banco, em rota nenhuma do time.
+      sb.chamadas = [];
+      for (const rota of ["retirar", "liberar", "senha", "social/tirar", "grupo/liberar", "grupo/tirar"]) {
+        for (const ruim of ["conta-9", `${CONTA}&ativo=eq.true`, "*", null, 7, { a: 1 }]) expect((await pedir(`/local/${rota}`, { user_id: ruim, senha: "senha-boa-1" })).status, rota).toBe(400);
+      }
+      expect(sb.teve("POST", "/rpc/").filter((c) => !c.caminho.includes("eh_do_time")).length).toBe(0);
       sb.chamadas = [];
       const todos = await pedir("/local/grupo/tirar-todos", {});
       expect(todos.status).toBe(200);
       expect(sb.teve("POST", "/rpc/tirar_do_grupo").length).toBe(2);
       sb.chamadas = [];
-      for (const rota of ["liberar", "tirar", "tirar-todos"]) expect((await pedir(`/local/grupo/${rota}`, { user_id: "conta-1" }, {})).status, rota).toBe(401);
+      for (const rota of ["liberar", "tirar", "tirar-todos"]) expect((await pedir(`/local/grupo/${rota}`, { user_id: CONTA }, new Navegador())).status, rota).toBe(401);
       expect(sb.teve("POST", "/rpc/").length).toBe(0);
     });
     it("liberar conta sem login de sempre diz que falta a senha", async () => {
       bancoDiz({ liberar_retirada_local: [200, { liberado: false, falta: "senha" }] });
-      const v = await new Navegador().ir(`${web}/local/liberar`, { metodo: "POST", json: { user_id: "conta-1" }, cabecalhos: time });
+      const v = await comoTime("/local/liberar", { user_id: CONTA });
       expect(v.status).toBe(409);
       expect(v.texto).toContain("defina uma senha");
     });
@@ -680,13 +703,14 @@ describe("Hub: a checagem de colisão vale também quando o time confirma uma co
     sb.responder = (c) => {
       if (c.metodo === "POST" && c.caminho.includes("/token?grant_type=password")) return [200, { access_token: "tok-time", refresh_token: "r" }];
       if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "u-time", email: enderecoInterno("time_teste") }];
-      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: "u-x", email: enderecoInterno("xis_teste") }];
+      if (c.metodo === "GET" && c.caminho.startsWith("/auth/v1/admin/users/")) return [200, { id: SUB, email: enderecoInterno("xis_teste") }];
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/pessoas")) {
-        if (c.caminho.includes("id=eq.u-x")) return [200, [{ id: "u-x", nick: "xis_teste" }]];
+        if (c.caminho.includes(`id=eq.${SUB}`)) return [200, [{ id: SUB, nick: "xis_teste" }]];
         if (c.caminho.includes("nick=ilike.")) return [200, [{ id: "u-time", nick: "time_teste", ativo: true }]];
         return [200, [{ id: "u-time", nick: "time_teste", papel_hub: "equipe", ativo: true, trocar_senha: false }]];
       }
       if (c.metodo === "POST" && c.caminho.startsWith("/rest/v1/contas_ligadas")) return [201, [{}]];
+      if (c.caminho.includes("/rpc/papel_em_vigor")) return [200, c.bearer === "tok-time" ? "equipe" : "nenhum"];
       return undefined;
     };
   });
@@ -694,27 +718,27 @@ describe("Hub: a checagem de colisão vale também quando o time confirma uma co
   const confirmar = async (corpo: Record<string, unknown>) => {
     const nav = new Navegador();
     await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "time_teste", senha: "certa", next: "/" } });
-    return nav.ir(`${web}/equipe/ligacoes`, { metodo: "POST", json: { pessoa_id: "u-x", sistema: "a", ...corpo } });
+    return nav.ir(`${web}/equipe/ligacoes`, { metodo: "POST", json: { pessoa_id: SUB, sistema: "a", ...corpo } });
   };
   const gravou = () => sb.teve("POST", "/rest/v1/contas_ligadas").length;
 
   it("outra conta do sistema tem o nick ou o endereço da pessoa: para com 409 e nada é gravado", async () => {
     outraContaTem = true;
-    const v = await confirmar({ conta_ref: "conta-certa" });
+    const v = await confirmar({ conta_ref: CONTA });
     expect(v.status).toBe(409);
     expect(gravou()).toBe(0);
-    expect(sistema.teve("POST", "/api/hub/existe")[0]!.corpo).toEqual({ nick: "xis_teste", email: enderecoInterno("xis_teste"), exceto: "conta-certa" });
+    expect(sistema.teve("POST", "/api/hub/existe")[0]!.corpo).toEqual({ nick: "xis_teste", email: enderecoInterno("xis_teste"), exceto: CONTA });
   });
   it("sem colisão, grava; e o atalho de pular a checagem não existe fora do modo de teste", async () => {
-    expect((await confirmar({ conta_ref: "conta-certa" })).status).toBe(201);
+    expect((await confirmar({ conta_ref: CONTA })).status).toBe(201);
     expect(gravou()).toBe(1);
     outraContaTem = true;
-    expect((await confirmar({ conta_ref: "conta-certa", pular_colisao: true })).status).toBe(409);
+    expect((await confirmar({ conta_ref: CONTA, pular_colisao: true })).status).toBe(409);
     expect(gravou()).toBe(1);
   });
   it("sistema mudo: não grava (não dá para saber se há colisão)", async () => {
     sistema.responder = () => [500, {}];
-    expect((await confirmar({ conta_ref: "conta-certa" })).status).toBe(503);
+    expect((await confirmar({ conta_ref: CONTA })).status).toBe(503);
     expect(gravou()).toBe(0);
   });
   it("pessoa nova (a_criar) continua perguntando por qualquer conta, sem exceção", async () => {
@@ -751,6 +775,7 @@ describe("fila de avisos do Hub: insiste, espera cada vez mais, e não trava", (
       if (c.metodo === "POST" && c.caminho.includes("/token?grant_type=password")) return [200, { access_token: "tok-time", refresh_token: "r" }];
       if (c.metodo === "GET" && c.caminho === "/auth/v1/user") return [200, { id: "u-time" }];
       if (c.metodo === "GET" && c.caminho.startsWith("/rest/v1/pessoas")) return [200, [{ id: "u-time", nick: "time_teste", papel_hub: "equipe", ativo: true, trocar_senha: false }]];
+      if (c.caminho.includes("/rpc/papel_em_vigor")) return [200, "equipe"];
       if (!c.caminho.startsWith("/rest/v1/fila_avisos")) return undefined;
       if (c.metodo === "PATCH") {
         gravado = c.corpo as Record<string, unknown>;

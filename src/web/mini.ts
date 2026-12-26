@@ -11,6 +11,12 @@ export interface Sessao {
   depois?: string;
   /** O que o retorno do provedor está concluindo. */
   fluxo?: "entrar" | "ligar";
+  /** Entrou digitando a senha do Hub, nesta sessão: a troca obrigatória não a pede de novo. */
+  provouSenha?: boolean;
+  /** Quantas vezes errou a senha atual na troca. Passou do limite, a sessão acaba. */
+  errosDeSenha?: number;
+  /** A segunda etapa que está sendo ligada, até a pessoa digitar o primeiro código. */
+  fatorNovo?: string;
 }
 
 export interface Ctx {
@@ -18,6 +24,11 @@ export interface Ctx {
   res: ServerResponse;
   url: URL;
   sessao: Sessao;
+  /**
+   * Troca o número da sessão deste navegador, ao entrar e ao sair. O número de antes morre na hora: quem o tivesse
+   * plantado ou copiado fica com uma sessão que não existe. `levar`: o que passa da sessão velha para a nova.
+   */
+  trocarSessao: (levar?: Sessao) => void;
   corpo: () => Promise<Record<string, string>>;
   json: () => Promise<Record<string, unknown>>;
 }
@@ -51,38 +62,61 @@ async function lerCorpo(req: IncomingMessage): Promise<string> {
   return Buffer.concat(partes).toString("utf8");
 }
 
-export function criarApp(nomeDoCookie: string) {
+/** O corpo como objeto JSON. O erro nunca leva o texto recebido: a mensagem do JSON.parse traz um pedaço dele, e ele pode ter senha. */
+function objetoDe(t: string): Record<string, unknown> {
+  if (!t) return {};
+  let v: unknown;
+  try {
+    v = JSON.parse(t);
+  } catch {
+    throw new Error("o corpo não é JSON");
+  }
+  if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("o corpo não é um objeto JSON");
+  return v as Record<string, unknown>;
+}
+
+/** `seguro`: a página é servida por HTTPS, e o cookie só viaja por ele. */
+export function criarApp(nomeDoCookie: string, seguro = false) {
   const rotas = new Map<string, Rota>();
   const sessoes = new Map<string, Sessao>();
 
-  function sessaoDe(req: IncomingMessage, res: ServerResponse): Sessao {
+  function nova(res: ServerResponse, s: Sessao): string {
+    const id = randomBytes(24).toString("base64url");
+    sessoes.set(id, s);
+    res.setHeader("set-cookie", `${nomeDoCookie}=${id}; Path=/; HttpOnly; SameSite=Lax${seguro ? "; Secure" : ""}`);
+    return id;
+  }
+  function sessaoDe(req: IncomingMessage, res: ServerResponse): { id: string; s: Sessao } {
     const cookies = Object.fromEntries(
       (req.headers.cookie ?? "").split(";").map((c) => c.trim().split("=") as [string, string]).filter((p) => p.length === 2),
     );
     const id = cookies[nomeDoCookie];
     const existente = id ? sessoes.get(id) : undefined;
-    if (existente) return existente;
-    const novo = randomBytes(24).toString("base64url");
+    if (existente) return { id: id!, s: existente };
     const s: Sessao = {};
-    sessoes.set(novo, s);
-    res.setHeader("set-cookie", `${nomeDoCookie}=${novo}; Path=/; HttpOnly; SameSite=Lax`);
-    return s;
+    return { id: nova(res, s), s };
   }
 
   const servidor: Server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const rota = rotas.get(`${req.method} ${url.pathname}`);
     if (!rota) return json(res, 404, { erro: "rota não existe" });
+    let { id, s } = sessaoDe(req, res);
     const ctx: Ctx = {
       req,
       res,
       url,
-      sessao: sessaoDe(req, res),
-      corpo: async () => Object.fromEntries(new URLSearchParams(await lerCorpo(req))),
-      json: async () => {
-        const t = await lerCorpo(req);
-        return t ? (JSON.parse(t) as Record<string, unknown>) : {};
+      sessao: s,
+      trocarSessao: (levar = {}) => {
+        sessoes.delete(id);
+        // Quem ainda segura a sessão velha (um pedido em curso) não pode ficar com os tokens dela.
+        for (const k of Object.keys(s) as (keyof Sessao)[]) delete s[k];
+        s = { ...levar };
+        id = nova(res, s);
+        ctx.sessao = s;
       },
+      corpo: async () => Object.fromEntries(new URLSearchParams(await lerCorpo(req))),
+      json: async () => objetoDe(await lerCorpo(req)),
     };
     Promise.resolve(rota(ctx)).catch((e: unknown) => {
       console.error(`[${nomeDoCookie}] ${req.method} ${url.pathname}:`, e instanceof Error ? e.message : e);
