@@ -13,6 +13,13 @@ Quem souber a senha antiga de alguém pode chegar antes do dono da conta e fazer
 1. **Confira o e-mail da conta no sistema** (painel do Auth do sistema). É o da pessoa? Ela reconhece? E-mail trocado antes da mudança volta a servir para "esqueci a senha" se ela sair do grupo. Se não for dela, pare e resolva antes.
 2. **Veja se a conta tem outra entrada social.** `POST /local/grupo/liberar` recusa e diz o motivo; a saída é `POST /local/social/tirar`.
 3. **Avise a pessoa antes, por um canal em que você já fala com ela** (não pelo e-mail da conta): "vou abrir agora; entre pelo Hub nos próximos minutos, com a sua senha de hoje, e crie a nova. A nova não pode ser nenhuma que você já use."
+   **Confira no Hub de quem é a conta que você vai abrir**, no painel do banco **do Hub**, com a letra do sistema e o número da conta:
+
+   ```sql
+   select p.nick from public.contas_ligadas c join public.pessoas p on p.id = c.pessoa_id where c.sistema_id = '<letra>' and c.conta_ref = lower('<conta>');
+   ```
+
+   Tem de aparecer o nick dela. Apareceu outro, ou nenhum: **não abra**, e descubra por quê.
 4. **Com ela esperando, libere:** `POST /local/grupo/liberar`.
 5. **Acompanhe:** em `GET /local/grupo`, a conta passa de `liberado` para `virou`.
 6. **Confirme com ela, pelo mesmo canal:** foi você quem entrou agora? Está vendo os seus dados? **Se a conta virou e não foi ela, trate como invasão:** `POST /local/retirar` no sistema, na hora; no Hub, `POST /equipe/senha` com uma provisória, dita a ela pelo canal de sempre; só devolva (`POST /local/liberar`) depois que ela criar a senha dela.
@@ -36,6 +43,8 @@ Pular direto para o passo 4 não funciona: responde `troque_no_hub`, e nada muda
 ## 3. Ter dois donos no Hub, e dois no time de cada sistema
 
 Um dono sozinho que perde o celular só volta pelo painel do banco. Com dois, um resolve o do outro em um minuto. **Nomeie o segundo antes de abrir para qualquer jogador.**
+
+**Ligue também as contas da equipe antes de abrir para qualquer jogador.** O Hub só protege a conta que ele sabe de quem é: a de um colega que ainda não foi ligada pode ser dada, por engano ou de propósito, a um jogador. Um dono liga as contas de todos da equipe, em todos os sistemas. Quem vai continuar no login de sempre de um sistema entra na lista do time dele (mais abaixo). Quem entrar na equipe depois tem a conta ligada **antes** de receber o papel.
 
 No Hub:
 
@@ -136,4 +145,4 @@ Ninguém mexe no próprio acesso pelo Hub. Com dois donos, um faz o do outro. En
    insert into public.auditoria (o_que, alvo) select 'retirada', jsonb_build_object('pessoa', pessoa_id, 'sistema', sistema_id) from ato returning alvo;
    ```
 
-O sistema fica sabendo sozinho em até 1 minuto. Conta que já existia nele ainda precisa ser aberta para o Hub, como a de qualquer jogador (roteiro 1). Se você ainda usa o login de sempre dele, a retirada no Hub não vale lá: retire também no próprio sistema.
+O sistema fica sabendo sozinho em até 1 minuto. Conta que já existia nele ainda precisa ser aberta para o Hub, como a de qualquer jogador (roteiro 1). **Se você está na lista do time do sistema, ela não pode ser aberta:** ele recusa, e você segue no login de sempre, que é o que deixa o time agir com o Hub fora do ar. Se você ainda usa o login de sempre dele, a retirada no Hub não vale lá: retire também no próprio sistema.

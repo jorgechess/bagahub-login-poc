@@ -102,7 +102,9 @@ describe("só um dono mexe no acesso e nas ligações de quem é da equipe", { t
     await entregues();
     expect(await m.um(m.H.db, "select conta_ref from contas_ligadas where pessoa_id = $1", [id])).toBe(conta);
     expect(await m.um(m.H.db, "select count(*)::int from auditoria where o_que = 'ligacao'")).toBe(1); // a segunda não mudou nada
-    expect((await entrarNoA("novo_teste", SENHA)).texto).toContain("registro de livre_la");
+    // A mesma leitura direta do golpe, com a conta no mesmo ponto (já entra pelo Hub): aqui ela lê.
+    await m.S.a.db.query("update hub_convivencia set estado = 'virou' where user_id = $1", [conta]);
+    expect(await lerDiretoNoA("novo_teste", SENHA)).toEqual(["registro de livre_la"]);
   });
   for (const [caminho, forma] of [["pela rota", "em maiúsculas"], ["direto na função", "em maiúsculas"], ["direto na função", "com chaves"], ["direto na função", "sem traços"]] as const) {
     it(`o golpe com o número da conta do colega ${forma}, ${caminho}: a conta e os dados continuam dele, no Hub e no sistema`, async () => {

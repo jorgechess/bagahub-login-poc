@@ -480,7 +480,7 @@ describe("o que o Hub mede", () => {
 describe("o roteiro de restaurar um sistema", () => {
   it("a consulta do Hub lista quem está retirado de qualquer jeito, e só eles", async () => {
     const blocos = [...readFileSync(join(RAIZ, "roteiros", "equipe.md"), "utf8").replace(/\r\n/g, "\n").matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]!);
-    const sql = blocos.find((b) => b.includes("contas_ligadas"))!.replace("<letra>", "a");
+    const sql = blocos.find((b) => b.includes("left join public.acessos"))!.replace("<letra>", "a");
     for (const b of blocos.filter((x) => x.includes("hub_estado"))) await sis.exec(b); // e as do sistema também rodam
     for (const s of ["a", "b"]) await hub.query("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $1, gen_random_uuid(), 'x')", [s]);
     for (const [nick, estado, ativo, acesso] of [["ativa_teste", "confirmada", true, "a"], ["sem_acesso", "confirmada", true, null], ["acesso_so_no_b", "confirmada", true, "b"], ["inativa_teste", "confirmada", false, "a"], ["recusada_teste", "recusada", true, "a"]] as const) {
@@ -492,6 +492,12 @@ describe("o roteiro de restaurar um sistema", () => {
     const r = await hub.query<{ nick: string; conta_ref: string }>(sql);
     expect(r.rows.map((l) => l.nick).sort()).toEqual(["acesso_so_no_b", "inativa_teste", "recusada_teste", "sem_acesso"]);
     expect(r.rows.every((l) => l.conta_ref)).toBe(true);
+    // Roteiro 1: de quem é a conta que vai ser aberta. O número pode vir em maiúsculas; conta de ninguém não devolve nada.
+    const deQuem = blocos.find((b) => b.includes("lower('<conta>')"))!.replace("<letra>", "a");
+    const nickDe = async (conta: string) => (await hub.query(deQuem.replace("<conta>", conta))).rows;
+    const recusada = r.rows.find((l) => l.nick === "recusada_teste")!.conta_ref;
+    expect(await nickDe(recusada.toUpperCase())).toEqual([{ nick: "recusada_teste" }]);
+    expect(await nickDe(randomUUID())).toEqual([]);
   });
 });
 
