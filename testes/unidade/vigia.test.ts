@@ -133,11 +133,17 @@ describe("a porta e a configuração", () => {
     expect(() => vigiadosDoAmbiente(de({ VIGIADOS: JSON.stringify([{ nome: "do Hub", api: "http://h.invalid", anon: "p", chave: "segredo-x" }]) }))).toThrow(/^VIGIADOS: o endereço do Hub precisa começar por https:\/\/$/);
   });
   it("o que é recusa e o que é falta de resposta", () => {
-    for (const s of [0, 408, 425, 429, 500, 502, 503, 540]) expect(causaDaRecusa(s, {}), String(s)).toBeNull();
-    for (const s of [400, 401, 403, 404, 410]) expect(causaDaRecusa(s, null), String(s)).toBeTruthy();
-    expect(causaDaRecusa(403, { message: "chave do sistema invalida" })).toContain("chave deste sistema");
-    expect(causaDaRecusa(403, { message: "sistema desativado no Hub" })).toContain("desativado");
-    expect(causaDaRecusa(200, "<html>")).toBeNull(); // uma página no lugar da resposta: conta como fora
+    // Recusa é só o que se reconhece pelo corpo.
+    expect(causaDaRecusa(403, { code: "28000", message: "chave do sistema invalida" })).toContain("chave deste sistema");
+    expect(causaDaRecusa(403, { code: "28000", message: "sistema desativado no Hub" })).toContain("desativado");
+    expect(causaDaRecusa(404, { code: "PGRST202", message: "Could not find the function" })).toContain("migração");
+    for (const c of [{ code: "PGRST301", message: "x" }, { message: "Invalid API key" }]) expect(causaDaRecusa(401, c)).toContain("chave pública");
+    // O status, sozinho, nunca: nem com o corpo de outro serviço.
+    for (const s of [0, 200, 400, 401, 402, 403, 404, 408, 410, 425, 429, 451, 500, 502, 503, 540]) {
+      for (const c of [null, "", {}, [], "<html>403 Forbidden</html>", { message: "exceed_egress_quota" }, { error: "chave do sistema invalida" }, { message: "chave do sistema invalida" }]) expect(causaDaRecusa(s, c), `${s} ${JSON.stringify(c)}`).toBeNull();
+    }
+    expect(causaDaRecusa(404, { message: "no Route matched with those values" })).toBeNull();
+    expect(causaDaRecusa(503, { code: "28000", message: "chave do sistema invalida" })).toBeNull();
   });
   it("na Vercel, sem CRON_SECRET no ambiente ou sem o cabeçalho certo, não roda", async () => {
     vi.stubEnv("CRON_SECRET", "");

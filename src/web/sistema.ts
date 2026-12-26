@@ -500,9 +500,10 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   });
 
   /** A senha que o time digitou, embaralhada; ou por que ela não serve. Sem senha no pedido, os dois vêm vazios. */
-  async function senhaDoPedido(f: Record<string, unknown>): Promise<{ hash?: string; problema?: string }> {
+  async function senhaDoPedido(f: Record<string, unknown>, conta: string): Promise<{ hash?: string; problema?: string }> {
     if (f.senha === undefined) return {};
-    const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha) : "A senha não serve.";
+    const dela = await banco.ler<{ nick: string }>("perfis", `select=nick&id=eq.${conta}`);
+    const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha, dela.ok ? dela.corpo[0]?.nick : "") : "A senha não serve.";
     return problema ? { problema } : { hash: await embaralhar(f.senha as string) };
   }
 
@@ -512,7 +513,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     conta: true,
     detalhe: veioSenha,
     async fazer(f, conta) {
-      const { hash, problema } = await senhaDoPedido(f);
+      const { hash, problema } = await senhaDoPedido(f, conta);
       if (!hash) return [400, { erro: problema ?? "informe a senha" }];
       const r = await banco.rpc<string>("definir_senha", { p_user: conta, p_hash: hash });
       const fim = r.ok ? FIM_DA_SENHA[r.corpo] : undefined;
@@ -527,7 +528,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     conta: true,
     detalhe: veioSenha,
     async fazer(f, conta) {
-      const { hash, problema } = await senhaDoPedido(f);
+      const { hash, problema } = await senhaDoPedido(f, conta);
       if (problema) return [400, { erro: problema }];
       const r = await banco.rpc<{ resultado: string; tiradas?: string[] }>("tirar_entrada_social", { p_user: conta, p_hash: hash ?? null });
       const fim = r.ok ? FIM_DA_SOCIAL[r.corpo.resultado] : undefined;

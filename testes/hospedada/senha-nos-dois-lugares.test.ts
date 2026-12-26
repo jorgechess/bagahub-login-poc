@@ -510,6 +510,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
       ["senha_para_o_sistema", { p_pessoa: p.id, p_sistema: "b" }],
       ["senha_para_conferir", { p_pessoa: p.id, p_sessao: p.id }],
       ["baixar_senha_sem_envio", { p_aviso: 1 }],
+      ["pode_comparar_senha", { p_pessoa: p.id }],
       ["exigir_troca_de_senha", { p_pessoa: p.id }],
     ] as const) expect((await doA(f, corpo)).status, f).toBe(403);
     // Uma resposta fora da lista não vira situação, nem para na tela do time.
@@ -729,7 +730,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     const nav = new Navegador();
     await entrar(nav, p, VELHA);
     for (const ruim of ["senha123", "Flamengo2024", "ana_teste1"]) expect((await trocar(nav, ruim)).texto, ruim).toContain("fácil de adivinhar");
-    expect((await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "provisoria1" })).status).toBe(400);
+    for (const ruim of ["provisoria1", "Ana.Teste99"]) expect((await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: ruim })).status, ruim).toBe(400); // comum, e o nick DELA
     expect((await pedir(equipe.nav, "/equipe/pessoas", { nick: "novo_teste", senha: "12345678" })).status).toBe(400);
     expect((await vale(p)).hub).toBe(VELHA);
   });
@@ -769,6 +770,36 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     expect((await perguntar({ hub_sub: p.id })).texto).toContain("tempero");
     expect(leu(await entrar(new Navegador(), p, OUTRA), p)).toBe(true);
     expect((await perguntar({ hub_sub: p.id })).texto).toBe("{}");
+  });
+
+  it("quem tem a sessão e a senha do Hub não usa a troca para descobrir a senha do sistema, nem com muitos pedidos juntos; quem insiste por engano não gasta o limite", async () => {
+    const p = await pessoa("ana_teste", ["a", "b"]);
+    await S.b.db.query("update auth.users set encrypted_password = $2 where id = $1", [p.conta.b, bcrypt.hashSync(OUTRA, 4)]);
+    const nav = new Navegador();
+    await entrar(nav, p, VELHA);
+    // Por engano: a mesma, muitas vezes. Sempre recusada com o motivo, e nada se gasta.
+    for (let i = 0; i < 8; i++) expect((await trocar(nav, OUTRA)).texto).toContain("já usa no sistema B");
+    // Chutando, todos com a mesma senha atual e ao mesmo tempo: a certa está no fim da lista.
+    let comparados = 0;
+    S.b.tropeco = (c) => {
+      if (c.includes("senha_de_sempre")) comparados++;
+      return null;
+    };
+    const chutes = Array.from({ length: 12 }, (_, i) => `barco-chute-numero-${i}`);
+    for (const r of await Promise.all(chutes.map((x) => trocar(nav, x)))) expect(r.texto).not.toContain("já usa no sistema");
+    S.b.tropeco = null;
+    expect(comparados).toBeLessThanOrEqual(10); // cinco chutes, duas idas cada
+    const valendo = await noHub(p);
+    const atual = chutes.find((x) => bcrypt.compareSync(x, valendo))!;
+    expect(atual).toBeTruthy();
+    // Passado o limite a certa também não é apontada; e ninguém fica preso: a troca acontece.
+    const r = await trocar(nav, OUTRA, { atual });
+    expect(r.texto).not.toContain("já usa no sistema");
+    expect(r.texto).toContain("já vale no Hub");
+    // No dia seguinte, volta a comparar.
+    await H.db.exec("update senhas_comparadas set desde = desde - interval '25 hours'");
+    expect(await um(H.db, "select public.pode_comparar_senha($1)", [p.id])).toBe(true);
+    expect(await um(H.db, "select quantas from senhas_comparadas")).toBe(1);
   });
 
   it("aviso de senha sem nada a mandar: se ela é criada nesse instante, o aviso não é baixado, e a senha vai", async () => {

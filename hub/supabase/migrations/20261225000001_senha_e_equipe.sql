@@ -42,11 +42,19 @@ create table public.fatores_da_equipe (
   em             timestamptz not null default now()
 );
 
+-- Quantas vezes, hoje, a senha que a pessoa está criando foi comparada com a que ela usa nos sistemas, sem dar igual.
+create table public.senhas_comparadas (
+  pessoa_id uuid primary key references public.pessoas (id) on delete cascade,
+  desde     timestamptz not null default now(),
+  quantas   int not null
+);
+
+alter table public.senhas_comparadas   enable row level security;
 alter table public.senhas              enable row level security;
 alter table public.senhas_nos_sistemas enable row level security;
 alter table public.fatores_da_equipe   enable row level security;
 -- Sem política: ninguém logado lê, nem o time. O embaralhado não sai daqui para uma tela.
-revoke all on public.senhas, public.senhas_nos_sistemas, public.fatores_da_equipe from anon, authenticated, service_role;
+revoke all on public.senhas, public.senhas_comparadas, public.senhas_nos_sistemas, public.fatores_da_equipe from anon, authenticated, service_role;
 grant select on public.senhas_nos_sistemas to service_role;
 
 -- A mesma fila de avisos leva a senha. O aviso não tem a senha dentro: diz só "mande a senha desta pessoa".
@@ -130,6 +138,27 @@ language sql stable security definer set search_path = public as $$
   select jsonb_build_object('atual', u.encrypted_password, 'proibida', s.proibida, 'falta_etapa', not segunda_etapa_em_dia(p_pessoa, p_sessao))
     from auth.users u left join senhas s on s.pessoa_id = u.id where u.id = p_pessoa;
 $$;
+
+-- Pode comparar a senha nova com a dos sistemas? Cinco por dia, por pessoa. Sem o limite, quem tem a sessão e a senha do
+-- Hub usaria a resposta "é a que você já usa" para descobrir a do sistema, com muitos pedidos ao mesmo tempo. Conta ANTES
+-- de comparar, por isso. p_devolve: deu igual, e não conta: quem insiste na senha velha por engano nunca gasta o limite.
+-- Falso não impede a troca: ela só acontece sem a comparação.
+create function public.pode_comparar_senha(p_pessoa uuid, p_devolve boolean default false) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  n int;
+begin
+  if p_devolve then
+    update senhas_comparadas set quantas = greatest(quantas - 1, 0) where pessoa_id = p_pessoa;
+    return true;
+  end if;
+  insert into senhas_comparadas as c (pessoa_id, quantas) values (p_pessoa, 1)
+    on conflict (pessoa_id) do update
+      set quantas = case when c.desde < now() - interval '1 day' then 1 else least(c.quantas + 1, 6) end,
+          desde = case when c.desde < now() - interval '1 day' then now() else c.desde end
+    returning quantas into n;
+  return n <= 5;
+end $$;
 
 -- A PESSOA troca a própria senha. O servidor já conferiu a atual e já viu que a nova é outra.
 --   p_vista   o embaralhado com que ele conferiu: se mudou no meio (outra troca, ou o time mandou trocar), nada muda
@@ -476,7 +505,7 @@ $$;
 -- 3. Quem executa o quê ----------------------------------------------------------------------------------------
 
 revoke execute on function public.marca_da_senha(text), public.guardar_senha(), public.enfileirar_senha(uuid, text),
-  public.gravar_senha(uuid, text, boolean, text), public.segunda_etapa_em_dia(uuid, uuid), public.senha_para_conferir(uuid, uuid), public.trocar_senha(uuid, text, text, uuid),
+  public.gravar_senha(uuid, text, boolean, text), public.segunda_etapa_em_dia(uuid, uuid), public.senha_para_conferir(uuid, uuid), public.pode_comparar_senha(uuid, boolean), public.trocar_senha(uuid, text, text, uuid),
   public.senha_para_o_sistema(uuid, text), public.anotar_senha(uuid, text, bigint, text), public.baixar_senha_sem_envio(bigint), public.dizer_senha(text, text, uuid, bigint),
   public.ligacao_mudou_a_senha(), public.senhas_diferentes(), public.papel_em_vigor(), public.eh_dono(), public.guardar_papel(),
   public.por_papel(uuid, text), public.aparelho_da_pessoa(uuid), public.autorizar_fator(uuid, uuid), public.conferir_aparelho(uuid),
@@ -487,7 +516,7 @@ revoke execute on function public.marca_da_senha(text), public.guardar_senha(), 
 -- Com o token da própria pessoa: cada uma confere, por dentro, a segunda etapa e o papel.
 grant execute on function public.papel_em_vigor(), public.eh_dono(), public.conferir_aparelho(uuid), public.mudar_papel(uuid, text, uuid),
   public.tirar_segunda_etapa(uuid), public.exigir_troca_de_senha(uuid, text), public.ler_auditoria(int), public.historico_da_minha_senha() to authenticated;
-grant execute on function public.senha_para_conferir(uuid, uuid), public.trocar_senha(uuid, text, text, uuid), public.senha_para_o_sistema(uuid, text),
+grant execute on function public.senha_para_conferir(uuid, uuid), public.pode_comparar_senha(uuid, boolean), public.trocar_senha(uuid, text, text, uuid), public.senha_para_o_sistema(uuid, text),
   public.anotar_senha(uuid, text, bigint, text), public.baixar_senha_sem_envio(bigint), public.senhas_diferentes() to service_role;
 -- A porta dos sistemas não exige sessão; exige a chave do sistema.
 grant execute on function public.dizer_senha(text, text, uuid, bigint) to anon, authenticated, service_role;

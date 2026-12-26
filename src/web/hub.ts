@@ -253,7 +253,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (problema) return nao(problema);
     if (f.repetir !== undefined && f.repetir !== senha) return nao("As duas senhas novas não são iguais.");
     if ((await senhaConfere(senha, g.corpo.atual)) || (await senhaConfere(senha, g.corpo.proibida))) return nao("A senha nova precisa ser diferente da anterior.");
-    const igualEm = (await Promise.all(SISTEMAS.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null);
+    // Cinco comparações por dia que não dão igual. Daí em diante a troca segue sem comparar, e a resposta não conta nada a
+    // quem estiver chutando a senha do sistema.
+    const comparar = await banco.rpc<boolean>("pode_comparar_senha", { p_pessoa: p.id });
+    const igualEm = comparar.ok && comparar.corpo === true ? (await Promise.all(SISTEMAS.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null) : [];
+    if (igualEm.length > 0) await banco.rpc("pode_comparar_senha", { p_pessoa: p.id, p_devolve: true });
     if (igualEm.length > 0) return nao(`Essa é a senha que você já usa no sistema ${igualEm.join(" e ").toUpperCase()}. Escolha uma que você não use em nenhum deles.`);
 
     const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: sessao });
@@ -615,7 +619,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const f = await c.json();
     if (!ehUuid(f.pessoa_id)) return json(c.res, 400, { erro: "pessoa inválida" });
     if (f.senha !== undefined) {
-      const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha) : "senha inválida";
+      const dela = await banco.ler<{ nick: string }>("pessoas", `select=nick&id=eq.${f.pessoa_id}`);
+      const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha, dela.ok ? dela.corpo[0]?.nick : "") : "senha inválida";
       if (problema) return json(c.res, 400, { erro: problema });
     }
     const r = await comoAPessoa(c).rpc<string>("exigir_troca_de_senha", { p_pessoa: f.pessoa_id, p_hash: f.senha === undefined ? null : await embaralhar(f.senha as string) });

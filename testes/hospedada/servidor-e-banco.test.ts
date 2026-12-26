@@ -313,6 +313,19 @@ describe("o servidor do sistema sobre o banco de verdade", { timeout: 30_000 }, 
     for (const x of ["senha-do-time-1", "flamengo2024", "$2"]) expect(cru).not.toContain(x);
   });
 
+  it("a senha que o time define não pode ser fácil, nem o nick da própria conta", async () => {
+    const conta = await contaVelha(); // nick velha_teste
+    const { nav } = await doTime("time@exemplo.test");
+    for (const rota of ["/local/senha", "/local/social/tirar"]) {
+      for (const senha of ["senha2024", "velha_teste1", "Velha.Teste99"]) {
+        const r = await pedir(nav, rota, { user_id: conta, senha });
+        expect(r.status, `${rota} ${senha}`).toBe(400);
+        expect(r.corpo.erro).toContain("fácil de adivinhar");
+      }
+    }
+    expect((await pedir(nav, "/local/senha", { user_id: conta, senha: "barco-verde-22" })).status).toBe(200);
+  });
+
   it("sem conseguir anotar quem pediu, nada é feito", async () => {
     const conta = await contaVelha();
     const { nav } = await doTime("time@exemplo.test");

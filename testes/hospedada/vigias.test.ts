@@ -82,7 +82,7 @@ describe("os vigias", { timeout: 40_000 }, () => {
     }
     await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from hub_vigia_dos_sistemas; delete from auth.users; delete from auth.sessions");
     for (const s of ["a", "b"] as const) {
-      await S[s].db.exec(`delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = false, armou = false, acertado = null; ${SQL_ADIANTA_A_VOLTA}`);
+      await S[s].db.exec(`delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = null, armou = false, acertado = null; ${SQL_ADIANTA_A_VOLTA}`);
       expect((await cortar(s, false)).status).toBe(200);
     }
     // Duas voltas de cada um, como num dia comum: todos já deram sinal, e cada um já ouviu o outro.
@@ -280,6 +280,26 @@ describe("os vigias", { timeout: 40_000 }, () => {
           await consertar();
         }
         expect(await ateAvisar(/VOLTOU AO NORMAL. O aviso era: O Hub está no ar, mas recusa o sistema A/, ["a", "b", "hub"])).toBeLessThanOrEqual(90);
+      });
+    }
+    const naoSaoDele: [string, (volta: number) => Response][] = [
+      ["402, projeto restrito por cota ou conta atrasada", () => new Response(JSON.stringify({ message: "overdue_payment" }), { status: 402 })],
+      ["403 em HTML, de uma proteção no caminho", () => new Response("<html>403 Forbidden</html>", { status: 403 })],
+      ["404 sem o código da API de dados", () => new Response(JSON.stringify({ message: "no Route matched" }), { status: 404 })],
+      ["503 e 403 alternados", (v) => (v % 2 ? new Response("<html>403</html>", { status: 403 }) : new Response("{}", { status: 503 }))],
+    ];
+    for (const [nome, resposta] of naoSaoDele) {
+      it(`mas ${nome} é queda: a reserva liga, quem entra pelo Hub continua entrando, e ela desliga na volta`, async () => {
+        const p = await pessoa("ana_teste");
+        let v = 0;
+        H.tropeco = (c) => (c.includes("sinal_do_vigia") ? resposta(v++) : resposta(1));
+        expect(await ateAvisar(/O Hub não responde ao sistema A \(no lugar da resposta veio um erro 4?5?0[234]\)\. A reserva está ligada/, ["a"])).toBeLessThanOrEqual(150);
+        expect(await reserva()).toBe(true);
+        expect(await antigo(p)).toBe(true);
+        expect(await um(S.a.db, "select count(*)::int from hub_vigia_problema where chave = 'hub_recusa'")).toBe(0);
+        H.tropeco = null;
+        await volta("a");
+        expect(await reserva()).toBe(false);
       });
     }
     it("ele caiu, a reserva ligou, e ele volta recusando: a reserva fica, e só desliga quando ele atender", async () => {

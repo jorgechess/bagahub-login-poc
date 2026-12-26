@@ -210,7 +210,7 @@ create table public.hub_queda (
   primeira_falha timestamptz,
   ultima_falha   timestamptz,
   no_ar_desde    timestamptz,                      -- desde quando o Hub responde sem falhar; nulo = a última tentativa falhou
-  por_acertar    boolean not null default false,   -- houve falha, e o estado de todos ainda não foi acertado com ele
+  por_acertar    timestamptz,                      -- desde quando falta acertar com ele o estado de todos; nulo = nada falta
   armou          boolean not null default false,   -- a reserva automática liga uma vez por queda; depois, só o time
   acertado       uuid,                             -- na volta do Hub: até qual conta o estado já foi acertado
   limpeza_em     timestamptz
@@ -220,7 +220,8 @@ alter table public.hub_queda enable row level security;
 revoke all on public.hub_queda from anon, authenticated, service_role;
 
 -- O Hub respondeu, nem que tenha sido para recusar: a sequência de falhas acaba AQUI, e não quando o acerto termina. Senão,
--- uma falha de agora se somaria a uma de horas atrás. Não desliga a reserva. Devolve há quantos segundos ele responde sem
+-- uma falha de agora se somaria a uma de horas atrás. Não desliga a reserva. A próxima queda é outra, e volta a poder ligar
+-- a automática: a desta pode vencer enquanto ele recusa. Devolve há quantos segundos ele responde sem
 -- falhar. Nulo = esta volta perdeu a vez.
 create function public.hub_respondeu(p_vez uuid) returns numeric
 language plpgsql security definer set search_path = public as $$
@@ -228,7 +229,7 @@ declare
   d timestamptz;
 begin
   if not vigia_continua(p_vez) then return null; end if;
-  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = coalesce(no_ar_desde, now()) where id returning no_ar_desde into d;
+  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, armou = false, no_ar_desde = coalesce(no_ar_desde, now()) where id returning no_ar_desde into d;
   return round(extract(epoch from now() - d)::numeric, 1);
 end $$;
 
@@ -245,13 +246,14 @@ begin
   -- recomeça. Menos se já era queda (3 falhas em 90 segundos): recomeçar esqueceria que o time desligou a reserva nela.
   update hub_queda set falhas = 0, primeira_falha = null where id and ultima_falha < now() - interval '2 minutes'
     and not (falhas >= 3 and ultima_falha >= primeira_falha + interval '90 seconds');
-  update hub_queda set falhas = falhas + 1, primeira_falha = coalesce(primeira_falha, now()), ultima_falha = now(), no_ar_desde = null, por_acertar = true, acertado = null
+  update hub_queda set falhas = falhas + 1, primeira_falha = coalesce(primeira_falha, now()), ultima_falha = now(), no_ar_desde = null, por_acertar = coalesce(por_acertar, now()), acertado = null
     where id returning * into q;
   fora := q.falhas >= 3 and q.primeira_falha <= now() - interval '90 seconds';
-  -- Com uma reserva manual valendo, nada muda; se ela VENCER nesta queda, a automática entra no lugar. Se o time a
-  -- DESLIGOU nesta queda (encerrada_em é a hora em que ela deixou de valer por uma mudança, e não por vencer), fica desligada.
+  -- Com uma reserva manual valendo, nada muda; se ela VENCER nesta queda, a automática entra no lugar. Se o time a DESLIGOU
+  -- (encerrada_em é a hora em que ela deixou de valer por uma mudança, e não por vencer) depois da primeira falha que ainda
+  -- não foi acertada com o Hub, fica desligada: também na queda seguinte, se entre as duas ele só recusou.
   if fora and not q.armou and not reserva_ligada()
-     and not exists (select 1 from hub_reserva where not ligado and motivo = 'manual' and encerrada_em >= q.primeira_falha) then
+     and not exists (select 1 from hub_reserva where not ligado and motivo = 'manual' and encerrada_em >= q.por_acertar) then
     update hub_reserva set ligado = true, motivo = 'automatica', desde = now(), expira_em = now() + interval '12 hours' where id;
     update hub_queda set armou = true where id;
   end if;
@@ -261,7 +263,7 @@ end $$;
 -- O Hub respondeu. Há uma queda a encerrar? Também se uma reserva automática ficou ligada sem queda anotada.
 create function public.queda_aberta() returns boolean
 language sql stable security definer set search_path = public as $$
-  select exists (select 1 from hub_queda where por_acertar or armou) or exists (select 1 from hub_reserva where ligado and motivo = 'automatica');
+  select exists (select 1 from hub_queda where por_acertar is not null or armou) or exists (select 1 from hub_reserva where ligado and motivo = 'automatica');
 $$;
 
 -- As próximas contas a acertar com o Hub antes de desligar a reserva. Uma volta que não termina continua na seguinte.
@@ -285,7 +287,7 @@ language plpgsql security definer set search_path = public as $$
 begin
   if not vigia_continua(p_vez) then return false; end if;
   update hub_reserva set ligado = false, motivo = 'hub voltou', desde = null, expira_em = null where id and ligado and motivo = 'automatica';
-  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, por_acertar = false, armou = false, acertado = null where id;
+  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, por_acertar = null, armou = false, acertado = null where id;
   return true;
 end $$;
 

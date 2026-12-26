@@ -59,21 +59,24 @@ export const ATENCAO_BLOQUEADA = "já estava bloqueada no próprio sistema; para
 /** Quem não virou usa o login de sempre e não depende do Hub para nada. */
 export const naoVirou = (situacao: string) => situacao === "nao_liberado" || situacao === "liberado";
 
-/** O que veio da pergunta "o Hub está no ar?". Recusar é estar no ar: quem recusa respondeu. */
-type RespostaDoHub = { tipo: "fora" } | { tipo: "recusou"; causa: string } | { tipo: "respondeu"; idadeDoVigiaDoHub: number | null; minhaIdade: number | null };
+/** O que veio da pergunta "o Hub está no ar?". `erro`: o status que voltou no lugar da resposta (0 = nada voltou). */
+type RespostaDoHub = { tipo: "fora"; erro: number } | { tipo: "recusou"; causa: string } | { tipo: "respondeu"; idadeDoVigiaDoHub: number | null; minhaIdade: number | null };
 
 /**
- * Por que o Hub recusou, para o time ler. Null = não é recusa: é falta de resposta (sem rede, erro do servidor, ou
- * "agora não": 408, 425 e 429 passam sozinhos ou viram queda).
+ * Por que o Hub recusou, para o time ler; null = não dá para dizer que foi ELE quem respondeu, e conta como queda.
+ * Só vale a recusa reconhecida pelo CORPO: as mensagens do banco do Hub, a função que a API de dados dele não acha, e a
+ * chave pública que ela, ou a porta do Supabase, não aceita. O status sozinho não prova nada: projeto restrito por cota ou
+ * conta atrasada devolve 402, uma proteção no caminho devolve 403, um endereço morto devolve 404, e nos três o Hub não atende.
+ * Na dúvida é queda: errar para lá liga a reserva; errar para cá deixa todo mundo de fora.
  */
 export function causaDaRecusa(status: number, corpo: unknown): string | null {
-  if (status < 400 || status >= 500 || [408, 425, 429].includes(status)) return null;
-  const m = String((corpo as { message?: unknown } | null)?.message ?? "");
-  if (m.includes("sistema desativado")) return "este sistema está desativado no Hub";
-  if (m.includes("chave do sistema invalida")) return "a chave deste sistema no Hub não confere: ela foi trocada em um dos dois lados";
-  if (status === 404) return "a função que o vigia chama não existe no Hub: falta uma migração lá, ou o endereço do Hub está errado";
-  if (status === 401) return "a chave pública do Hub guardada neste sistema não vale mais";
-  return `ele respondeu ${status}`;
+  if (status < 400 || status >= 500 || corpo === null || typeof corpo !== "object") return null;
+  const { code, message } = corpo as { code?: unknown; message?: unknown };
+  if (code === "28000" && message === "sistema desativado no Hub") return "este sistema está desativado no Hub";
+  if (code === "28000" && message === "chave do sistema invalida") return "a chave deste sistema no Hub não confere: ela foi trocada em um dos dois lados";
+  if (status === 404 && code === "PGRST202") return "a função que o vigia chama não existe no Hub: falta uma migração lá, ou o endereço é de outro projeto";
+  if (status === 401 && (["PGRST301", "PGRST302", "PGRST303"].includes(String(code)) || message === "Invalid API key")) return "a chave pública do Hub guardada neste sistema não vale mais";
+  return null;
 }
 
 const motivoDe = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -256,14 +259,14 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     // Fora do "try" de baixo: um tropeço do banco DAQUI não é queda do Hub.
     const minha = await banco.rpc<number | null>("vigia_idade_s", {}).catch(() => null);
     const minhaIdade = minha?.ok && typeof minha.corpo === "number" ? minha.corpo : null;
-    if (cortado()) return { tipo: "fora" };
+    if (cortado()) return { tipo: "fora", erro: 0 };
     try {
       const r = await hub.rpc<{ vigia_do_hub_idade_s?: number | null } | null>("sinal_do_vigia", { ...chave, p_idade_s: minhaIdade }, 4000);
       if (r.ok && r.corpo && typeof r.corpo === "object" && "vigia_do_hub_idade_s" in r.corpo) return { tipo: "respondeu", idadeDoVigiaDoHub: r.corpo.vigia_do_hub_idade_s ?? null, minhaIdade };
       const causa = causaDaRecusa(r.status, r.corpo);
-      return causa ? { tipo: "recusou", causa } : { tipo: "fora" };
+      return causa ? { tipo: "recusou", causa } : { tipo: "fora", erro: r.status };
     } catch {
-      return { tipo: "fora" };
+      return { tipo: "fora", erro: 0 };
     }
   }
 
@@ -365,7 +368,7 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
         const q = await banco.rpc<{ fora: boolean; reserva_ligada: boolean } | null>("queda_falhou", { p_vez: vez });
         if (!q.ok) falhou.push("a contagem de falhas do Hub");
         if (q.ok && q.corpo?.fora) {
-          m.ha("hub_fora", `O Hub não responde ao sistema ${S}. ${q.corpo.reserva_ligada ? "A reserva está ligada: quem já entra pelo Hub usa a senha dele direto no sistema." : "A reserva NÃO está ligada."} Retirada de acesso, agora, só no próprio sistema.`);
+          m.ha("hub_fora", `O Hub não responde ao sistema ${S}${h.erro >= 400 ? ` (no lugar da resposta veio um erro ${h.erro})` : ""}. ${q.corpo.reserva_ligada ? "A reserva está ligada: quem já entra pelo Hub usa a senha dele direto no sistema." : "A reserva NÃO está ligada."} Retirada de acesso, agora, só no próprio sistema.`);
           m.mediu("sem_reserva");
           if (!q.corpo.reserva_ligada) m.ha("sem_reserva", `O Hub continua fora e a reserva do sistema ${S} não está ligada (venceu, ou alguém a desligou): quem entra pelo Hub está sem acesso. Só o time liga de novo.`);
         }

@@ -22,7 +22,7 @@ beforeAll(async () => {
 }, 60_000);
 beforeEach(async () => {
   for (const db of [sis, hub]) await db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, chave_de_fora = null, dia_certo = null");
-  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = false, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
+  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = null, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
   await hub.exec("delete from fila_avisos; delete from hub_vigia_dos_sistemas; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.users; delete from sistemas");
 });
 
@@ -154,6 +154,37 @@ describe("a contagem de falhas e a reserva", () => {
       await falhar();
     }
     expect((await reserva()).ligado).toBe(false);
+  });
+  it("a reserva venceu durante uma recusa longa, e o Hub cai de verdade: é outra queda, e a automática liga de novo", async () => {
+    await queda();
+    expect((await reserva()).motivo).toBe("automatica");
+    for (let i = 0; i < 3; i++) await respondeu(); // o Hub recusa: responde, e nada é acertado
+    await sis.exec("update hub_reserva set expira_em = now() - interval '1 hour'");
+    expect(await respondeu()).toBeGreaterThanOrEqual(0);
+    expect(await um(sis, "select public.reserva_ligada()")).toBe(false); // responder não a religa
+    await passar(sis, 600);
+    await queda();
+    expect(await reserva()).toEqual({ ligado: true, motivo: "automatica", horas: 12 });
+  });
+  it("mas a que o time desligou à mão continua desligada nas quedas seguintes, até o Hub atender e o estado ser acertado", async () => {
+    for (const antes of ["automatica", "manual"]) {
+      await sis.exec("update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, por_acertar = null, armou = false; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
+      if (antes === "manual") await doTime(true);
+      await queda();
+      expect((await reserva()).motivo).toBe(antes);
+      await doTime(false);
+      await respondeu();
+      await queda();
+      await queda();
+      expect((await reserva()).ligado, antes).toBe(false);
+    }
+    const v = (await comecar(sis))!;
+    await um(sis, "select public.queda_acabou($1)", [v]);
+    await terminar(sis, v);
+    await passar(sis, 60);
+    await sis.exec("update hub_reserva set encerrada_em = encerrada_em - interval '1 hour'");
+    await queda();
+    expect((await reserva()).motivo).toBe("automatica");
   });
   it("a resposta do Hub conta há quanto tempo ele está de pé, uma falha recomeça, e ela não desliga a reserva", async () => {
     await sis.exec("update hub_reserva set ligado = true, motivo = 'automatica', expira_em = now() + interval '3 hours'");

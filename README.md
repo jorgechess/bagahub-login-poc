@@ -22,7 +22,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
 | `roteiros/` | O que o time faz, passo a passo: liberar um jogador por vez, senha vencida com o Hub fora, dois donos, celular perdido |
 | `desinstalar/` | O roteiro para desligar tudo e tirar o Hub de um sistema, na ordem certa. Fora das migrações de propósito |
-| `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Essa ainda não rodou**: só foi ensaiada em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
+| `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Rodou em 25/12/2026: 18 de 18 itens passaram.** Cobriu só a primeira migração de cada lado: a convivência dos dois logins, a senha nova e os vigias ficaram de fora. Nunca publicar num projeto de verdade |
 | `testes/` | O que roda sem Docker: regras, páginas contra um Supabase de mentira e o SQL em banco de memória |
 | `.github/workflows/poc.yml` | O roteiro que sobe tudo no GitHub Actions (só com disparo manual) |
 
@@ -47,7 +47,7 @@ O provedor OIDC próprio do Supabase só aceita emissor **HTTPS público**: recu
   - o começo do login (`oauth/authorize`), a troca do código (`oauth/token`, que exige o segredo do cliente) e os dados da pessoa (`oauth/userinfo`, que exige o token dela).
 
   Ficam fechados: a API de dados, as rotas de administração do Auth, o login por senha, o cadastro, as páginas e o banco. Nenhuma chave de administração passa pelo endereço. A volta dos provedores falsos vai direto ao Hub local, sem passar pelo porteiro.
-- **Por quanto tempo.** Do passo que abre o túnel até o fim do trabalho (menos de 20 minutos). O endereço muda a cada execução e deixa de existir quando o `cloudflared` para.
+- **Por quanto tempo.** Do passo que abre o túnel até o fim do trabalho: cerca de 45 a 60 minutos no modo padrão, e no máximo os 75 do limite. O endereço muda a cada execução e deixa de existir quando o `cloudflared` para.
 - **De onde vem o `cloudflared`.** Da página de versões oficial do projeto no GitHub, com versão fixa e soma SHA-256 conferida antes de rodar. Só dentro do executor.
 - **Checagem curta.** Antes da prova longa, `npm run preparar` confere pelo endereço público a descoberta (emissor igual, letra por letra, ao cadastrado; endereços em HTTPS), as chaves, as rotas fechadas e o cadastro do provedor nos dois sistemas. Se algo falhar, o trabalho para ali, com a mensagem inteira no registro e em `resultados/checagem.json`.
 - O endereço temporário aparece nos registros públicos. Chave e token, não.
@@ -188,8 +188,8 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 - **Quem não recebeu percebe.** Em toda consulta o Hub diz o número da senha que vale. O sistema que está atrás para de aceitar a antiga na reserva, encerra as sessões da conta e pede a nova. Vale também para um sistema restaurado de uma cópia.
 - **A escolha escrita:** um sistema que não recebeu o envio **e** não consegue perguntar ao Hub não tem como saber da troca, e a reserva dele ainda abre com a senha de antes. O Hub mostra isso ao time em `/equipe/senhas`. O contrário (recusar a troca enquanto um sistema estiver fora do ar) deixaria a pessoa presa a uma senha que pode ter vazado.
 - **Conta criada pelo Hub** abre a reserva a partir do momento em que a pessoa escolhe a senha dela. **Conta que mudou de pessoa** não abre com a senha da anterior.
-- **Senha fácil não passa**, onde quer que uma senha seja escolhida: comum, sequência, só números ou o próprio nick, com os disfarces de sempre (`src/lib/senhas-comuns.ts`). Tudo é conferido no próprio servidor. O que isso **não** pega: uma senha forte que vazou em outro site. A proteção do Supabase contra senha vazada só age quando a senha em claro passa pelo Auth, e aqui ele recebe só o embaralhado.
-- **Nem a senha que ela já usava no sistema.** O sistema manda ao Hub só o tempero do embaralhado de lá; o Hub embaralha a nova com ele e pergunta se deu igual. Nem a senha nem o embaralhado de lá viajam. Sistema que não responde não segura a troca: nesse caso não há como saber.
+- **Senha fácil não passa**, onde quer que uma senha seja escolhida: comum, sequência, só números ou o próprio nick, com os disfarces de sempre (`src/lib/senhas-comuns.ts`). Tudo é conferido no próprio servidor. O que isso **não** pega: uma senha forte que vazou em outro site. A proteção do Supabase contra senha vazada só age quando a senha em claro passa pelo Auth, e aqui ele recebe só o embaralhado. **A exceção:** quem ainda não virou para o Hub usa o login de sempre e pode trocar a senha direto no Auth do sistema, como antes; essa troca não passa pela lista.
+- **Nem a senha que ela já usava no sistema.** O sistema manda ao Hub só o tempero do embaralhado de lá; o Hub embaralha a nova com ele e devolve o resultado, para o sistema dizer se é igual. A senha em claro não sai do Hub, e o sistema não manda o embaralhado dele. O que viaja, pelo canal já autenticado, é o tempero e a senha nova embaralhada com ele; se ela for a mesma, esse valor é o próprio embaralhado guardado lá. Só cinco comparações por dia que não dão igual: depois disso a troca segue sem comparar, para ninguém usar a resposta para adivinhar a senha do sistema. Sistema que não responde não segura a troca: nesse caso não há como saber.
 - **A pessoa é avisada** quando a equipe põe uma provisória na conta dela: na tela, ao entrar e na conta, por 30 dias, sem como dispensar. Quem usasse a provisória no lugar dela não apaga o aviso.
 - **O time manda trocar** em `/equipe/senha`, com ou sem uma provisória. A provisória não vai a sistema nenhum, e a pessoa não pode voltar para a senha de antes.
 
@@ -233,7 +233,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendada em cada banco acorda o vigia dele a cada 30 segundos; ele trabalha e some. O que ele precisa lembrar mora no banco: a contagem de falhas, o último sinal, o que o time já sabe.
 
 - **O do Hub** (`src/vigia/hub.ts`) entrega avisos e senhas que não chegaram de primeira, e mede o que está errado.
-- **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas **seguidas** em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos. Uma resposta no meio, ou mais de 2 minutos sem ninguém olhar, recomeça a conta. **Recusa não é queda:** se o Hub responde que a chave está errada, que o sistema está desativado ou que falta uma migração, a reserva não liga sozinha, e o aviso diz a causa.
+- **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas **seguidas** em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos. Uma resposta no meio, ou mais de 2 minutos sem ninguém olhar, recomeça a conta. **Recusa não é queda:** se o próprio Hub diz que a chave está errada, que o sistema está desativado ou que falta uma migração, a reserva não liga sozinha, e o aviso diz a causa. Só conta como recusa a resposta reconhecida pelo conteúdo. Qualquer outro erro conta como queda: projeto restrito por cota ou conta atrasada (402), uma proteção no caminho (403), endereço que não existe (404).
 - **O de fora** (`src/vigia/fora.ts`), feito para a Vercel, roda a cada minuto e só pergunta "os vigias deram sinal?". Tem uma chave que não abre mais nada. Não tem memória: guarda o que já disse nos bancos que vigia.
 - **Os 3 minutos do de fora** contam com a Vercel chamando em qualquer ponto do minuto: entre duas chamadas podem passar quase 120 segundos. Por isso, quando vê um sinal de 40 a 120 segundos, ele não vai embora: olha de 10 em 10 segundos até o sinal se renovar ou vencer. Se a Vercel pular uma chamada (ela avisa que pode), o prazo passa disso.
 - **Duas execuções ao mesmo tempo** são esperadas. Uma pega a vez, por 45 segundos renováveis; a outra sai sem fazer nada. Quem perdeu a vez no meio não consegue gravar.
@@ -247,7 +247,7 @@ O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendad
 | O vigia do Hub | O que falhou na primeira entrega não é reenviado: acesso novo não chega. A consulta do sistema cobre a retirada | Cada sistema, em até 3 minutos. O de fora também |
 | Os de dentro, todos | As linhas acima, juntas | O de fora, em até 3 minutos |
 | O de fora | Nada muda para ninguém | O dia sem o recado dele ("tudo certo", depois das 9 horas de Brasília) |
-| Nada: o Hub responde, mas recusa o sistema | A reserva não liga, e a que uma queda ligou não desliga. Quem entra pelo Hub pode parar de ler em até 4 minutos: acertar a causa ou ligar a reserva à mão | O do sistema, em até 30 segundos |
+| Nada: o Hub responde, e é ele quem recusa o sistema (chave errada, sistema desativado, migração faltando) | A reserva não liga, e a que uma queda ligou não desliga. Quem entra pelo Hub pode parar de ler em até 4 minutos: acertar a causa ou ligar a reserva à mão | O do sistema, em até 30 segundos |
 | O Hub, com o vigia do sistema de pé | A reserva liga em até cerca de 2 min 30 s. Se uma ligada à mão estava valendo e vence no meio, a automática entra no lugar; se o time a desligou, fica desligada | O do sistema, na mesma volta |
 
 Quem não virou para o Hub não é afetado por nenhuma dessas linhas.
@@ -311,7 +311,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 - **6d e 6f** costumam sair **parcial**: o sistema só conhece o último estado que recebeu do Hub. Uma retirada feita no Hub que não chegou ao sistema só vale depois da retirada feita no próprio sistema.
 - **3d sem a proteção ligada** não roda aqui: que o caso falharia sem ela está provado só no SQL em memória.
 - Só há um "Google" e um "Discord" falsos, e o Discord falso não imita nenhuma regra do Discord de verdade: é um segundo provedor. O login antigo do Sistema B é e-mail e senha.
-- A prova com endereço temporário mostra que o provedor próprio aceita um Hub com emissor HTTPS público. Não é um Hub hospedado de verdade: o Supabase do Hub continua local.
+- A prova com endereço temporário mostra que o provedor próprio aceita um Hub com emissor HTTPS público. Nela, o Supabase do Hub é local. Um Hub hospedado de verdade, ligado a um sistema hospedado, foi visto na prova de `prova-hospedada/dois-projetos/`, só com a primeira migração.
 - As perguntas 5 e 6 rodam só no Sistema A.
 
 ## O que os testes sem Docker não provam
