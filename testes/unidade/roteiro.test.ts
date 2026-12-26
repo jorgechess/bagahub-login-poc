@@ -64,6 +64,17 @@ describe("roteiro do GitHub Actions", () => {
     expect(posicao("npm run porteiro")).toBeLessThan(posicao("cloudflared\" tunnel"));
     expect(posicao("npm run tunel")).toBeLessThan(posicao("supabase start --workdir hub"));
   });
+  it("as portas dos três Supabase que caem na faixa de saída do Linux são reservadas antes de qualquer outro passo", () => {
+    const reserva = passoCom("ip_local_reserved_ports=");
+    expect(passos[0]).toBe(reserva);
+    const faixas = [...reserva.matchAll(/(\d{5})-(\d{5})/g)].map((m) => [Number(m[1]), Number(m[2])] as const);
+    const portas = ["hub", "sistema-a", "sistema-b"].flatMap((p) => [...readFileSync(join(RAIZ, p, "supabase", "config.toml"), "utf8").matchAll(/^\w*port\s*=\s*(\d+)/gm)].map((m) => Number(m[1])));
+    const naFaixa = portas.filter((p) => p >= 32768 && p <= 60999);
+    expect(naFaixa.length).toBeGreaterThanOrEqual(21);
+    for (const p of naFaixa) expect(faixas.some(([de, ate]) => p >= de && p <= ate), String(p)).toBe(true);
+    // As do próprio trabalho (páginas, provedor falso, porteiro) ficam abaixo da faixa.
+    for (const p of [PORTAS.hub.web, PORTAS.a.web, PORTAS.b.web, PORTAS.falso, PORTAS.porteiro]) expect(p).toBeLessThan(32768);
+  });
   it("a checagem do provedor para o trabalho cedo: sem 'continue-on-error', e a prova só roda se ela passar", () => {
     const preparar = passoCom("run: npm run preparar");
     expect(preparar).not.toContain("continue-on-error");

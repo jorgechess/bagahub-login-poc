@@ -19,7 +19,7 @@ export const sql = (nome: string) => arquivo(`prova-hospedada/vigilancia/sql/${n
 export const md5 = (s: string) => createHash("md5").update(s, "utf8").digest("hex");
 const resposta = (status: number, corpo: unknown) => new Response(JSON.stringify(corpo), { status });
 /** O PGlite não tem as extensões do Supabase: a linha que as cria sai, e o que elas dariam está em SUPABASE. */
-const semExtensoes = (s: string) => s.replace(/^create extension[^;]*;$/gm, "");
+const semExtensoes = (s: string) => s.replace(/^\s*create extension[^;]*;$/gm, "");
 
 const SUPABASE = `
 create schema extensions; create schema net; create schema cron; create schema vault; create schema teste;
@@ -55,10 +55,16 @@ end $$;`;
 
 const ARQUIVOS = [...sql("01-instalar.sql").matchAll(/'([\w./-]+\.sql)',\s+'[0-9a-f]{32}'/g)].map((m) => m[1]!);
 
-/** Instala com o 01-instalar.sql de verdade. `estragar`: mexe no arquivo que o "repositório" devolve. */
-export async function instalar(papel: Lado, estragar: (caminho: string, texto: string) => string | null = (_c, t) => t): Promise<PGlite> {
+/** Um projeto que acabou de nascer. */
+export async function projetoVazio(): Promise<PGlite> {
   const db = await bancoSemMigracao();
   await db.exec(SUPABASE);
+  return db;
+}
+/** Instala com o 01-instalar.sql de verdade. `estragar`: mexe no arquivo que o "repositório" devolve. */
+export async function instalar(papel: Lado, estragar: (caminho: string, texto: string) => string | null = (_c, t) => t, onde?: PGlite): Promise<PGlite> {
+  const db = onde ?? (await projetoVazio());
+  await db.exec("delete from extensions.pagina");
   let comando = semExtensoes(sql("01-instalar.sql"));
   for (const caminho of [...ARQUIVOS, "desinstalar/sistema.sql"]) {
     const certo = semExtensoes(arquivo(caminho));
@@ -78,6 +84,10 @@ export class Mundo {
   vigiaPublicada = true;
   /** Defeitos plantados. */
   limiteDoCodigo = true;
+  /** Quantos códigos o Auth deixa passar de uma vez. O documentado é 30. */
+  set folgaDoCodigo(n: number) {
+    this.balde = { fichas: n, em: this.t };
+  }
   avisosNoAr = true;
   tropeco: ((url: URL, init: RequestInit) => Response | null) | null = null;
   /** Segundos desde o começo, e o balde do limite de códigos. */
@@ -119,7 +129,7 @@ export class Mundo {
     if (rota === "/auth/v1/health") return resposta(200, { version: "de mentira" });
     if (init.method === "DELETE" && rota.startsWith("/auth/v1/user/identities/")) return this.desligarIdentidade(lado, rota.split("/").pop()!, cab);
     if (rota.startsWith("/auth/v1/factors/") && rota.endsWith("/verify") && this.limiteDoCodigo) {
-      this.balde.fichas = Math.min(30, this.balde.fichas + ((this.t - this.balde.em) * 15) / 60);
+      this.balde.fichas = Math.min(Math.max(30, this.balde.fichas), this.balde.fichas + ((this.t - this.balde.em) * 15) / 60);
       this.balde.em = this.t;
       if (this.balde.fichas < 1) return resposta(429, { code: 429, error_code: "over_request_rate_limit", msg: "Request rate limit reached" });
       this.balde.fichas--;

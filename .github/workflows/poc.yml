@@ -44,6 +44,14 @@ jobs:
       CLOUDFLARED_VERSAO: "2026.12.2"
       CLOUDFLARED_SHA256: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     steps:
+      # As portas da prova (config.toml de cada Supabase) caem na faixa de onde o Linux tira a porta de saída de qualquer
+      # conexão (32768 a 60999). Uma conexão passageira já pegou a 56324, e o Sistema B não subiu. Reservadas, elas só são
+      # usadas por quem as pede pelo número. Vem antes de tudo, para nenhuma conexão desta execução ocupá-las.
+      - name: Reservar as portas da prova
+        run: |
+          ja="$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)"
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports="${ja:+$ja,}54320-54329,55320-55329,56320-56329"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4

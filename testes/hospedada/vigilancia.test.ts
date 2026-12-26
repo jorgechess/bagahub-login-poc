@@ -1,9 +1,10 @@
 // O ensaio da vigilância hospedada, na ordem em que será feito, com o SQL e a função que vão para os projetos. Depois, cada
 // passo esquecido, cada tropeço do serviço e cada proteção quebrada: o resumo tem de acusar do jeito certo.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ESPERA_S, ETAPAS } from "../../prova-hospedada/vigilancia/funcao/index.ts";
+import type { PGlite } from "@electric-sql/pglite";
+import { ESPERA_S, ETAPAS, tratar } from "../../prova-hospedada/vigilancia/funcao/index.ts";
 import { FUNCOES, juntar } from "../../src/prova/juntar.ts";
-import { Mundo, ORDEM, SISTEMA, arquivo, instalar, md5, percorrer, sql } from "./vigilancia-de-mentira.ts";
+import { Mundo, ORDEM, SISTEMA, arquivo, instalar, md5, percorrer, projetoVazio, sql } from "./vigilancia-de-mentira.ts";
 
 const T = 240_000;
 vi.setConfig({ testTimeout: T });
@@ -257,6 +258,18 @@ describe("proteção quebrada é 'falhou'", () => {
     expect([estados["f1.identidade_nao_sai"], estados["h1.limite_do_codigo"]], texto).toEqual(["falhou", "falhou"]);
     expect(estados["h2.chave_publica_invalida"]).toBe("passou");
   });
+  it("h1: a primeira onda passa inteira e só a segunda é barrada: há limite, só que mais folgado, e é 'erro'", async () => {
+    await novo();
+    await m.rodar("preparar");
+    m.folgaDoCodigo = 70;
+    await m.rodar("limites");
+    const { estados, texto } = await m.resumo();
+    expect(estados["h1.limite_do_codigo"], texto).toBe("erro");
+    const v = (await m.visto("h1.limite_do_codigo")) as { motivo: string; primeiraOnda: { barrados: number }; segundaOnda_1minutoDepois: { barrados: number } };
+    expect(v.primeiraOnda.barrados).toBe(0);
+    expect(v.segundaOnda_1minutoDepois.barrados).toBeGreaterThan(0);
+    expect(v.motivo).toContain("só apareceu na segunda onda");
+  });
   it("a desinstalação devolve a entrada a quem foi retirado: i2", async () => {
     await novo();
     await percorrer(m, { antes: { fim: () => m.db.sistema.exec("update auth.users set banned_until = null") } });
@@ -277,6 +290,61 @@ describe("a instalação, as portas e o plano B", () => {
     await expect(instalar("hub", (c, t) => (c.endsWith("comum.sql") ? `${t} ` : t))).rejects.toThrow(/PAREI: .*comum\.sql não é o esperado/);
     await expect(instalar("sistema", (c, t) => (c.endsWith("20261226000001_vigia.sql") ? null : t))).rejects.toThrow(/PAREI: .*não veio/);
     expect(sql("01-instalar.sql")).toContain("troque as quatro marcas");
+  });
+  /** Tudo o que o instalador criaria, fora os stubs do teste: se algo mudou, esta lista muda. */
+  const retrato = async (db: PGlite) =>
+    JSON.stringify([
+      (await db.query("select n.nspname, c.relname, c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('public', 'auth') order by 1, 2")).rows,
+      (await db.query("select proname from pg_proc where pronamespace = 'public'::regnamespace order by 1")).rows,
+      (await db.query("select tgname from pg_trigger where not tgisinternal order by 1")).rows,
+      (await db.query("select jobname from cron.job order by 1")).rows,
+      (await db.query("select name from vault.secrets order by 1")).rows,
+      (await db.query("select id, email from auth.users order by 1")).rows,
+    ]);
+  const cheios: [string, string, RegExp][] = [
+    ["já tem uma conta", "insert into auth.users (email) values ('alguem@exemplo.test')", /PAREI: este projeto não está vazio \(1 conta\(s\); em public: nada\)/],
+    ["já tem uma tabela", "create table public.clientes (id int)", /PAREI: este projeto não está vazio \(0 conta\(s\); em public: clientes\)/],
+    ["já tem uma visão", "create view public.painel as select 1 as x", /em public: painel/],
+  ];
+  it.each(cheios)("projeto que %s: o instalador, o 03 e o 04 param, e nada muda", async (_nome, comando, motivo) => {
+    const db = await projetoVazio();
+    await db.exec(`${comando}; select cron.schedule('hub-vigia', '30 seconds', 'select 1'); select vault.create_secret('de verdade', 'vigia_segredo')`);
+    const antes = await retrato(db);
+    for (const papel of ["hub", "sistema"] as const) await expect(instalar(papel, undefined, db)).rejects.toThrow(motivo);
+    for (const s of ["03-desinstalar.sql", "04-encerrar.sql"]) await expect(db.exec(sql(s)), s).rejects.toThrow("PAREI: este projeto não é do ensaio");
+    expect(await retrato(db)).toBe(antes);
+  });
+  it("a conferência vem antes de qualquer mudança, inclusive da extensão, e tudo cabe num bloco só", () => {
+    const codigo = sql("01-instalar.sql").replace(/^\s*--.*$/gm, "").trim();
+    expect(codigo.startsWith("do $instalar$")).toBe(true);
+    const primeiraMudanca = codigo.search(/create extension|create table|insert into|execute r\.content/);
+    expect(codigo.indexOf("não está vazio")).toBeGreaterThan(0);
+    expect(codigo.indexOf("não está vazio")).toBeLessThan(primeiraMudanca);
+    expect(codigo.slice(codigo.indexOf("end $instalar$;")).match(/;/g)!.length).toBe(2); // depois do bloco, só a consulta do fim
+  });
+  it("falhou no meio: o projeto volta a ficar vazio, e repetir instala; depois de instalado, repetir para sem mudar nada", async () => {
+    const db = await projetoVazio();
+    const antes = await retrato(db);
+    // O último arquivo não veio: tudo o que os outros criaram é desfeito.
+    await expect(instalar("sistema", (c, t) => (c === "agendar/vigia.sql" ? null : t), db)).rejects.toThrow(/PAREI: agendar\/vigia\.sql não veio/);
+    expect(await retrato(db)).toBe(antes);
+    await instalar("sistema", undefined, db);
+    const instalado = await retrato(db);
+    await expect(instalar("sistema", undefined, db)).rejects.toThrow("o ensaio já está instalado");
+    expect(await retrato(db)).toBe(instalado);
+    expect(instalado).toContain("prova_projeto");
+  });
+  it("no Hub do ensaio, a desinstalação do sistema para; e o encerrar pode ser repetido", async () => {
+    const db = await instalar("hub");
+    const antes = await retrato(db);
+    await expect(db.exec(sql("03-desinstalar.sql"))).rejects.toThrow("não é o sistema do ensaio");
+    expect(await retrato(db)).toBe(antes);
+    for (let i = 0; i < 2; i++) expect((await db.exec(sql("04-encerrar.sql"))).at(-1)!.rows[0]).toEqual({ tarefas: 0, segredos: 0, memoria: 0 });
+  });
+  it("a função ensaio publicada antes de instalar responde 500 'não terminou': é o sinal de que ela carregou", async () => {
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ code: "PGRST205", message: "Could not find the table" }), { status: 404 }));
+    const r = await tratar(new Request(`${SISTEMA}/functions/v1/ensaio/vigia`, { method: "POST" }), { url: SISTEMA, publica: "p", secreta: "s" });
+    expect([r.status, await r.json()]).toEqual([500, { erro: "não terminou" }]);
   });
   it("o gatilho que o ensaio derruba volta letra por letra como na migração", () => {
     const g = /create trigger hub_identidade_mudou[^;]+;/;

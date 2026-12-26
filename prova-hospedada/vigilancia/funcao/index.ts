@@ -685,10 +685,12 @@ class Roteiro {
       const primeira = await onda(60);
       await dormir(40_000);
       const segunda = await onda(40);
-      const semLimite = primeira.barrados === 0 && primeira.conferidos >= 55;
+      // Sem limite é nenhum barrado nas DUAS ondas. Só a primeira passar inteira é um limite mais folgado que o escrito.
+      const semLimite = primeira.barrados === 0 && segunda.barrados === 0 && primeira.conferidos >= 55 && segunda.conferidos >= 35;
+      const folgado = primeira.barrados === 0 && segunda.barrados > 0;
       const outros = 60 - primeira.conferidos - primeira.barrados + (40 - segunda.conferidos - segunda.barrados);
       const dentro = primeira.barrados > 0 && segunda.barrados > 0 && primeira.conferidos > 0 && primeira.conferidos <= 45 && segunda.conferidos <= 30;
-      return [semLimite ? "falhou" : dentro && outros <= 5 ? "passou" : "erro", { ...(semLimite ? { motivo: "60 códigos errados de um endereço só, e nenhum barrado" } : {}), primeiraOnda: primeira, segundaOnda_1minutoDepois: segunda, documentado: "30 de uma vez, depois 15 por minuto" }];
+      return [semLimite ? "falhou" : dentro && outros <= 5 ? "passou" : "erro", { ...(semLimite ? { motivo: "100 códigos errados de um endereço só, em duas ondas, e nenhum barrado" } : folgado ? { motivo: "há limite, mas só apareceu na segunda onda: a folga é maior que a documentada" } : {}), primeiraOnda: primeira, segundaOnda_1minutoDepois: segunda, documentado: "30 de uma vez, depois 15 por minuto" }];
     });
   }
 
