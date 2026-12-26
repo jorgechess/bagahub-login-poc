@@ -55,6 +55,8 @@ a { color: inherit; }
 .caixa button { flex: none; min-width: 48px; padding: 0 14px; border: 0; background: none; color: var(--preto); font: 600 1rem var(--texto); text-decoration: underline; text-underline-offset: 4px; cursor: pointer; }
 .caixa button:focus-visible { outline: 3px solid var(--preto); outline-offset: -5px; }
 .campo.com-erro .caixa { border-color: var(--vermelho-texto); border-width: 3px; }
+/* Um dado que serve a poucos: menor, mas com o mesmo contraste */
+.detalhe { font-size: .875rem; overflow-wrap: anywhere; }
 .erro { color: var(--vermelho-texto); font-weight: 700; max-width: 48ch; }
 .recado { padding: 12px 16px; background: var(--preto); color: var(--creme); font-weight: 600; }
 .recado p + p { margin-top: 6px; font-weight: 400; }
@@ -100,6 +102,7 @@ fieldset { min-width: 0; }
 .alerta p + p { margin-top: 8px; }
 .alerta strong { font-size: 1.125rem; }
 .placa + .alerta, .alerta + .placa { margin-top: 8px; }
+.busca + .alerta { margin-top: 20px; }
 
 /* Entrando: os quatro naipes do logo acendem em sequência */
 .espera { display: flex; gap: 14px; margin: 28px 0 24px; }

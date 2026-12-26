@@ -503,7 +503,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       const doGancho = [...sql.matchAll(/(?:nega\('|'message', ')([^']+)'/g)].map((x) => x[1]!).filter((x) => !/^(Entre pelo Hub|Cadastro só|Sessão sem identificação)/.test(x));
       expect(doGancho.length).toBeGreaterThanOrEqual(12);
       for (const msg of doGancho) expect(recusaNaResposta({ code: 403, msg }), msg).not.toMatch(/Comece de novo/);
-      expect(recusaNaResposta({ error_code: "unexpected_failure" })).toMatch(/Se continuar, fale com o time\. \[unexpected_failure\]$/);
+      expect(recusaNaResposta({ error_code: "unexpected_failure" })).toMatch(new RegExp(`Se continuar, fale com a equipe do ${marca.time}\\. \\[unexpected_failure\\]$`));
       for (const nada of [null, "texto", [], { msg: 7 }, { error_code: {} }]) expect(recusaNaResposta(nada)).toBe("Não deu para entrar agora. Comece de novo.");
     });
     it("o registro não ganha linha falsa, nem token", () => {

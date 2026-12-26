@@ -45,6 +45,8 @@ const ehSistema = (v: unknown): v is Sistema => (SISTEMAS as readonly unknown[])
 export interface Saida {
   status: number;
   corpo: Record<string, unknown>;
+  /** Falha sem resposta certa (5xx): o ato pode ter sido feito. A página não pode dizer que nada mudou. Não vai no JSON. */
+  incerto?: boolean;
 }
 const PAPEIS_NO_SISTEMA = ["jogador", "coach", "admin"];
 /** Quantas vezes errar a senha atual, ou o código do celular, antes de a sessão acabar. */
@@ -149,9 +151,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     return alerta(h`<p><strong>A equipe definiu uma senha provisória para você</strong>${provisorias.map((m) => h`<br><time datetime="${m.em}">Em ${quandoFoi(m.em)}.</time>`)}</p><p>Se você não pediu, avise um dono do ${marca.nome}: quem criou essa senha pode ter entrado na sua conta.</p>`);
   }
 
-  /** Os sistemas do cadastro. É daqui, e só daqui, que sai o nome que as telas mostram. */
+  /** Os sistemas do cadastro, na ordem do id. É daqui, e só daqui, que sai o nome que as telas mostram. */
   async function cadastro(): Promise<SistemaDoCadastro[]> {
-    const r = await banco.ler<SistemaDoCadastro>("sistemas", "select=id,nome,client_id&ativo=eq.true");
+    const r = await banco.ler<SistemaDoCadastro>("sistemas", "select=id,nome,client_id&ativo=eq.true&order=id");
     if (!r.ok || !Array.isArray(r.corpo)) throw new Error(`não consegui ler os sistemas (${r.status})`);
     return r.corpo;
   }
@@ -291,7 +293,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   function doBanco(r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>): Saida {
     if (r.ok) return { status: 200, corpo: certo };
     const motivo = (r.corpo as { message?: unknown } | null)?.message;
-    return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" } };
+    return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" }, incerto: r.status >= 500 };
   }
   /**
    * Um ato que o banco não gravou. Recusa escrita por nós (PT4xx): o motivo e o status dela. O resto: o erro da rota, com o
@@ -299,7 +301,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
    */
   function naoGravou(r: { ok: boolean; status: number; corpo: unknown }, erro: string): Saida {
     const codigo = (r.corpo as { code?: unknown } | null)?.code;
-    return typeof codigo === "string" && codigo.startsWith("PT4") ? doBanco(r, {}) : { status: 400, corpo: { erro, detalhe: r.corpo } };
+    return typeof codigo === "string" && codigo.startsWith("PT4") ? doBanco(r, {}) : { status: 400, corpo: { erro, detalhe: r.corpo }, incerto: r.status >= 500 };
   }
   const responderDoBanco = (c: Ctx, r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>) => {
     const s = doBanco(r, certo);
@@ -694,7 +696,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const u = await admin.criarUsuario(corpo);
     if (!u.ok || !u.corpo.id) {
       await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
-      return { status: 400, corpo: { erro: `conta não criada (${u.status})` } };
+      return { status: 400, corpo: { erro: `conta não criada (${u.status})` }, incerto: u.ok || u.status >= 500 };
     }
     const p = await banco.inserir<Pessoa>("pessoas", {
       id: u.corpo.id,
@@ -705,9 +707,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       email_contato: typeof f.email_contato === "string" ? f.email_contato : null,
     });
     if (!p.ok) {
-      await admin.apagarUsuario(u.corpo.id);
+      const desfez = await admin.apagarUsuario(u.corpo.id);
       await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
-      return { status: 400, corpo: { erro: "pessoa não gravada; conta desfeita", detalhe: p.corpo } };
+      return { status: 400, corpo: { erro: "pessoa não gravada; conta desfeita", detalhe: p.corpo }, incerto: !desfez.ok || p.status >= 500 };
     }
     await banco.mudar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`, { usado_em: new Date().toISOString() });
     await banco.inserir("auditoria", { quem: quem.id, o_que: "cadastro", alvo: { pessoa: u.corpo.id, nick } });

@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Sistema } from "../../src/config.ts";
 import { problemaDaSenha } from "../../src/lib/regras.ts";
+import { Passageiro } from "../../src/lib/passageiro.ts";
 import { COMBINACOES, PALAVRAS_DO_SORTEIO, sortearSenha } from "../../src/lib/sorteio.ts";
 import { Navegador, quemEsta, type Visita } from "../../src/prova/navegador.ts";
 import { marca } from "../../src/web/marca.ts";
@@ -189,7 +190,7 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
         ["j_retirado", { criouSenha: true, conta: { a: "nova" } }, (p) => m.H.db.query("delete from acessos where pessoa_id = $1", [p.id]), "Sistema A: retirado"],
         ["j_retirado_so_aqui", { criouSenha: true, conta: { a: "de sempre" } }, (p) => m.H.db.query("delete from acessos where pessoa_id = $1", [p.id]), "Sistema A: retirado Sistema B: sem acesso Retire também dentro do Sistema A: ele ainda usa o login de sempre."],
         ["j_retirado_la", { criouSenha: true, conta: { a: "de sempre" } }, (p) => m.S.a.db.query("select public.retirar_local(id) from perfis where nick = $1", [p.nick]), "Sistema A: retirado Sistema B: sem acesso"],
-        ["j_sem_conta", { criouSenha: true }, (p) => m.H.db.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1, 'a', 'jogador', $1)", [p.id]), "Sistema A: liberado, sem conta Sistema B: sem acesso Falta dizer qual é a conta dele no Sistema A."],
+        ["j_sem_conta", { criouSenha: true }, (p) => m.H.db.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1, 'a', 'jogador', $1)", [p.id]), "Sistema A: acesso dado, falta a conta Sistema B: sem acesso Falta dizer qual é a conta dele no Sistema A."],
         ["j_desativado", { criouSenha: true }, (p) => m.H.db.query("update pessoas set ativo = false where id = $1", [p.id]), `Conta desativada no ${hub}.`],
       ];
       for (const [nick, op, mudar] of casos) {
@@ -224,6 +225,55 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
       }
       m.H.tropeco = (c) => (c.endsWith("/rpc/senhas_diferentes") ? new Response(JSON.stringify([{ pessoa_id: p.id, sistema_id: null, situacao: "trocada_por_fora" }])) : null);
       expect(linhaDe(await abrir(nav, "/jogadores"), "ana_teste")).toContain("Peça para ele trocar a senha.");
+    });
+    it("conta que já existe ligada, com o acesso ainda por dar, não é 'retirado': a tela manda liberar, e nunca retirar", async () => {
+      const { nav } = await m.daEquipe("time_teste");
+      const p = await m.pessoa("ana_teste", { criouSenha: true });
+      await m.contaDeSempre("a", "ana_teste");
+      const vista = await preencher(nav, await abrir(nav, `/jogador/liberar?id=${p.id}&sistema=a`), "/jogador/liberar");
+      m.H.tropeco = (c) => (c.endsWith("/rpc/dar_acesso") ? new Response("{}", { status: 400 }) : null);
+      const parou = await preencher(nav, vista, "/jogador/liberar");
+      m.H.tropeco = null;
+      expect(lido(parou)).toContain("A conta do Sistema A está certa, mas não consegui dar o acesso.");
+      const pagina = await abrir(nav, `/jogador?id=${p.id}`);
+      for (const texto of [linhaDe(await abrir(nav, "/jogadores"), "ana_teste")!, lido(pagina)]) {
+        expect(texto).toMatch(/[Cc]onta ligada, falta liberar/);
+        expect(texto).toContain("Falta liberar no Sistema A.");
+        expect(texto).not.toMatch(/[Rr]etirado|[Rr]etire/);
+      }
+      expect(titulo(await preencher(nav, await abrir(nav, botoes(pagina).find(([t]) => t === "Liberar no Sistema A")![1]!), "/jogador/liberar"))).toBe("Liberado no Sistema A");
+      // Controle: retirado de verdade, a tela diz; e, ligado de novo a uma conta, volta a faltar liberar.
+      await preencher(nav, await abrir(nav, `/jogador/retirar?id=${p.id}&sistema=a`), "/jogador/retirar");
+      expect(linhaDe(await abrir(nav, "/jogadores"), "ana_teste")).toContain("Sistema A: retirado Sistema B: sem acesso Retire também dentro do Sistema A");
+      await m.H.db.query("update contas_ligadas set confirmado_em = now() + interval '1 second' where pessoa_id = $1", [p.id]);
+      expect(linhaDe(await abrir(nav, "/jogadores"), "ana_teste")).toContain("Sistema A: conta ligada, falta liberar");
+    });
+    it("o sistema recusou criar a conta: aparece em atenção com a saída, e enquanto o aviso não chega, está sendo criada", async () => {
+      const { nav } = await m.daEquipe("time_teste");
+      await m.contaDeSempre("a", "ana_teste"); // já existe uma com o endereço dela, e o sistema não cria outra
+      m.caminho("a", "cortado");
+      const p = await m.pessoa("ana_teste", { criouSenha: true });
+      await m.H.db.query("insert into contas_ligadas (pessoa_id, sistema_id, estado, confirmado_por) values ($1, 'a', 'a_criar', $1)", [p.id]);
+      await m.H.db.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1, 'a', 'jogador', $1)", [p.id]);
+      const linha = async () => linhaDe(await abrir(nav, "/jogadores"), "ana_teste")!;
+      expect(await linha()).toBe("ana_teste Abrir Sistema A: a conta está sendo criada Sistema B: sem acesso");
+      await m.H.db.query("update fila_avisos set tentativas = 6 where pessoa_id = $1", [p.id]);
+      expect(await linha()).toContain(`O Sistema A ainda não conseguiu criar a conta dele. O ${marca.nome} continua tentando.`);
+      m.caminho("a", "aberto");
+      await m.H.db.exec("update fila_avisos set proxima_em = now()");
+      expect(await ate(async () => (await conta("fila_avisos where entregue_em is null")) === 0)).toBe(true);
+      expect(await linha()).toContain('Sistema A: a conta não foi criada Sistema B: sem acesso O Sistema A não criou a conta: já deve haver uma lá com o nick ou o endereço dele. Libere de novo e escolha "Já tem conta lá".');
+      const vista = await preencher(nav, await abrir(nav, `/jogador/liberar?id=${p.id}&sistema=a`), "/jogador/liberar");
+      expect(titulo(vista)).toBe("É a conta dele?");
+      expect(titulo(await preencher(nav, vista, "/jogador/liberar"))).toBe("Liberado no Sistema A");
+    });
+    it("não conseguiu conferir as senhas: a lista e a página dizem, em vez de parecer tudo em ordem", async () => {
+      const { nav } = await m.daEquipe("time_teste");
+      const p = await m.pessoa("ana_teste", { criouSenha: true });
+      const telas = async () => [await abrir(nav, "/jogadores"), await abrir(nav, `/jogador?id=${p.id}`)];
+      for (const v of await telas()) expect(lido(v)).not.toContain("Não consegui conferir as senhas");
+      m.H.tropeco = (c) => (c.endsWith("/rpc/senhas_diferentes") ? new Response("{}", { status: 500 }) : null);
+      for (const v of await telas()) expect([v.status, lido(v).includes("Não consegui conferir as senhas agora.")]).toEqual([200, true]);
     });
     it("um sistema fora do ar não derruba a lista: a situação dele é que falta", async () => {
       const { nav } = await m.daEquipe("time_teste");
@@ -263,10 +313,14 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
       const ref = await m.contaDeSempre("a", "Mesa.Nove");
       const tela = await abrir(nav, "/jogadores/cadastrar");
       expect(campos(tela)).toMatchObject({ entra_a: "sim", conta_a: "tem", conta_b: "tem" });
+      // O que já vem marcado é o primeiro pelo id, e não o que o banco devolver primeiro.
+      await m.H.db.exec("update sistemas set nome = nome where id = 'a'"); // a linha mudada vai para o fim da tabela
+      expect(campos(await abrir(nav, "/jogadores/cadastrar"))).not.toHaveProperty("entra_b");
       const senha = provisoria(tela)!;
       const conferir = await preencher(nav, tela, "/jogadores/cadastrar", { nick: "mesa.nove" });
       expect([conferir.status, titulo(conferir)]).toEqual([200, "É a conta dele?"]);
-      expect(lido(conferir)).toContain(`Conta no Sistema A Mesa.Nove Número ${ref}`);
+      expect(lido(conferir)).toContain("Para mesa.nove. Pergunte a ele qual é o nick no Sistema A. Nick igual não prova que é a mesma pessoa.");
+      expect(lido(conferir)).toContain(`Conta no Sistema A Mesa.Nove Número da conta: ${ref}`);
       expect(await conta("pessoas where nick = 'mesa.nove'")).toBe(0); // nada foi feito ainda
       const fim = await preencher(nav, conferir, "/jogadores/cadastrar");
       expect([titulo(fim), provisoria(fim)]).toEqual(["Cadastrado", senha]);
@@ -309,7 +363,7 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
       if ((await m.um<number>(m.S.a.db, "select count(*)::int from perfis where lower(nick) = 'ana_teste'")) === 0) await m.S.a.db.query("insert into perfis (id, nick) values ($1, 'Ana_Teste')", [outra]);
       const denovo = await preencher(nav, vista, "/jogadores/cadastrar");
       expect(titulo(denovo)).toBe("É a conta dele?");
-      expect(lido(denovo)).toContain("Ana_Teste Número");
+      expect(lido(denovo)).toContain("Ana_Teste Número da conta");
       expect(await conta("pessoas where nick in ('caio_teste', 'outra_teste', 'ana.teste')")).toBe(0);
     });
     it("nick inválido, repetido ou com HTML volta no campo, com o resto preenchido e a mesma senha", async () => {
@@ -329,7 +383,7 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     it("um passo falha: a tela diz o que ficou feito e o que falta, e terminar pela página dele não duplica", async () => {
       const { nav } = await m.daEquipe("time_teste");
       // A conta em B não pôde ser ligada (o sistema caiu depois de achada); em A, tudo certo.
-      m.H.tropeco = (c, corpo) => (c.endsWith("/rpc/dar_acesso") && corpo.p_sistema === "b" ? new Response("{}", { status: 500 }) : null);
+      m.H.tropeco = (c, corpo) => (c.endsWith("/rpc/dar_acesso") && corpo.p_sistema === "b" ? new Response("{}", { status: 400 }) : null);
       const fim = await preencher(nav, await abrir(nav, "/jogadores/cadastrar"), "/jogadores/cadastrar", { nick: "novo_teste", conta_a: "nova", entra_b: "sim", conta_b: "nova" });
       m.H.tropeco = null;
       expect(titulo(fim)).toBe("Cadastrado");
@@ -351,12 +405,22 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     it("o cadastro é recusado ou para no meio: nada fica pela metade, e a tela não mente", async () => {
       const { nav } = await m.daEquipe("time_teste");
       const tela = await abrir(nav, "/jogadores/cadastrar");
-      m.H.tropeco = (c) => (c.endsWith("/admin/users") ? new Response("{}", { status: 500 }) : null);
+      m.H.tropeco = (c) => (c.endsWith("/admin/users") ? new Response("{}", { status: 422 }) : null);
       const v = await preencher(nav, tela, "/jogadores/cadastrar", { nick: "novo_teste", conta_a: "nova" });
       expect([v.status, lido(v).includes("Não consegui cadastrar. Nada ficou pela metade: tente de novo.")]).toEqual([400, true]);
       m.H.tropeco = null;
       expect([await conta("pessoas where nick = 'novo_teste'"), await conta("enderecos_autorizados")]).toEqual([0, 0]);
       expect(titulo(await preencher(nav, v, "/jogadores/cadastrar"))).toBe("Cadastrado"); // e repetir, na mesma página, funciona
+      // Sem resposta certa (5xx), o cadastro PODE ter sido feito: a tela não promete que não.
+      for (const onde of ["/admin/users", "/rest/v1/pessoas"]) {
+        const outra = await abrir(nav, "/jogadores/cadastrar");
+        const real = globalThis.fetch;
+        const espiao = vi.spyOn(globalThis, "fetch").mockImplementation((u, i) => (String(u).endsWith(onde) && i?.method === "POST" ? Promise.resolve(new Response("{}", { status: 503 })) : real(u, i)));
+        const w = await preencher(nav, outra, "/jogadores/cadastrar", { nick: "duvida_x", conta_a: "nova" }).finally(() => espiao.mockRestore());
+        expect([w.status, titulo(w)], onde).toEqual([500, "Não sei se terminou"]);
+        expect(lido(w)).not.toMatch(/[Nn]ada (ficou|mudou)/);
+        expect(botoes(w)).toEqual([["Procurar o nick na lista", "/jogadores?busca=duvida_x"]]);
+      }
     });
     it("tocar duas vezes, voltar e reenviar: um cadastro só, e a senha aparece uma vez", async () => {
       const { nav } = await m.daEquipe("time_teste");
@@ -454,14 +518,33 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
     await abrir(nav, new URL(feito.url).pathname + new URL(feito.url).search);
     expect(await conta("auditoria where o_que = 'concessao' and quem = $1", [eu.id])).toBe(1);
   });
-  it("a retirada falhou: diz que ele continua com acesso", async () => {
+  it("retirada, liberação e provisória que falham: só dizem que nada mudou quando há certeza", async () => {
     const { nav } = await m.daEquipe("time_teste");
-    const p = await m.pessoa("ana_teste", { conta: { a: "nova" } });
-    const confirmar = await abrir(nav, `/jogador/retirar?id=${p.id}&sistema=a`);
-    m.H.tropeco = (c) => (c.endsWith("/rpc/retirar_acesso") ? new Response("{}", { status: 500 }) : null);
-    const v = await preencher(nav, confirmar, "/jogador/retirar");
-    expect([v.status, titulo(v)]).toEqual([500, "Não consegui retirar"]);
-    expect(lido(v)).toContain("Ele continua com acesso.");
+    const p = await m.pessoa("ana_teste", { criouSenha: true, conta: { a: "nova" } });
+    const falhar = (rpc: string, status: number) => void (m.H.tropeco = (c) => (c.endsWith(`/rpc/${rpc}`) ? new Response("{}", { status }) : null));
+    const retirar = await abrir(nav, `/jogador/retirar?id=${p.id}&sistema=a`);
+    falhar("retirar_acesso", 400);
+    const certa = await preencher(nav, retirar, "/jogador/retirar");
+    expect([certa.status, titulo(certa), lido(certa).includes("Ele continua com acesso.")]).toEqual([500, "Não consegui retirar", true]);
+    falhar("retirar_acesso", 503);
+    const duvida = await preencher(nav, retirar, "/jogador/retirar");
+    expect([titulo(duvida), lido(duvida).includes("Abra a página dele e confira."), lido(duvida).includes("continua com acesso")]).toEqual(["Não sei se ele foi retirado", true, false]);
+    const tela = await abrir(nav, `/jogador/provisoria?id=${p.id}`);
+    falhar("exigir_troca_de_senha", 503);
+    const senha = await preencher(nav, tela, "/jogador/provisoria");
+    expect([senha.status, titulo(senha), /[Nn]ada mudou/.test(lido(senha))]).toEqual([500, "Não sei se a senha mudou", false]);
+    expect(senha.texto).not.toContain(provisoria(tela)!);
+    falhar("dar_acesso", 503);
+    expect(lido(await preencher(nav, await abrir(nav, `/jogador/liberar?id=${p.id}&sistema=b`), "/jogador/liberar", { conta_b: "nova" }))).toContain("Não sei se o acesso ao Sistema B foi dado. Confira na página dele.");
+  });
+  it("tocar várias vezes ao mesmo tempo em liberar ou retirar: um ato só, anotado uma vez, e ninguém cai num erro", async () => {
+    const { p: eu, nav } = await m.daEquipe("time_teste");
+    const p = await m.pessoa("ana_teste", { criouSenha: true });
+    const juntos = (rota: string, f: Record<string, string>) => Promise.all([0, 1, 2, 3].map(() => enviar(nav, rota, f)));
+    const alvo = { id: p.id, sistema: "a" };
+    for (const v of await juntos("/jogador/liberar", { ...alvo, conta_a: "nova" })) expect([v.status, titulo(v)]).toEqual([200, "Liberado no Sistema A"]);
+    for (const v of await juntos("/jogador/retirar", alvo)) expect([v.status, titulo(v)]).toEqual([200, "ana_teste"]);
+    expect((await m.H.db.query("select o_que from auditoria where quem = $1 and alvo ->> 'pessoa' = $2 order by id", [eu.id, p.id])).rows).toEqual([{ o_que: "ligacao" }, { o_que: "concessao" }, { o_que: "retirada" }]);
   });
   it("liberar em outro sistema: conta que já existe passa pela conferência e termina em 'Falta abrir a entrada lá'; conta nova, não", async () => {
     const { nav } = await m.daEquipe("time_teste");
@@ -615,6 +698,23 @@ describe("as telas da equipe", { timeout: 60_000 }, () => {
 });
 
 describe("a senha sorteada", () => {
+  it("a que ninguém viu some sozinha depois do tempo dela, sem nenhum outro pedido; a que foi vista, na hora", () => {
+    vi.useFakeTimers();
+    try {
+      const m = new Passageiro<string>(30 * 60_000, 3);
+      m.guardar("a", "uma");
+      m.guardar("b", "outra");
+      vi.advanceTimersByTime(29 * 60_000);
+      expect([m.ver("a"), m.tirar("b"), m.tamanho]).toEqual(["uma", "outra", 1]);
+      vi.advanceTimersByTime(61_000);
+      expect(m.tamanho).toBe(0); // ninguém perguntou por ela
+      for (const x of ["1", "2", "3", "4"]) m.guardar(x, x);
+      expect([m.tamanho, m.ver("1"), m.ver("4")]).toEqual([3, undefined, "4"]);
+      expect(vi.getTimerCount()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("quatro palavras simples, de uma lista grande, que passam pela regra de senha", () => {
     expect(new Set(PALAVRAS_DO_SORTEIO).size).toBe(PALAVRAS_DO_SORTEIO.length);
     expect(PALAVRAS_DO_SORTEIO.every((p) => /^[a-z]{3,11}$/.test(p))).toBe(true);

@@ -158,7 +158,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       await auth.sairDaqui(tokens.access_token);
       await banco.rpc("encerrar_sessoes", { p_user: userId });
       console.error(`[sistema ${cfg.sistema}] ligação desfeita: conta ${userId}, ${erradas.length} identidade(s)`);
-      return { ok: false, motivo: "esta conta não é a que o time confirmou para você; fale com o time" };
+      return { ok: false, motivo: `esta conta não é a que o time confirmou para você; fale com ${EQUIPE}` };
     }
 
     const sub = subDe(doHub[0]!);
@@ -175,8 +175,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     });
     if (!g.ok || g.corpo !== "gravado") {
       await auth.sairDaqui(tokens.access_token);
-      if (g.ok && g.corpo === "retirada_local") return { ok: false, motivo: "acesso retirado neste sistema; fale com o time" };
-      if (g.ok && g.corpo === "outra_pessoa") return { ok: false, motivo: "esta conta já pertence a outra pessoa do Hub; fale com o time" };
+      if (g.ok && g.corpo === "retirada_local") return { ok: false, motivo: `acesso retirado neste sistema; fale com ${EQUIPE}` };
+      if (g.ok && g.corpo === "outra_pessoa") return { ok: false, motivo: `esta conta já pertence a outra pessoa do Hub; fale com ${EQUIPE}` };
       return { ok: false, motivo: "não consegui gravar o estado; tente de novo" };
     }
     if (e.ativo) {
@@ -221,7 +221,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       return { ok: false, motivo: "sua senha nova ainda não chegou a este sistema; tente de novo em instantes. Até lá, o login de sempre continua valendo" };
     }
     if (v.ok && v.corpo === "ja_virou") return continuaAberta();
-    if (v.ok && v.corpo === "entrada_social") return { ok: false, motivo: "sua conta tem outra entrada social ligada; use o login de sempre e fale com o time" };
+    if (v.ok && v.corpo === "entrada_social") return { ok: false, motivo: `sua conta tem outra entrada social ligada; use o login de sempre e fale com ${EQUIPE}` };
     if (v.ok && v.corpo === "espera_senha") return { ok: false, motivo: "falta criar a senha nova no Hub; até lá, use o login de sempre" };
     console.error(`[sistema ${cfg.sistema}] a virada da conta ${userId} não aconteceu: ${v.ok ? v.corpo : `erro ${v.status}`}`);
     return { ok: false, motivo: "não consegui concluir a mudança para o Hub; use o login de sempre e tente de novo" };

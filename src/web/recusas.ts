@@ -2,10 +2,11 @@
 // uma resposta: nunca vai para a tela. Ela mostra só frases daqui e, no máximo, um código desta lista. O original vai para o
 // registro, limpo (paraRegistro).
 import { marca } from "./marca.ts";
+import { EQUIPE } from "./pagina.ts";
 import { MSG_S2_IDENTIDADE, MSG_S2_NAO_LIBERADA, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SEM_PROTECAO, MSG_S2_SENHA_VENCIDA, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA } from "../config.ts";
 
 const DE_NOVO = "A entrada demorou demais ou já foi usada. Comece de novo.";
-const FALHOU = "Algo falhou no caminho. Espere um minuto e tente de novo. Se continuar, fale com o time.";
+const FALHOU = `Algo falhou no caminho. Espere um minuto e tente de novo. Se continuar, fale com ${EQUIPE}.`;
 const SEM_MOTIVO = "Não deu para entrar agora. Comece de novo.";
 
 /** Códigos do Auth que uma entrada ou ligação pode receber (internal/api/apierrors, v2.200.0), e o que eles querem dizer. */
@@ -33,16 +34,16 @@ const POR_CODIGO: Record<string, string> = {
 
 /** As recusas do nosso próprio banco (o gancho do token do sistema), reconhecidas pelo trecho fixo de cada uma. */
 const DO_GANCHO: [trecho: string, frase: string][] = [
-  [MSG_S2_IDENTIDADE, `A conta do ${marca.nome} com que você entrou ${MSG_S2_IDENTIDADE} para este sistema. Fale com o time.`],
+  [MSG_S2_IDENTIDADE, `A conta do ${marca.nome} com que você entrou ${MSG_S2_IDENTIDADE} para este sistema. Fale com ${EQUIPE}.`],
   [MSG_S2_SEM_CONFIRMACAO, `Conta ${MSG_S2_SEM_CONFIRMACAO} para este sistema.`],
   [MSG_S2_SUSPENSA, `${MSG_S2_SUSPENSA} nesta conta. Tente de novo em instantes.`],
-  [MSG_S2_SEM_PROTECAO, `A entrada pelo ${marca.nome} parou por segurança: ${MSG_S2_SEM_PROTECAO}. Espere alguns minutos e tente de novo. Se continuar, fale com o time.`],
+  [MSG_S2_SEM_PROTECAO, `A entrada pelo ${marca.nome} parou por segurança: ${MSG_S2_SEM_PROTECAO}. Espere alguns minutos e tente de novo. Se continuar, fale com ${EQUIPE}.`],
   [MSG_S2_NAO_LIBERADA, `Este sistema ${MSG_S2_NAO_LIBERADA} para esta conta. Use o login de sempre.`],
-  [MSG_S2_SENHA_VENCIDA, `${MSG_S2_SENHA_VENCIDA}, e a nova ainda não chegou a este sistema. Fale com o time.`],
+  [MSG_S2_SENHA_VENCIDA, `${MSG_S2_SENHA_VENCIDA}, e a nova ainda não chegou a este sistema. Fale com ${EQUIPE}.`],
   [MSG_S2_SESSAO_ENCERRADA, `${MSG_S2_SESSAO_ENCERRADA}: entre de novo.`],
-  ["outra entrada social ligada", "Esta conta tem outra entrada social ligada, e por isso a entrada pelo Hub está parada nela. Fale com o time."],
-  ["Entrada parada nesta conta", "Entrada parada nesta conta. Fale com o time."],
-  ["Acesso retirado neste sistema", "Acesso retirado neste sistema. Fale com o time."],
+  ["outra entrada social ligada", `Esta conta tem outra entrada social ligada, e por isso a entrada pelo Hub está parada nela. Fale com ${EQUIPE}.`],
+  ["Entrada parada nesta conta", `Entrada parada nesta conta. Fale com ${EQUIPE}.`],
+  ["Acesso retirado neste sistema", `Acesso retirado neste sistema. Fale com ${EQUIPE}.`],
 ];
 
 const comCodigo = (codigo: unknown) => (typeof codigo === "string" && Object.hasOwn(POR_CODIGO, codigo) ? `${POR_CODIGO[codigo]} [${codigo}]` : null);
