@@ -304,8 +304,9 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
       if (Date.now() > fim) return;
       const s = await sincronizar(sub, "consulta");
       if (!s.hubRespondeu) return;
-      // Resposta que não renova a conferência (mais velha que a daqui, conflito, erro): dá a vez aos outros.
-      if (s.resultado !== "gravado") await banco.rpc("marcar_perguntada", { p_sub: sub });
+      // Resposta que não renova a conferência e daria sempre o mesmo (mais velha que a daqui, ou a conta está com outra
+      // pessoa): dá a vez aos outros. Erro passageiro, não: a próxima volta pergunta de novo.
+      if (s.resultado === "antigo" || s.conflito) await banco.rpc("marcar_perguntada", { p_sub: sub });
     }
   }
 

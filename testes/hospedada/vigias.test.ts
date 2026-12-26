@@ -254,6 +254,11 @@ describe("os vigias", { timeout: 40_000 }, () => {
     await S.a.db.exec("update hub_estado set versao = versao + 1000, conferido_em = now() - interval '2 hours'"); // o sistema conhece uma ligação mais nova
     const fila = () => um<number>(S.a.db, "select count(*)::int from public.pessoas_a_conferir()");
     expect(await fila()).toBe(1);
+    // Um erro passageiro não tira ninguém da fila: a próxima volta pergunta de novo.
+    S.a.tropeco = (c) => (c.includes("gravar_estado_do_hub") ? new Response("{}", { status: 500 }) : null);
+    await volta("a");
+    S.a.tropeco = null;
+    expect(await fila()).toBe(1);
     await tempo(30);
     await volta("a");
     expect(await fila()).toBe(0);
@@ -584,10 +589,11 @@ describe("os vigias", { timeout: 40_000 }, () => {
       expect((await olhar()).dia).toBe("mandou");
       await novos();
       let em = 0;
+      let n = ""; // junta tudo: os três podem vencer em chamadas diferentes
       for (let t = 60; t <= 300 && !em; t += 60) {
         await tempo(60);
         await olhar();
-        const n = (await novos()).join();
+        n += (await novos()).join();
         if (/O vigia do Hub está há/.test(n) && /O vigia do sistema A está há/.test(n)) em = t;
       }
       expect(em).toBeGreaterThan(0);
@@ -610,27 +616,69 @@ describe("os vigias", { timeout: 40_000 }, () => {
       await olhar();
       expect(await novos()).toEqual([]);
     });
-    it("a Vercel chama em qualquer ponto do minuto: mesmo com quase 120 s entre duas chamadas, avisa em até 3 minutos", async () => {
-      const demorou: Record<number, number | null> = {};
-      // `fase`: há quantos segundos os vigias pararam quando a primeira chamada olha. A segunda vem 119 s depois dela.
-      for (const fase of [0, 1, 39, 40, 41, 60, 90, 119]) {
-        for (const p of [H, S.a, S.b]) await p.db.exec("delete from hub_vigia_problema; update hub_vigia set ultimo_sinal = now()");
-        lembranca = novaLembranca();
-        await novos();
-        let agora = 0;
-        const andar = async (s: number) => {
-          agora += s;
-          await tempo(s);
-        };
-        demorou[fase] = null;
-        for (const chamada of [fase, fase + 119]) {
-          await andar(Math.max(0, chamada - agora));
-          await olhar(andar);
-          if (demorou[fase] === null && (await novos()).some((t) => /O vigia do Hub está há[\s\S]*O vigia do sistema A está há/.test(t))) demorou[fase] = agora;
+    /**
+     * Os três param (cada um deu o último sinal há `atraso` segundos quando a conta começa) e a Vercel chama em `fase` e 119 s
+     * depois. Devolve quantos segundos cada um ficou sem sinal até o time ouvir o nome dele, e se saíram numa mensagem só.
+     */
+    async function paramEm(fase: number, atrasos: [hub: number, a: number, b: number]) {
+      const nomes = ["do Hub", "do sistema A", "do sistema B"];
+      for (const [k, p] of [H, S.a, S.b].entries()) await p.db.query("delete from hub_vigia_problema").then(() => p.db.exec(`update hub_vigia set fora_em = null, ultimo_sinal = now() - interval '${atrasos[k]} seconds'`));
+      lembranca = novaLembranca();
+      await novos();
+      let agora = 0;
+      const ate: (number | null)[] = [null, null, null];
+      const vezes = [0, 0, 0];
+      let juntos = false;
+      const ouvir = async () => {
+        for (const t of await novos()) {
+          const citados = nomes.map((n) => t.includes(`PROBLEMA: O vigia ${n} está há`));
+          juntos ||= citados.every(Boolean);
+          citados.forEach((c, k) => {
+            if (!c) return;
+            vezes[k]!++;
+            ate[k] ??= agora + atrasos[k]!;
+          });
         }
-        expect(demorou[fase], `parados há ${fase} s na primeira olhada: ${JSON.stringify(demorou)}`).not.toBeNull();
-        expect(demorou[fase]).toBeLessThanOrEqual(180);
+      };
+      const andar = async (s: number) => {
+        await ouvir(); // o que saiu antes de o tempo andar
+        agora += s;
+        await tempo(s);
+      };
+      for (const chamada of [fase, fase + 119]) {
+        if (chamada > agora) await andar(chamada - agora);
+        await olhar(andar);
+        await ouvir();
       }
+      return { ate, vezes, juntos };
+    }
+    it("a Vercel chama em qualquer ponto do minuto: mesmo com quase 120 s entre duas chamadas, o time ouve de CADA vigia em até 3 minutos do último sinal dele, uma vez", async () => {
+      for (const fase of [0, 1, 39, 40, 41, 60, 90, 119]) {
+        const { ate, vezes } = await paramEm(fase, [0, 0, 0]);
+        for (const s of ate) {
+          expect(s, `fase ${fase}: ${JSON.stringify(ate)}`).not.toBeNull();
+          expect(s!, `fase ${fase}`).toBeLessThanOrEqual(180);
+        }
+        expect(vezes, `fase ${fase}`).toEqual([1, 1, 1]);
+      }
+    });
+    it("os vigias não param no mesmo instante: com um já vencido e outro na dúvida, os avisos saem separados, e nenhum se perde nem passa dos 3 minutos", async () => {
+      let separados = 0;
+      // Na segunda chamada (fase + 119) as idades caem dos dois lados dos 120: décimos de segundo, e depois até uma volta inteira.
+      for (const [fase, atrasos] of [
+        [1, [0.6, -0.6, 0]], [1, [-0.6, 0.6, -0.6]], [1, [-0.6, -0.6, 0.6]], [0, [5, 0, 1.5]], [1, [0, 15, 29]], [20, [29, 0, 15]], [39, [0, 0.6, 1.6]], [40, [0.6, -0.6, 25]], [90, [29, 0, 15]], [110, [9.4, 10.6, 0]],
+      ] as [number, [number, number, number]][]) {
+        const { ate, vezes, juntos } = await paramEm(fase, atrasos);
+        const caso = `fase ${fase}, atrasos ${atrasos.join(" ")}: ${JSON.stringify(ate)}`;
+        for (const s of ate) {
+          expect(s, caso).not.toBeNull();
+          expect(s!, caso).toBeLessThanOrEqual(180);
+          expect(s!, caso).toBeGreaterThan(119); // e ninguém é acusado antes da hora
+        }
+        expect(vezes, caso).toEqual([1, 1, 1]);
+        if (!juntos) separados++;
+      }
+      expect(separados).toBeGreaterThanOrEqual(5); // controle: a situação foi mesmo criada
     });
     it("com os vigias trabalhando de 30 em 30 segundos, e até pulando uma volta, chamadas desiguais não geram alarme", async () => {
       await novos();

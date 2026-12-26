@@ -75,6 +75,7 @@ describe("roteiro do GitHub Actions", () => {
   it("a tarefa agendada é conferida depois de as páginas subirem e antes da prova, sem poder impedi-la", () => {
     expect(posicao("npm run falso")).toBeLessThan(posicao("npm run agenda"));
     expect(posicao("npm run agenda")).toBeLessThan(posicao("npm run prova"));
+    expect(passoCom("run: npm run agenda")).toContain("continue-on-error: true");
     const codigo = readFileSync(join(RAIZ, "src", "prova", "conferir-agenda.ts"), "utf8");
     expect(codigo).not.toContain("process.exit");
     expect(codigo).not.toMatch(/select[^"]*\b(command|content|headers|decrypted_secret)\b/); // nada do que leva o segredo

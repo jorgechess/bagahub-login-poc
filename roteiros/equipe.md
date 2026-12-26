@@ -67,7 +67,11 @@ Uma vez por semana, um dono abre `GET /equipe/auditoria` no Hub e procura **senh
 
 ## 6. Restaurar um sistema de uma cópia
 
-A cópia traz de volta o que havia nela: as senhas já trocadas e **o acesso de quem foi retirado depois**. O vigia só acerta sozinho quem a cópia traz como `virou`. Todos os outros voltam como "ainda não virou", com o login de sempre e a senha antiga valendo na hora, e o vigia não os confere. Por isso, **não reabra o sistema antes do passo 3.**
+A cópia traz de volta o que havia nela: as senhas já trocadas e **o acesso de quem foi retirado depois**. O vigia só acerta sozinho quem a cópia traz como `virou`. Todos os outros voltam como "ainda não virou", com o login de sempre e a senha antiga valendo na hora, e o vigia não os confere. Por isso, **mantenha o sistema fechado até o fim do passo 3:**
+
+- **Antes de restaurar**, no painel do Auth do sistema, desligue o login por e-mail e senha e qualquer login social próprio. Só tirar o site do ar não basta: quem souber o endereço fala direto com o Auth. Essa opção mora fora do banco e não deve voltar com a cópia; confira no painel, depois de restaurar, que continua desligada.
+- **Assim que a cópia entrar**, no painel do banco: `delete from auth.sessions;`. As sessões que vieram nela não renovam mais. Uma entrada já emitida ainda lê por até 1 hora, menos a de quem for retirado no passo 3.
+- O time também não entra enquanto isso: os passos 1 a 4 são todos no painel do banco. **Religue o login só depois do passo 3.**
 
 1. **Reserva desligada:** no painel do banco do sistema, `select public.reserva_ligada();` tem de dar falso. A cópia pode ter voltado com ela ligada.
 2. **Liste quem está retirado no Hub**, no painel do banco **do Hub**, com a letra do sistema:
@@ -79,7 +83,7 @@ A cópia traz de volta o que havia nela: as senhas já trocadas e **o acesso de 
    ```
 
    Some a essa lista quem teve a ligação apagada (em `GET /equipe/auditoria`) e quem foi retirado **só no sistema** depois da cópia: a auditoria do sistema também voltou no tempo, então vale o que o time lembrar ou tiver anotado.
-3. **Retire de novo no sistema todos os que não aparecem como `virou`.** Para cada `conta_ref` da lista, no painel do banco do sistema, `select public.situacao_da_conta('<conta_ref>');`. Deu qualquer coisa diferente de `virou` ou `bloqueada`: `POST /local/retirar`. Isso pega quem virou depois da cópia e foi retirado no Hub, e quem nunca virou e foi retirado nos dois lugares. Na dúvida, retire: devolver é um pedido.
+3. **Retire de novo no sistema todos os que não aparecem como `virou`.** Para cada `conta_ref` da lista, no painel do banco do sistema, `select public.situacao_da_conta('<conta_ref>');`. Deu qualquer coisa diferente de `virou` ou `bloqueada`: `select public.retirar_local('<conta_ref>');`, no mesmo painel. É o que `POST /local/retirar` faz, sem a linha na auditoria: anote quem retirou. Isso pega quem virou depois da cópia e foi retirado no Hub, e quem nunca virou e foi retirado nos dois lugares. Na dúvida, retire: devolver é um pedido.
 4. **Mande o vigia conferir já quem está como `virou`**, mesmo que a cópia seja de minutos atrás:
 
    ```sql

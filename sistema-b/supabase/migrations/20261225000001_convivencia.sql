@@ -26,7 +26,7 @@ create table public.hub_convivencia (
   espera       text check (espera in ('senha','conferencia')),
   -- Quando deixou de estar virada. Sessão nascida antes disso não vale mais.
   saiu_em      timestamptz,
-  -- A última vez que o vigia perguntou ao Hub por ela e a resposta não serviu para renovar a conferência.
+  -- A última vez que o Hub respondeu sobre ela algo que não renova a conferência e não muda ao repetir (marcar_perguntada).
   perguntada_em timestamptz,
   mudou_em     timestamptz not null default now()
 );

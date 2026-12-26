@@ -2328,7 +2328,8 @@ export const GRUPOS: Grupo[] = [
             await m.cortarAvisos(s, false);
             const pendentes = () => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null`)[0]![0]);
             const paginaCaiuEmS = await m.esperar(async () => !(await m.paginaEntrega(sessao.nav, s)), 90, 5);
-            const avisouEmS = await ouvir(/PROBLEMA: O vigia do Hub/, t0, 200);
+            // Conta desde a parada, e não desde quando se começou a esperar por ele.
+            const avisouEmS = (await ouvir(/PROBLEMA: O vigia do Hub/, t0, 200)) === null ? null : Math.round((Date.now() - t0) / 1000);
             const semOVigia = pendentes();
             m.agendarVigia("hub");
             const entregouEmS = await m.esperar(() => pendentes() === 0, 150, 5);
@@ -2421,7 +2422,7 @@ export const GRUPOS: Grupo[] = [
           const repetiu = (await olhar()).mandados;
           const evidencia = { comTodosVivos, avisouEmS, repetiuNaSeguinte: repetiu, recados: (await m.avisosDoTime()).filter((x) => x.texto.includes("TUDO CERTO")).length };
           if (comTodosVivos.parados.length > 0) reg("6.vigia.fora", { estado: "erro", evidencia, motivo: "o controle falhou: com todos trabalhando, o de fora viu algum parado" });
-          else reg("6.vigia.fora", veredito(avisouEmS !== null && repetiu === 0 && evidencia.recados === 1, evidencia, "o vigia de fora não avisou, repetiu o aviso, ou não mandou um recado só"));
+          else reg("6.vigia.fora", veredito(avisouEmS !== null && avisouEmS <= 185 && repetiu === 0 && evidencia.recados === 1, evidencia, "o vigia de fora não avisou dos três em 3 minutos, repetiu o aviso, ou não mandou um recado só"));
         });
       } finally {
         for (const x of papeis) {

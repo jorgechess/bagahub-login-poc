@@ -105,7 +105,8 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 
 **Últimas execuções** (Auth v2.200.0):
 
-- `com-gatilho`, 26/12/2026, commit `7fe3cba`, com a convivência, a senha nova e a segunda etapa: 71 casos, 58 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), 1 que **falhou** e 8 com **erro**. Falhou o 3.senha.restaurada: um sistema que voltou de uma cópia não percebia sozinho a senha nova. Deram erro os oito 6.vigia: o preparo do teste entrou com uma pessoa antes de o sistema saber do acesso dela. Os dois foram corrigidos depois, e **a correção ainda não rodou contra o Supabase**.
+- `com-gatilho` (51943034430), 26/12/2026, commit `f7996ab`, 44 minutos: 71 casos, 67 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), nenhum falhou nem deu erro. Os oito 6.vigia passaram: a tarefa agendada do banco acordou os três vigias. O 3.senha.restaurada também: o sistema se acertou sozinho em 10 segundos.
+- `com-gatilho`, 26/12/2026, commit `7fe3cba`, com a convivência, a senha nova e a segunda etapa: 71 casos, 58 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), 1 que **falhou** e 8 com **erro**. Falhou o 3.senha.restaurada: um sistema que voltou de uma cópia não percebia sozinho a senha nova. Deram erro os oito 6.vigia: o preparo do teste entrou com uma pessoa antes de o sistema saber do acesso dela. Os dois foram corrigidos depois, e a execução seguinte passou.
 - `sem-gatilho` (51932855722), 26/12/2026, mesmo commit `7fe3cba`: 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou nem deu erro.
 - `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
 - `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois.
@@ -229,7 +230,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 
 **O limite de tentativas do código.** Pelas páginas, cinco erros acabam com a sessão. Direto na API do Auth, quem segura é ele: 15 pedidos por minuto, com até 30 de uma vez, por endereço de rede, sem ajuste. Quem já tem a senha de alguém do time e troca de endereço pode tentar por dias. O gancho que contaria os erros por conta só existe nos planos mais caros do Supabase.
 
-**Em 26/12/2026, contra o Supabase local, todos passaram menos dois:** 3.senha.restaurada falhou e foi corrigido depois, e 3.equipe.limite saiu parcial. Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
+**Em 26/12/2026, contra o Supabase local, todos passaram, menos o 3.equipe.limite, que saiu parcial:** o Auth local não limitou as tentativas. Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
 
 ### Os vigias, e o aviso ao time
 
@@ -257,7 +258,7 @@ Quem não virou para o Hub não é afetado por nenhuma dessas linhas.
 
 O time também é avisado de: proteção do banco caída, no sistema ou no Hub; aviso de acesso parado há mais de 3 minutos; senha nova há mais de 5 minutos sem chegar; sistema com senha mais nova que a do Hub (Hub restaurado de uma cópia); senha trocada por fora da página; reserva vencida com o Hub ainda fora; vigia que roda e não consegue conferir algo.
 
-Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória empurrando o relógio dos bancos. **Nem a tarefa agendada, nem as funções do Supabase, nem a rota da Vercel rodaram ainda nas plataformas delas.** O passo a passo para ligar e desligar está em `agendar/LEIA.md`.
+Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória empurrando o relógio dos bancos. **A tarefa agendada rodou no Supabase local. No hospedado ela ainda não rodou, nem as funções do Supabase, nem a rota da Vercel.** O passo a passo para ligar e desligar está em `agendar/LEIA.md`.
 
 | Caso (modo com-gatilho) | O que faz | Controle |
 |---|---|---|
@@ -270,7 +271,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 | 6.vigia.recusa | Desativa o sistema no Hub por mais de 2 minutos | Religado, o aviso de volta sai |
 | 6.vigia.fora | Tira as três tarefas e chama o vigia de fora, sem memória, a cada 30 segundos | Com todos vivos, ele não vê ninguém parado |
 
-**Nenhum deles mediu nada ainda contra o Supabase:** na única execução, o preparo parou antes. O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
+**Os oito passaram contra o Supabase local em 26/12/2026.** Nas plataformas no ar, ainda não. O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
 
 ### Casos da segunda leva
 
