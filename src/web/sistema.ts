@@ -15,9 +15,11 @@ import { atender } from "../vigia/pedido.ts";
 import { criarVigiaDoSistema, naoVirou, type EstadoNoHub } from "../vigia/sistema.ts";
 import { donoDoToken, ehEmbaralhado, ehUuid, embaralhar, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, segredoAleatorio, temperoDe } from "../lib/regras.ts";
 import { buscarUsuario } from "../lib/supabase.ts";
-import { marca, recursos } from "./marca.ts";
+import { paraRegistro } from "../lib/limpeza.ts";
+import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
-import { EQUIPE, ajuda, botao, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, formulario, guia, h, link, motivo, naipes, recado, responder, type Html } from "./pagina.ts";
+import { EQUIPE, ajuda, botao, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, formulario, guia, h, link, motivo, naipes, paginaDeErro, recado, responder, semEspacos, type Html } from "./pagina.ts";
+import { recusaNaResposta, recusaNoEndereco } from "./recusas.ts";
 
 export interface ConfigSistema {
   sistema: Sistema;
@@ -83,8 +85,9 @@ const FIM_DO_APARELHO: Record<string, { status: number; aviso: string }> = {
 };
 
 export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
-  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos });
+  exigirMarca(cfg.modoTeste);
   const nome = cfg.nome ?? `Sistema ${cfg.sistema.toUpperCase()}`;
+  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(nome) });
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
@@ -334,7 +337,10 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     if (s.soOBanco && s.situacao !== "liberado") return recusa(c, 403, "Ainda não", `Este sistema ainda não abriu a entrada pelo ${marca.nome} para você. Use o login de sempre.`);
     const pkce = novoPkce();
     const r = await auth.urlLigar(s.acesso, PROVEDOR_HUB, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return recusa(c, 400, "Não ligou", JSON.stringify(r.corpo));
+    if (!r.ok || !r.corpo.url) {
+      console.error(`[sistema ${cfg.sistema}] o Auth não começou a ligação (${r.status}): ${paraRegistro(r.corpo)}`);
+      return recusa(c, 400, "Não ligou", recusaNaResposta(r.corpo));
+    }
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);
@@ -345,13 +351,13 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
   app.get("/auth/retorno", async (c) => {
     const codigo = c.url.searchParams.get("code");
-    const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
-    const codigoDoErro = c.url.searchParams.get("error_code");
+    const veioErro = c.url.searchParams.has("error") || c.url.searchParams.has("error_description");
     if (!codigo || !c.sessao.verificador) {
-      // O Auth recusou antes de dar o código (por exemplo, o banco não aceitou a identidade). Mostra o
-      // motivo que ele deu, com o código do erro. Não dispara a faxina: sem código não nasceu nada.
-      if (erro && !(await hubAtende())) return telaDoHubMudo(c);
-      return recusa(c, 403, "Não entrou", `${erro ?? "retorno sem código"}${codigoDoErro ? ` [${codigoDoErro}]` : ""}`, AJUDA);
+      // O Auth recusou antes de dar o código (por exemplo, o banco não aceitou a identidade). A tela diz só o que
+      // conhece (recusas.ts); o texto dele vai para o registro. Não dispara a faxina: sem código não nasceu nada.
+      console.error(`[sistema ${cfg.sistema}] retorno sem código: ${paraRegistro(c.url.search)}`);
+      if (veioErro && !(await hubAtende())) return telaDoHubMudo(c);
+      return recusa(c, 403, "Não entrou", recusaNoEndereco(c.url.searchParams), AJUDA);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
@@ -359,7 +365,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       // O gancho do token recusou (ou o código não valia). Se a recusa foi por identidade errada na conta,
       // ela sai agora, sem esperar a volta do vigia. Com limite de frequência: esta rota é aberta.
       await faxinaPedidaDeFora();
-      return recusa(c, 403, "Não entrou", JSON.stringify(r.corpo), AJUDA);
+      console.error(`[sistema ${cfg.sistema}] o Auth não trocou o código (${r.status}): ${paraRegistro(r.corpo)}`);
+      return recusa(c, 403, "Não entrou", recusaNaResposta(r.corpo), AJUDA);
     }
     // O token do Hub que veio junto permite ler a conta da pessoa no Hub (GET /user), com as identidades
     // que ela ligou: não é guardado.
@@ -728,7 +735,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     if (!acesso) return recusa(c, 401, "Entre primeiro", "Entre no sistema com o seu login de sempre.");
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
     if (!fator) return recusa(c, 400, "Não confirmou", "Ligue a segunda etapa primeiro.");
-    const codigo = ((await c.corpo()).codigo ?? "").trim();
+    const codigo = semEspacos((await c.corpo()).codigo);
     const d = /^\d{6}$/.test(codigo) ? await auth.desafiarFator(acesso, fator) : null;
     const r = d?.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
     if (!r?.ok || !r.corpo.access_token) {

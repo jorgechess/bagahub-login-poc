@@ -284,7 +284,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
           H.tropeco = (c) => (c.endsWith("/consent") ? new Response("{}", { status: 500 }) : null);
           const v = await trocar(nav, NOVA, { next });
           H.tropeco = null;
-          expect(v.status).toBe(400);
+          expect(v.status).toBe(503);
           return v;
         },
       },

@@ -27,7 +27,8 @@ export const rotaAberta = (metodo: string, caminho: string) => ROTAS_ABERTAS.som
  */
 export function criarPorteiro(destino: string, chave: () => string | null): Server {
   return createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://porteiro.invalid");
+    // "//" não vira URL, e a exceção derrubaria o porteiro, que é a porta aberta para fora.
+    const url = URL.canParse(req.url ?? "/", "http://porteiro.invalid") ? new URL(req.url ?? "/", "http://porteiro.invalid") : new URL("http://porteiro.invalid/endereco-invalido");
     const metodo = req.method ?? "";
     const responder = (status: number, corpo: unknown) => {
       res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });

@@ -6,9 +6,11 @@ import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, ende
 import type { Destino } from "../vigia/aviso.ts";
 import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
-import { marca, recursos } from "./marca.ts";
+import { paraRegistro } from "../lib/limpeza.ts";
+import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
-import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, placa, quandoFoi, recado, responder, secao, solto, type Html } from "./pagina.ts";
+import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, paginaDeErro, placa, quandoFoi, recado, responder, secao, semEspacos, solto, type Html } from "./pagina.ts";
+import { recusaNaResposta, recusaNoEndereco } from "./recusas.ts";
 
 export { depoisDaTentativa } from "../vigia/hub.ts";
 
@@ -86,7 +88,8 @@ const O_QUE_FOI_FEITO: Record<string, (alvo: Record<string, unknown>) => string>
 const quando = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" });
 
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
-  const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos });
+  exigirMarca(cfg.modoTeste);
+  const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro() });
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
@@ -165,9 +168,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   /** O número do pedido de autorização que está dentro do destino, também quando ele passa pela troca de senha. */
   function pedidoNoDestino(destino: string): string | null {
     const u = new URL(destinoSeguro(destino), "http://interno.invalid");
-    if (u.pathname === "/trocar-senha") return pedidoNoDestino(u.searchParams.get("next") ?? "/");
+    if (u.pathname === "/trocar-senha" || u.pathname === "/conta/duas-etapas") return pedidoNoDestino(u.searchParams.get("next") ?? "/");
     return u.pathname === "/oauth/consent" ? u.searchParams.get("authorization_id") : null;
   }
+  /** Criar a senha e depois seguir para o destino. Se o destino já é essa página, ele basta: não se troca duas vezes. */
+  const trocarAntesDe = (destino: string) => (new URL(destino, "http://interno.invalid").pathname === "/trocar-senha" ? destino : `/trocar-senha?next=${encodeURIComponent(destino)}`);
   /** Começa a entrada de novo, pelo sistema: um pedido de autorização vale uma vez, e por poucos minutos. */
   const entradaDo = (s: Sistema) => `${cfg.webDoSistema[s]}/entrar`;
 
@@ -254,10 +259,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       antiga ? `Espere um minuto e tente de novo. Até lá, o login de sempre do ${c1} funciona com a senha de sempre.` : espereOuFale,
     ], denovo);
   }
-  /** O Auth não aceitou o pedido de autorização: venceu, já foi usado ou não existe. O motivo dele fica no registro. */
+  /**
+   * O pedido de autorização não andou. Recusado pelo Auth (4xx): venceu, já foi usado ou não existe. Falha dele (5xx), limite
+   * de pedidos (429) ou resposta sem endereço: o pedido pode estar bom, e a tela não diz que venceu.
+   */
   async function telaDoPedidoInvalido(c: Ctx, autorizacao: string, r: { status: number; corpo: unknown }): Promise<void> {
-    console.error(`[hub] pedido de autorização recusado (${r.status}): ${JSON.stringify(r.corpo)}`);
+    console.error(`[hub] pedido de autorização não andou (${r.status}): ${paraRegistro(r.corpo)}`);
     const s = await sistemaDoPedido(autorizacao);
+    if (r.status < 400 || r.status >= 500 || r.status === 429) return aviso(c, 503, "Não consegui abrir a entrada agora", "Espere um minuto e tente de novo.", s ? link("Tentar de novo", entradaDo(s.id)) : VOLTAR_AO_HUB);
     aviso(c, 400, "O pedido de entrada venceu", s ? "Ele vale por poucos minutos. É só começar de novo." : "Ele vale por poucos minutos. Volte ao sistema em que você ia entrar e comece de novo.", s ? link(`Entrar no ${s.nome}`, entradaDo(s.id)) : VOLTAR_AO_HUB);
   }
 
@@ -313,7 +322,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!r.ok) return telaDeEntrar(c, 401, { next, nick: f.nick, erro: "Nick ou senha incorretos.", dica: "Confira os dois e tente de novo." });
     c.trocarSessao({ tokens: r.corpo, provouSenha: true });
     const p = await pessoaDaSessao(c);
-    if (p?.trocar_senha) return redirecionar(c.res, `/trocar-senha?next=${encodeURIComponent(next)}`);
+    if (p?.trocar_senha) return redirecionar(c.res, trocarAntesDe(next));
     redirecionar(c.res, next);
   });
 
@@ -327,14 +336,16 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   app.get("/auth/retorno", async (c) => {
     const codigo = c.url.searchParams.get("code");
-    const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
-    const codigoDoErro = c.url.searchParams.get("error_code");
     if (!codigo || !c.sessao.verificador) {
-      return aviso(c, 403, "Não entrou", `${erro ?? "retorno sem código"}${codigoDoErro ? ` [${codigoDoErro}]` : ""}`, VOLTAR_AO_HUB, null);
+      console.error(`[hub] retorno sem código: ${paraRegistro(c.url.search)}`);
+      return aviso(c, 403, "Não entrou", recusaNoEndereco(c.url.searchParams), VOLTAR_AO_HUB, null);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
-    if (!r.ok) return aviso(c, 403, "Não entrou", JSON.stringify(r.corpo), VOLTAR_AO_HUB, null);
+    if (!r.ok) {
+      console.error(`[hub] o Auth não trocou o código (${r.status}): ${paraRegistro(r.corpo)}`);
+      return aviso(c, 403, "Não entrou", recusaNaResposta(r.corpo), VOLTAR_AO_HUB, null);
+    }
     const para = c.sessao.fluxo === "ligar" ? "/conta" : (c.sessao.depois ?? "/");
     c.trocarSessao({ tokens: r.corpo });
     redirecionar(c.res, para);
@@ -361,9 +372,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const senha = f.senha ?? "";
     const sessao = numeroDaSessao(c.sessao.tokens!.access_token);
     const g = await banco.rpc<{ atual: string | null; proibida: string | null; falta_etapa?: boolean } | null>("senha_para_conferir", { p_pessoa: p.id, p_sessao: sessao });
-    if (!g.ok || !g.corpo) return nao(null, "Não consegui conferir a senha atual. Nada mudou; tente de novo.", 503);
+    if (!g.ok || !g.corpo) return nao(null, "Não consegui conferir a sua senha. Nada mudou; tente de novo.", 503);
     // Quem é do time só muda a senha com o código do celular. Quem confere de novo, na hora de gravar, é o banco.
-    if (g.corpo.falta_etapa) return semEtapa(c);
+    if (g.corpo.falta_etapa) return semEtapa(c, next);
     if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, next, () => nao("atual", "A senha atual não confere."));
     const problema = problemaDaSenha(senha, p.nick);
     if (problema) return nao("nova", problema);
@@ -380,7 +391,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     }
 
     const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: sessao });
-    if (r.ok && r.corpo === "falta_etapa") return semEtapa(c);
+    if (r.ok && r.corpo === "falta_etapa") return semEtapa(c, next);
     if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return aviso(c, 409, "Senha não trocada", "Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
     if (!r.ok || r.corpo !== "trocada") return aviso(c, 500, "Não consegui trocar", "Tente entrar com a senha nova. Se não der, a de antes continua valendo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
     c.sessao.errosDeSenha = 0;
@@ -397,7 +408,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     });
   });
 
-  const semEtapa = (c: Ctx) => aviso(c, 403, "Falta o código do celular", ["Você é da equipe: para mudar a senha, confirme antes o código do celular.", "Perdeu o celular? Peça a um dono para tirar o código antigo."], link("Confirmar o código", "/conta/duas-etapas"));
+  /** Confirmado o código, ela volta para cá com o destino que tinha. */
+  const semEtapa = (c: Ctx, next: string) => aviso(c, 403, "Falta o código do celular", ["Você é da equipe: para mudar a senha, confirme antes o código do celular.", "Perdeu o celular? Peça a um dono para tirar o código antigo."], link("Confirmar o código", etapaPara(trocarAntesDe(next))));
 
   /**
    * A senha que a pessoa está criando é a que ela já usa no login de sempre de um sistema? O sistema manda só o tempero
@@ -427,18 +439,21 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // ------------------------------------------------------------------------------------ a segunda etapa do time
   // Qualquer pessoa pode ligar. Ela só dá poder a quem tem papel, e só o aparelho que um dono conferiu.
 
-  const pedirCodigo = (rotulo: string, enviar: string, erro?: string) => formulario("/conta/duas-etapas/confirmar", [campoDoCodigo(rotulo, erro), botao(enviar)]);
+  /** `next`: para onde ir depois de confirmar. Só caminho do próprio Hub, conferido ao chegar e ao sair. */
+  const etapaPara = (next: string) => (next === "/" ? "/conta/duas-etapas" : `/conta/duas-etapas?next=${encodeURIComponent(next)}`);
+  const pedirCodigo = (rotulo: string, enviar: string, next: string, erro?: string) => formulario("/conta/duas-etapas/confirmar", [escondido("next", next), campoDoCodigo(rotulo, erro), botao(enviar)]);
 
   app.get("/conta/duas-etapas", async (c) => {
     const p = await pessoaDaSessao(c);
-    if (!p) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
+    const next = destinoSeguro(c.url.searchParams.get("next"));
+    if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(etapaPara(next))}`);
     const u = await auth.usuario(c.sessao.tokens!.access_token);
     const ligada = (u.corpo.factors ?? []).some((x) => x.status === "verified");
     const papel = await papelEmVigor(c);
     responder(c.res, 200, {
       titulo: "Código do celular",
       topo: VOLTAR,
-      corpo: placa("Código do celular", h`<p class="guia" id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : papel}</p>`, ligada ? pedirCodigo("Código", "Confirmar") : formulario("/conta/duas-etapas/ligar", botao("Ligar no meu celular"))),
+      corpo: placa("Código do celular", h`<p class="guia" id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : papel}</p>`, ligada ? pedirCodigo("Código", "Confirmar", next) : formulario("/conta/duas-etapas/ligar", [escondido("next", next), botao("Ligar no meu celular")])),
     });
   });
 
@@ -450,25 +465,26 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     responder(c.res, 200, {
       titulo: "Ligar o código do celular",
       topo: VOLTAR,
-      corpo: placa("Ligar o código do celular", guia("Ponha esta chave no aplicativo de códigos do celular:"), h`<p class="segredo" id="chave">${r.corpo.totp.secret}</p>${pedirCodigo("Código que apareceu", "Ligar")}`),
+      corpo: placa("Ligar o código do celular", guia("Ponha esta chave no aplicativo de códigos do celular:"), h`<p class="segredo" id="chave">${r.corpo.totp.secret}</p>${pedirCodigo("Código que apareceu", "Ligar", destinoSeguro((await c.corpo()).next))}`),
     });
   });
 
   app.post("/conta/duas-etapas/confirmar", async (c) => {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
     const f = await c.corpo();
+    const next = destinoSeguro(f.next);
     const acesso = c.sessao.tokens!.access_token;
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
     if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", "/conta/duas-etapas"));
-    const errado = (texto: string) => errou(c, "/conta/duas-etapas", () => responder(c.res, 400, { titulo: "Código do celular", topo: VOLTAR, corpo: placa("Código do celular", null, pedirCodigo("Código", "Confirmar", texto)) }));
-    const codigo = (f.codigo ?? "").trim();
+    const errado = (texto: string) => errou(c, etapaPara(next), () => responder(c.res, 400, { titulo: "Código do celular", topo: VOLTAR, corpo: placa("Código do celular", null, pedirCodigo("Código", "Confirmar", next, texto)) }));
+    const codigo = semEspacos(f.codigo);
     if (!/^\d{6}$/.test(codigo)) return errado("O código tem 6 números.");
     const d = await auth.desafiarFator(acesso, fator);
     const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
     if (!r?.ok || !r.corpo.access_token) return errado("O código não confere.");
     // O Auth sobe esta sessão de nível e encerra as outras. O número do cookie também troca.
     c.trocarSessao({ tokens: r.corpo, provouSenha: c.sessao.provouSenha });
-    redirecionar(c.res, "/conta/duas-etapas");
+    redirecionar(c.res, next === "/" ? "/conta/duas-etapas" : next);
   });
 
   // Consentimento. Cortesia, não trava: quem chamar a API direto pula esta página. A trava é o gancho do token.
@@ -498,10 +514,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     /**
      * A página que fica na tela enquanto o sistema recebe a pessoa. Não é enfeite: quem acabou de enviar a senha não pode ser
      * redirecionado direto para fora do Hub, porque a política da página (form-action) barra. Daqui, a ida é outra navegação.
+     * O link é para o navegador que não segue sozinho.
      */
     const seguir = (para: string) => {
       if (!/^https?:\/\//i.test(para)) throw new Error("o Auth devolveu um endereço que não é de página");
-      responder(c.res, 200, { titulo: `Entrando no ${nome}`, seguirPara: para, corpo: h`<section class="solto" role="status"><h1 class="titulo titulo--medio">Entrando no ${nome}</h1>${espera}${guia("Leva alguns segundos.")}</section>` });
+      responder(c.res, 200, { titulo: `Entrando no ${nome}`, seguirPara: para, corpo: h`<section class="solto" role="status"><h1 class="titulo titulo--medio">Entrando no ${nome}</h1>${espera}${guia("Leva alguns segundos.")}<p><a class="topo-link" href="${para}">Continuar</a></p></section>` });
     };
 
     // A senha nova vai na frente da pessoa. Se o sistema não a aceita, ela não segue: nada muda nele.
@@ -534,11 +551,15 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     });
   });
 
+  const naoLigou = (c: Ctx, r: { status: number; corpo: unknown }) => {
+    console.error(`[hub] o Auth não começou a ligação (${r.status}): ${paraRegistro(r.corpo)}`);
+    aviso(c, 400, "Não ligou", recusaNaResposta(r.corpo), VOLTAR_AO_HUB);
+  };
   app.get("/conta/ligar/google", async (c) => {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
     const pkce = novoPkce();
     const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_GOOGLE_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return aviso(c, 400, "Não ligou", JSON.stringify(r.corpo), VOLTAR_AO_HUB);
+    if (!r.ok || !r.corpo.url) return naoLigou(c, r);
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);
@@ -560,7 +581,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
     const pkce = novoPkce();
     const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_DISCORD_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return aviso(c, 400, "Não ligou", JSON.stringify(r.corpo), VOLTAR_AO_HUB);
+    if (!r.ok || !r.corpo.url) return naoLigou(c, r);
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);

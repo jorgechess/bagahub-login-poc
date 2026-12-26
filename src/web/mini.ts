@@ -49,6 +49,12 @@ const PROTECOES = {
   "referrer-policy": "same-origin",
 };
 
+/** Os erros que nenhuma tela trata. */
+export type ErroGeral = 400 | 403 | 404 | 500;
+/** Rotas que falam com programa, e não com gente: o erro delas é sempre JSON, mesmo aberto num navegador. */
+const DE_PROGRAMA = /^\/(api|equipe|local|vigia|__teste)(\/|$)/;
+const querPagina = (req: IncomingMessage) => (req.headers.accept ?? "").includes("text/html") && !DE_PROGRAMA.test((req.url ?? "").split("?")[0]!);
+
 /** O pedido veio de uma página de outro endereço? Navegador sempre manda Origin num envio; sem ele, é um servidor. */
 const veioDeOutroSite = (req: IncomingMessage, origem: string) => {
   const o = req.headers.origin;
@@ -92,8 +98,9 @@ function objetoDe(t: string): Record<string, unknown> {
  * `seguro`: a página é servida por HTTPS, e o cookie só viaja por ele.
  * `origem`: o endereço deste servidor. Com ele, envio que veio de página de outro endereço é recusado. O cookie
  * (SameSite=Lax) já não viaja de outro site; esta conferência pega também o endereço vizinho, do mesmo domínio.
+ * `paginaDeErro`: o que mostrar a quem está num navegador quando não há rota, o pedido é recusado ou algo falha.
  */
-export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: () => string; recursos?: ReadonlyMap<string, Recurso> } = {}) {
+export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: () => string; recursos?: ReadonlyMap<string, Recurso>; paginaDeErro?: (res: ServerResponse, status: ErroGeral) => void } = {}) {
   const rotas = new Map<string, Rota>();
   const sessoes = new Map<string, Sessao>();
 
@@ -115,8 +122,12 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: ()
   }
 
   const servidor: Server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     for (const [nome, valor] of Object.entries(PROTECOES)) res.setHeader(nome, valor);
+    const erroGeral = (status: ErroGeral, erro: string) => (op.paginaDeErro && querPagina(req) ? op.paginaDeErro(res, status) : json(res, status, { erro }));
+    // O endereço é o que o outro lado escreveu: "//" não vira URL, e a exceção aqui derrubaria o servidor inteiro. O nome do
+    // servidor (Host) também vem de fora, e nada daqui depende dele.
+    const url = req.url?.startsWith("/") && !req.url.startsWith("//") && URL.canParse(req.url, "http://interno.invalid") ? new URL(req.url, "http://interno.invalid") : null;
+    if (!url) return erroGeral(400, "endereço inválido");
     const recurso = req.method === "GET" ? op.recursos?.get(url.pathname) : undefined;
     if (recurso) {
       // Antes da sessão: arquivo público não cria nem troca cookie.
@@ -124,8 +135,8 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: ()
       return void res.end(recurso.corpo);
     }
     const rota = rotas.get(`${req.method} ${url.pathname}`);
-    if (!rota) return json(res, 404, { erro: "rota não existe" });
-    if (req.method !== "GET" && op.origem && veioDeOutroSite(req, op.origem())) return json(res, 403, { erro: "pedido de outro endereço" });
+    if (!rota) return erroGeral(404, "rota não existe");
+    if (req.method !== "GET" && op.origem && veioDeOutroSite(req, op.origem())) return erroGeral(403, "pedido de outro endereço");
     let { id, s } = sessaoDe(req, res);
     const ctx: Ctx = {
       req,
@@ -143,9 +154,10 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: ()
       corpo: async () => Object.fromEntries(new URLSearchParams(await lerCorpo(req))),
       json: async () => objetoDe(await lerCorpo(req)),
     };
-    Promise.resolve(rota(ctx)).catch((e: unknown) => {
+    // Dentro da promessa, para pegar também a rota que falha antes de esperar por algo.
+    new Promise<void>((ok) => ok(rota(ctx))).catch((e: unknown) => {
       console.error(`[${nomeDoCookie}] ${req.method} ${url.pathname}:`, e instanceof Error ? e.message : e);
-      if (!res.headersSent) json(res, 500, { erro: "falha interna" });
+      if (!res.headersSent) erroGeral(500, "falha interna");
     });
   });
 

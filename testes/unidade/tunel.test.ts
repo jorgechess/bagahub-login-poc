@@ -3,7 +3,7 @@
 // Nada aqui abre túnel nem fala com a internet: o "Hub" é um servidor local de mentira.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { comEmissor, emissorDe, enderecoNoRegistro } from "../../src/prova/tunel.ts";
@@ -189,6 +189,15 @@ describe("porteiro: o que o endereço público alcança", () => {
     expect(r.headers.get("location")).toBe("http://127.0.0.1:3100/oauth/consent?authorization_id=x");
     expect(r.headers.get("set-cookie")).toBeNull();
     expect(recebidos[0]!.caminho).toBe("/auth/v1/oauth/authorize?client_id=c&state=s");
+  });
+  it("endereço malformado é rota fechada, e o porteiro continua de pé", async () => {
+    const resposta = await new Promise<string>((ok, erro) => {
+      let t = "";
+      const s = connect(Number(new URL(base).port), "127.0.0.1", () => s.end("GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+      s.on("data", (d) => (t += String(d))).on("end", () => ok(t)).on("error", erro);
+    });
+    expect(resposta).toMatch(/^HTTP\/1\.1 404 /);
+    expect((await fetch(`${base}/rest/v1/pessoas`)).status).toBe(404);
   });
   it("corpo grande demais é recusado sem chegar ao Hub", async () => {
     recebidos.length = 0;

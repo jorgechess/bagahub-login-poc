@@ -45,4 +45,12 @@ export function lerMarca(pasta: string): { marca: Marca; recursos: Map<string, R
   return { marca: m, recursos };
 }
 
+/**
+ * Fora do teste, quem sobe o servidor tem de dizer qual é a marca: sem isto, a de exemplo iria ao ar sem ninguém perceber.
+ * Quem quiser mesmo a de exemplo aponta para a pasta dela.
+ */
+export function exigirMarca(modoTeste: boolean, pasta = process.env.PASTA_DA_MARCA): void {
+  if (!modoTeste && !pasta) throw new Error("Falta PASTA_DA_MARCA: a pasta com o marca.json, o logo e o ícone deste Hub. Sem ela, as páginas sairiam com a marca de exemplo. O modelo está em src/web/recursos/marca-exemplo.");
+}
+
 export const { marca, recursos } = lerMarca(process.env.PASTA_DA_MARCA || join(PASTA, "marca-exemplo"));

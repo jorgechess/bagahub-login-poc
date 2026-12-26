@@ -851,6 +851,9 @@ export function motivoDaPagina(html: string): string | null {
   return achado ? achado.replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n))).slice(0, 300) : null;
 }
 
+/** O código do Auth que a página mostrou na recusa ("... [signup_disabled]"), ou null. */
+export const codigoDaPagina = (html: string): string | null => /\[([a-z_]+)\]$/.exec(motivoDaPagina(html) ?? "")?.[1] ?? null;
+
 /** O número da sessão escrito num token de acesso. Só lê; não confere assinatura. */
 export function sessaoDoToken(token: string): string {
   const dados = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { session_id?: string };

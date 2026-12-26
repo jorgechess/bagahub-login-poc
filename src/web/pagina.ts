@@ -4,6 +4,7 @@
 // aceita HTML em texto comum, então o que a pessoa digitou não tem por onde virar marcação.
 import type { ServerResponse } from "node:http";
 import { marca } from "./marca.ts";
+import type { ErroGeral } from "./mini.ts";
 
 const escapar = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
@@ -88,7 +89,9 @@ export const campoDeSenha = (c: Partial<Campo> & { auto: "current-password" | "n
   return campo({ nome: "senha", rotulo: "Senha", tipo: "password", atributos: { autocomplete: auto, autocapitalize: "none", spellcheck: "false", ...(ultimo ? { enterkeyhint: "go" } : {}) }, ...resto });
 };
 export const campoDaSenhaNova = (c: Partial<Campo> = {}) => campoDeSenha({ id: "nova", rotulo: "Senha nova", auto: "new-password", ajuda: "Pelo menos 8 caracteres. Três ou quatro palavras sem ligação entre si funcionam bem. Não use uma senha que você já usa.", ...c });
-export const campoDoCodigo = (rotulo: string, erro?: string) => campo({ nome: "codigo", rotulo, erro, classe: "codigo", atributos: { inputmode: "numeric", autocomplete: "one-time-code", pattern: "[0-9]{6}", maxlength: "6" } });
+/** Quem cola "123 456" não perde número: o campo deixa passar, e quem tira os espaços é o servidor (semEspacos). */
+export const campoDoCodigo = (rotulo: string, erro?: string) => campo({ nome: "codigo", rotulo, erro, classe: "codigo", atributos: { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "20" } });
+export const semEspacos = (codigo: string | undefined) => (codigo ?? "").replace(/\s/g, "");
 
 /** Quem confere é o servidor (novalidate): o erro sai com o desenho da página, no idioma dela. */
 export const formulario = (acao: string, miolo: Pedaco, classe = "form") => h`<form class="${classe}" method="post" action="${acao}" novalidate>${miolo}</form>`;
@@ -130,3 +133,16 @@ export function responder(res: ServerResponse, status: number, p: Pagina): void 
   res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
   res.end(documento.cru);
 }
+
+const ERROS_GERAIS: Record<ErroGeral, [titulo: string, texto: string]> = {
+  400: ["Endereço inválido", "Confira o endereço e tente de novo."],
+  403: ["Envio recusado", "Ele veio de outro endereço. Abra a página por aqui e tente de novo."],
+  404: ["Página não encontrada", "Confira o endereço ou volte ao início."],
+  500: ["Algo falhou aqui", "Espere um minuto e tente de novo."],
+};
+/** A página dos erros que nenhuma tela trata. `esboco`: o nome do sistema, quando o erro é dele. */
+export const paginaDeErro = (esboco?: string) => (res: ServerResponse, status: ErroGeral) => {
+  const [titulo, texto] = ERROS_GERAIS[status];
+  const inicio = link("Voltar ao início", "/");
+  responder(res, status, { titulo, esboco, corpo: esboco ? h`<h1>${titulo}</h1>${motivo(texto)}<div class="acoes">${inicio}</div>` : solto(titulo, motivo(texto), inicio) });
+};

@@ -15,7 +15,7 @@ import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredi
 import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { causaDaAgenda, lerAgenda } from "./conferir-agenda.ts";
 import { modoMedido, type Modo } from "./modo.ts";
-import { Mundo, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
+import { Mundo, codigoDaPagina, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador, quemEsta } from "./navegador.ts";
 
 export interface Parcial {
@@ -87,6 +87,10 @@ async function cadastrar(m: Mundo, nick: string, extra: Record<string, unknown> 
 /** Provedores ligados a uma conta do Hub, lidos do banco. */
 const provedoresNoHub = (m: Mundo, hubId: string) =>
   m.sql("hub", `select provider from auth.identities where user_id = ${Mundo.uuid(hubId)} order by provider`).map((l) => l[0]!);
+
+/** O código exato com que o Auth recusa (v2.200.0): entrada de fora sem conta ligada, e conta de fora que já é de alguém. */
+export const RECUSA_DO_4C = "signup_disabled";
+export const RECUSA_DO_4D = "identity_already_exists";
 
 /** Mensagem do Auth quando a identidade já pertence a uma conta (recusa explícita dele, com motivo). */
 const MSG_AUTH_JA_LIGADA = "Identity is already linked";
@@ -527,10 +531,10 @@ export const GRUPOS: Grupo[] = [
         await m.escolherNoFalso(nav, "google_do_dani");
         const controle = await nav.ir(`${urlWeb("hub")}/conta/ligar/google`);
         const depoisDoControle = provedoresNoHub(m, dani.hubId);
-        const motivoDaRecusa = motivoDaPagina(tentativa.texto);
+        const motivoDaRecusa = codigoDaPagina(tentativa.texto);
         const evidencia = { tentativa: tentativa.status, motivoDaRecusa, provedoresDoDaniDepoisDaTentativa: depoisDaTentativa, donosDoGoogleDaAna: donos.length, aindaEDaAna: donos[0] === ana.hubId, controle: controle.status, provedoresDoDaniDepoisDoControle: depoisDoControle };
         if (!depoisDoControle.includes(PROVEDOR_GOOGLE_FALSO)) reg("4d", { estado: "erro", evidencia, motivo: "o controle falhou: o Dani não conseguiu ligar nem uma conta do Google falso que estava livre; a recusa não prova nada" });
-        else if (tentativa.status === 403 && motivoDaRecusa === null) reg("4d", { estado: "erro", evidencia, motivo: "a ligação foi recusada, mas a página não trouxe o motivo: não dá para dizer quem recusou" });
+        else if (tentativa.status === 403 && motivoDaRecusa !== RECUSA_DO_4D) reg("4d", { estado: "erro", evidencia, motivo: "a ligação foi recusada, mas não pelo motivo esperado do Auth: não dá para dizer que foi por a conta já ser de outra pessoa" });
         else reg("4d", veredito(!depoisDaTentativa.includes(PROVEDOR_GOOGLE_FALSO) && donos.length === 1 && donos[0] === ana.hubId, evidencia, "a conta do Google falso da Ana foi ligada também à conta de outra pessoa, ou mudou de dono"));
       }
 
@@ -554,10 +558,10 @@ export const GRUPOS: Grupo[] = [
         const ligada = provedoresNoHub(m, nina.hubId);
         await nav2.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
         const entrouDepois = quemEsta((await nav2.ir(`${urlWeb("hub")}/login/discord`)).texto) === nina.nick;
-        const motivoDaRecusa = motivoDaPagina(v.texto);
+        const motivoDaRecusa = codigoDaPagina(v.texto);
         const evidencia = { tentativaSemLigar: v.status, motivoDaRecusa, antes, depois, provedoresAntesDeLigar: semLigar, ligou: ligou.status, provedoresDepoisDeLigar: ligada, entrouComODiscordDepoisDeLigar: entrouDepois };
         if (!ligada.includes(PROVEDOR_DISCORD_FALSO) || !entrouDepois) reg("4c", { estado: "erro", evidencia, motivo: "o controle falhou: o Discord falso não funcionou nem quando a própria pessoa o ligou; a recusa não prova nada" });
-        else if (v.status === 403 && motivoDaRecusa === null) reg("4c", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas a página não trouxe o motivo: não dá para dizer quem recusou" });
+        else if (v.status === 403 && motivoDaRecusa !== RECUSA_DO_4C) reg("4c", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas não pelo motivo esperado do Auth: não dá para dizer que foi por não haver conta ligada" });
         else reg("4c", veredito(iguais(antes, depois) && inicio.url === `${urlWeb("hub")}/login` && !semLigar.includes(PROVEDOR_DISCORD_FALSO), evidencia, "o Discord falso entrou, criou conta ou foi ligado sozinho pelo e-mail de contato"));
       }
 

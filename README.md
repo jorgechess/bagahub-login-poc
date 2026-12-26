@@ -42,9 +42,11 @@ Nos nomes de constantes e de casos aparecem dois rótulos curtos: **H4** é o ga
 
 As telas do jogador são HTML do servidor: entrar, criar e trocar a senha funcionam **sem JavaScript**. O script só mostra e esconde a senha. As que moram num sistema (a entrada dele, a emergência, o acesso retirado) são esboços cinza: o visual final é o do próprio sistema.
 
-- **Marca.** No repositório há só uma de exemplo, em `src/web/recursos/marca-exemplo/`. A de verdade fica numa pasta fora dele, com um `marca.json` igual, o logo e o ícone; quem sobe o servidor a indica em `PASTA_DA_MARCA`.
+- **Marca.** No repositório há só uma de exemplo, em `src/web/recursos/marca-exemplo/`. A de verdade fica numa pasta fora dele, com um `marca.json` igual, o logo e o ícone; quem sobe o servidor a indica em `PASTA_DA_MARCA`. Fora do modo de teste, sem ela o servidor não sobe.
 - **O nome do sistema** vem do cadastro do Hub (`sistemas.nome`), nunca do endereço que a pessoa abriu. Antes do login, quem liga o pedido ao sistema é a função `sistema_do_pedido` (migração `20261227000001_nome_na_entrada.sql`), que lê a tabela de pedidos do Auth. Se ela não achar, só some a frase "Você vai entrar no ...". **Ainda não rodou contra o Auth de verdade.**
 - **Proteções da página.** Ela só carrega o que o próprio servidor serve, não abre dentro de outra página, só envia formulário para cá, e envio vindo de outro endereço é recusado (`src/web/mini.ts`). Tudo o que entra numa tela passa por `h\`...\``, que escapa.
+- **Um endereço só.** O Hub atende no endereço configurado. Com `www` e sem `www` são endereços diferentes: um formulário enviado pelo outro é recusado. Por isso o outro precisa redirecionar para o configurado antes de chegar aqui.
+- **Texto de fora não vai para a tela.** Quando o Auth recusa, a página mostra uma frase daqui e, no máximo, um código da lista de `src/web/recusas.ts`. O texto original vai para o registro, sem token nem segredo.
 - **"Entrando".** Depois da senha, a ida ao sistema passa por uma página que segue sozinha. Redirecionar direto do formulário para outro endereço seria barrado pela política da página.
 - **Para abrir num navegador, sem Docker:** `testes/hospedada/mundo-das-telas.ts` sobe o Hub e os dois sistemas sobre bancos em memória, com um Auth de mentira.
 
@@ -295,7 +297,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 | 3.fecha | com-gatilho | Desliga os gatilhos de um sistema: a entrada para, direto e pela página, e a primeira ligação também; quem está dentro continua e a reserva abre. Religa: segue parada até a espera passar (o teste adianta o relógio) | A mesma entrada funciona antes e depois |
 | 3.tras.entrada, .faxina, .codigo, .suspensao | sem-gatilho | A identidade errada nasce de verdade, e cada defesa é vista agindo: o gancho recusa na hora, a faxina tira a identidade, o código guardado some, a conta fica suspensa | A dona lê antes, e entra e lê pelo mesmo caminho quando a suspensão acaba |
 
-4c e 4d passaram a gravar o motivo exato que o Auth deu na recusa; sem motivo, saem "erro".
+4c e 4d exigem o código exato com que o Auth recusou (`signup_disabled` e `identity_already_exists`), que a página mostra; com outro, ou sem nenhum, saem "erro".
 
 ### Casos acrescentados na execução anterior
 

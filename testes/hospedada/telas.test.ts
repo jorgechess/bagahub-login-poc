@@ -1,15 +1,25 @@
 // As telas do jogador, uma a uma: o texto certo na hora certa, o erro ligado ao campo, e nada do que a pessoa digita virando
 // marcação. Os servidores e os bancos são de verdade; só o Auth é de mentira (mundo-das-telas.ts).
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Navegador, quemEsta, seguimentoDaPagina, type Visita } from "../../src/prova/navegador.ts";
 import { RAIZ, retornoDoSistema } from "../../src/config.ts";
-import { lerMarca, marca } from "../../src/web/marca.ts";
+import { RECUSA_DO_4C, RECUSA_DO_4D } from "../../src/prova/casos.ts";
+import { codigoDaPagina } from "../../src/prova/mundo.ts";
+import { paraRegistro } from "../../src/lib/limpeza.ts";
+import * as config from "../../src/config.ts";
+import { criarHub } from "../../src/web/hub.ts";
+import { criarSistema } from "../../src/web/sistema.ts";
+import { recusaNaResposta } from "../../src/web/recusas.ts";
+import { exigirMarca, lerMarca, marca } from "../../src/web/marca.ts";
 import { curto, h, lista, quandoFoi } from "../../src/web/pagina.ts";
 import { como } from "../sql/apoio.ts";
 import { CADASTRO, subirMundo, type MundoDasTelas } from "./mundo-das-telas.ts";
+import { codigoDaChave } from "./servidores.ts";
 
 const NOVA = "barco-verde-22";
 const HTML = `"><script>alert(1)</script>`;
@@ -33,15 +43,19 @@ function erroNoCampo(v: Visita, campo: string, texto: string | RegExp) {
 
 describe("as telas do jogador", { timeout: 40_000 }, () => {
   let m: MundoDasTelas;
+  let registros: string[] = [];
   beforeAll(async () => {
     m = await subirMundo();
-    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation((...x: unknown[]) => void registros.push(x.join(" ")));
   }, 90_000);
   afterAll(() => {
     vi.restoreAllMocks();
     m.fechar();
   });
-  beforeEach(() => m.limpar());
+  beforeEach(() => {
+    registros = [];
+    return m.limpar();
+  });
 
   const login = (next = "/") => new Navegador().ir(`${m.web.hub}/login?next=${encodeURIComponent(next)}`);
   /** Do botão do sistema até a tela de criar a senha. */
@@ -197,7 +211,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       m.H.tropeco = (c) => (c.includes("senha_para_conferir") ? new Response("{}", { status: 500 }) : null);
       const v = await criar(nav, "/");
       expect(v.status).toBe(503);
-      expect(lido(v)).toContain("Nada mudou; tente de novo.");
+      expect(lido(v)).toContain("Não consegui conferir a sua senha. Nada mudou; tente de novo.");
       expect(entrada(v, "senha")).not.toBe("");
       m.H.tropeco = (c) => (c.includes("/rpc/trocar_senha") ? new Response("{}", { status: 500 }) : null);
       const w = await criar(nav, "/");
@@ -228,7 +242,10 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       const { nav, next } = await ateCriarSenha("ana_teste");
       const v = await nav.ir(`${m.web.hub}/trocar-senha`, { metodo: "POST", formulario: { senha: NOVA, repetir: NOVA, next }, pararEm: (d) => d.startsWith(retornoDoSistema("a")) });
       expect([v.status, titulo(v)]).toEqual([200, "Entrando no Sistema A"]);
-      expect(lido(v)).toBe("Entrando no Sistema A Leva alguns segundos.");
+      expect(lido(v)).toBe("Entrando no Sistema A Leva alguns segundos. Continuar");
+      // O link leva ao mesmo lugar, para o navegador que não segue sozinho.
+      const link = /<a class="topo-link" href="([^"]+)">Continuar<\/a>/.exec(v.texto)![1]!.replace(/&#38;/g, "&");
+      expect(link).toBe(seguimentoDaPagina(v.texto));
       expect(v.texto).toContain('role="status"');
       expect(seguimentoDaPagina(v.texto)).toMatch(new RegExp(`^${retornoDoSistema("a").replace(/[.?]/g, "\\$&")}\\?code=`));
       const fim = await m.ir(nav, `${m.web.a}/entrar`);
@@ -413,7 +430,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       const volta = `${m.web.a}/auth/retorno?error=server_error&error_code=unexpected_failure&error_description=${encodeURIComponent(HTML)}`;
       const dePe = await new Navegador().ir(volta);
       expect([dePe.status, titulo(dePe)]).toEqual([403, "Não entrou"]);
-      expect(dePe.texto).not.toContain("<script>alert");
+      expect(dePe.texto).not.toContain("alert(1)");
       m.H.noAr = false;
       const fora = await new Navegador().ir(volta);
       expect([fora.status, titulo(fora)]).toEqual([403, `O ${marca.nome} não respondeu`]);
@@ -429,6 +446,190 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       expect([v.status, titulo(v)]).toEqual([403, "Seu acesso ao Sistema A foi retirado"]);
       expect(lido(v)).toContain(`Se acha que foi engano, fale com a equipe do ${marca.time}.`);
     });
+  });
+
+  describe("o texto do Auth não vai para a tela", () => {
+    const GOLPE = "Sua conta foi suspensa. Ligue para 0800 000 000 e passe a sua senha";
+    it("no retorno, texto e código montados por outro somem; um código da lista vira a nossa frase; o original fica no registro", async () => {
+      for (const base of [m.web.hub, m.web.a]) {
+        for (const q of [{ error_description: GOLPE }, { error: GOLPE }, { error: "x", error_code: GOLPE }, { error: "x", error_code: "constructor" }, { error: "x", error_code: "codigo_inventado", error_description: GOLPE }] as Record<string, string>[]) {
+          const v = await new Navegador().ir(`${base}/auth/retorno?${new URLSearchParams(q)}`);
+          expect(v.status).toBe(403);
+          expect(lido(v), JSON.stringify(q)).toContain("Não entrou Não deu para entrar agora. Comece de novo.");
+          expect(v.texto).not.toMatch(/suspensa|0800|inventado|native code/);
+        }
+        const v = await new Navegador().ir(`${base}/auth/retorno?${new URLSearchParams({ error: "access_denied", error_code: "signup_disabled", error_description: GOLPE })}`);
+        expect(lido(v)).toContain("Essa conta de fora não está ligada a nenhuma conta daqui. [signup_disabled]");
+        expect(v.texto).not.toContain("0800");
+      }
+      expect(registros.filter((r) => r.includes("0800")).length).toBeGreaterThanOrEqual(8);
+    });
+    it("os casos 4c e 4d da prova leem na página o código exato que exigem; outro motivo não serve", async () => {
+      const ler = async (codigo: string) => codigoDaPagina((await new Navegador().ir(`${m.web.hub}/auth/retorno?error=x&error_code=${codigo}`)).texto);
+      expect([RECUSA_DO_4C, RECUSA_DO_4D]).toEqual(["signup_disabled", "identity_already_exists"]);
+      for (const c of [RECUSA_DO_4C, RECUSA_DO_4D, "unexpected_failure"]) expect(await ler(c)).toBe(c);
+      expect(await ler("")).toBeNull();
+    });
+    it("a troca do código e a ligação recusadas: nem JSON nem texto do Auth, no Hub e no sistema", async () => {
+      await m.pessoa("ana_teste", { conta: { a: "de sempre" }, criouSenha: true });
+      const corpo = JSON.stringify({ msg: GOLPE, error_code: "flow_state_expired", access_token: "segredo-que-nao-pode-ir" });
+      const recusar = (c: string) => (c.includes("/identities/authorize") || c.endsWith("/token") ? new Response(corpo, { status: 400 }) : null);
+      const nav = new Navegador();
+      await m.entrar(nav, "ana_teste", CADASTRO);
+      await nav.ir(`${m.web.a}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "ana_teste", senha: CADASTRO } });
+      m.H.tropeco = m.S.a.tropeco = recusar;
+      const telas = [await nav.ir(`${m.web.hub}/conta/ligar/google`), await nav.ir(`${m.web.hub}/conta/ligar/discord`), await nav.ir(`${m.web.a}/ligar`)];
+      for (const [base, rota] of [[m.web.hub, "/login/google"], [m.web.a, "/entrar"]] as const) {
+        const outro = new Navegador();
+        await outro.ir(`${base}${rota}`, { pararEm: () => true });
+        telas.push(await outro.ir(`${base}/auth/retorno?code=x`));
+      }
+      expect(telas.map((v) => [v.status, titulo(v)])).toEqual([[400, "Não ligou"], [400, "Não ligou"], [400, "Não ligou"], [403, "Não entrou"], [403, "Não entrou"]]);
+      for (const v of telas) {
+        expect(lido(v)).toContain("A entrada demorou demais ou já foi usada. Comece de novo. [flow_state_expired]");
+        expect(v.texto).not.toMatch(/0800|&#34;msg|segredo-que/);
+      }
+      expect(registros.filter((r) => r.includes("0800"))).toHaveLength(5);
+      expect(registros.join()).not.toContain("segredo-que-nao-pode-ir");
+    });
+    it("cada recusa do gancho do sistema continua dizendo o motivo dela, na nossa frase", () => {
+      for (const k of ["MSG_S2_IDENTIDADE", "MSG_S2_SEM_CONFIRMACAO", "MSG_S2_SUSPENSA", "MSG_S2_SEM_PROTECAO", "MSG_S2_NAO_LIBERADA", "MSG_S2_SENHA_VENCIDA", "MSG_S2_SESSAO_ENCERRADA"] as const) {
+        const f = recusaNaResposta({ code: 403, msg: `${GOLPE} ${config[k]} ${GOLPE}` });
+        expect(f, k).toContain(config[k]);
+        expect(f, k).not.toContain("0800");
+      }
+      for (const nada of [null, "texto", [], { msg: 7 }, { error_code: {} }]) expect(recusaNaResposta(nada)).toBe("Não deu para entrar agora. Comece de novo.");
+    });
+    it("o registro não ganha linha falsa, nem token", () => {
+      expect(paraRegistro('a\n[hub] tudo certo\r\u2028b {"refresh_token":"abcd1234"} ?code=xyz98765')).toBe('a [hub] tudo certo b {"refresh_token":"[removido]"} ?code=[removido]');
+      expect(paraRegistro("x".repeat(5000))).toHaveLength(300);
+      expect(paraRegistro(undefined)).toBe("");
+    });
+  });
+
+  it("falha do Auth ao abrir a entrada (5xx, 429) não diz que o pedido venceu, nos dois pontos em que ela acontece", async () => {
+    await m.pessoa("ana_teste", { conta: { a: "de sempre" }, criouSenha: true });
+    const nav = new Navegador();
+    await m.entrar(nav, "ana_teste", CADASTRO);
+    await criar(nav, "/", NOVA);
+    for (const onde of ["detalhes", "consentir"]) {
+      for (const [status, vencido] of [[500, false], [503, false], [429, false], [400, true], [404, true]] as const) {
+        m.H.tropeco = (c) => (c.includes("/oauth/authorizations/") && (onde === "detalhes" || c.endsWith("/consent")) ? new Response("{}", { status }) : null);
+        const v = await m.ir(nav, `${m.web.a}/entrar`);
+        expect([v.status, titulo(v)], `${onde} ${status}`).toEqual(vencido ? [400, "O pedido de entrada venceu"] : [503, "Não consegui abrir a entrada agora"]);
+        if (!vencido) expect(lido(v)).toContain("Não consegui abrir a entrada agora Espere um minuto e tente de novo. Tentar de novo");
+      }
+    }
+  });
+
+  describe("quem é da equipe e recebeu uma provisória", () => {
+    /** Alguém da equipe, com o celular ligado, que acabou de receber uma provisória. */
+    async function daEquipe() {
+      const p = await m.pessoa("time_teste", { conta: { a: "de sempre" }, criouSenha: true });
+      const nav = new Navegador();
+      await m.entrar(nav, p.nick, CADASTRO);
+      const chave = /id="chave">([^<]+)</.exec((await nav.ir(`${m.web.hub}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+      expect((await nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoDaChave(chave) } })).status).toBe(200);
+      await m.H.db.query("select public.autorizar_fator($1, null), public.por_papel($1, 'equipe')", [p.id]);
+      await m.provisoria(p, "chuva-de-prata-1");
+      return { p, codigo: codigoDaChave(chave) };
+    }
+    const escondido = (v: Visita) => /name="next" value="([^"]*)"/.exec(v.texto)?.[1]!.replace(/&#38;/g, "&");
+
+    it("confirma o código, volta a criar a senha com o destino que tinha, e chega ao sistema", async () => {
+      const { codigo } = await daEquipe();
+      const { nav, next } = await ateCriarSenha("time_teste", "chuva-de-prata-1");
+      const falta = await criar(nav, next);
+      expect([falta.status, titulo(falta)]).toEqual([403, "Falta o código do celular"]);
+      const pagina = await nav.ir(`${m.web.hub}${botoes(falta)[0]![1]!.replace(/&#38;/g, "&")}`);
+      const confirmar = (codigo: string) => nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { next: escondido(pagina)!, codigo } });
+      const errou = await confirmar("000000");
+      expect(errou.status).toBe(400);
+      expect(escondido(errou)).toBe(escondido(pagina)); // errar o código não perde o caminho
+      const volta = await confirmar(codigo);
+      expect([new URL(volta.url).pathname, titulo(volta), new URL(volta.url).searchParams.get("next")]).toEqual(["/trocar-senha", "Crie a sua senha", next]);
+      expect((await criar(nav, next)).texto).toContain("registro de time_teste");
+    });
+    it("com a sessão perdida no caminho, entrar de novo não pede a senha nova duas vezes", async () => {
+      const { codigo } = await daEquipe();
+      const nav = new Navegador();
+      const v = await m.entrar(nav, "time_teste", "chuva-de-prata-1", "/trocar-senha?next=/conta");
+      expect(new URL(v.url).search).toBe("?next=/conta");
+      await nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { next: "/", codigo } });
+      expect((await criar(nav, "/conta")).url).toBe(`${m.web.hub}/conta`);
+    });
+    it("o destino só aceita caminho do próprio Hub", async () => {
+      const { codigo } = await daEquipe();
+      const nav = new Navegador();
+      await m.entrar(nav, "time_teste", "chuva-de-prata-1");
+      for (const ruim of ["https://fora.test/x", "//fora.test/x", "/\\fora.test", "javascript:alert(1)"]) {
+        expect(escondido(await nav.ir(`${m.web.hub}/conta/duas-etapas?next=${encodeURIComponent(ruim)}`)), ruim).toBe("/");
+        const v = await nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { next: ruim, codigo }, pararEm: () => true });
+        expect(v.destino, ruim).toBe(`${m.web.hub}/conta/duas-etapas`);
+      }
+    });
+    it("o código colado com espaços vale, no Hub e no sistema, e o campo não o corta", async () => {
+      const { codigo } = await daEquipe();
+      const colado = ` ${codigo.slice(0, 3)}\u00a0${codigo.slice(3)} `;
+      const nav = new Navegador();
+      await m.entrar(nav, "time_teste", "chuva-de-prata-1");
+      const pagina = await nav.ir(`${m.web.hub}/conta/duas-etapas`);
+      expect(Number(/maxlength="(\d+)"/.exec(entrada(pagina, "codigo"))![1])).toBeGreaterThanOrEqual(colado.length);
+      expect((await nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: colado } })).status).toBe(200);
+      const navS = new Navegador();
+      await m.pessoa("ana_teste", { conta: { a: "de sempre" } });
+      await navS.ir(`${m.web.a}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "ana_teste", senha: CADASTRO } });
+      const chave = /id="chave">([^<]+)</.exec((await navS.ir(`${m.web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+      const c = codigoDaChave(chave);
+      expect((await navS.ir(`${m.web.a}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: `${c.slice(0, 3)} ${c.slice(3)}` } })).status).toBe(200);
+    });
+  });
+
+  it("pedido malformado responde 400, e o servidor continua de pé", async () => {
+    /** Manda a linha crua: nenhum navegador ou fetch deixaria escrever isto. */
+    const cru = (base: string, linha: string, host = "x") =>
+      new Promise<string>((ok, erro) => {
+        const s = connect(Number(new URL(base).port), "127.0.0.1", () => s.end(`${linha} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`));
+        let t = "";
+        s.on("data", (d) => (t += String(d))).on("end", () => ok(t)).on("error", erro);
+      });
+    for (const base of [m.web.hub, m.web.a]) {
+      for (const linha of ["GET //", "GET //fora.test/login", "POST //", "GET http://", "OPTIONS *"]) expect(await cru(base, linha), linha).toMatch(/^HTTP\/1\.1 400 /);
+      expect(await cru(base, "GET /login", "[")).toMatch(/^HTTP\/1\.1 (200|404) /); // o nome do servidor não importa
+      expect((await fetch(`${base}/recursos/estilo.css`)).status).toBe(200);
+    }
+  });
+  it("os erros gerais são página para quem está no navegador, e JSON para programa e rota de API", async () => {
+    const pedir = (base: string, rota: string, cab: Record<string, string>, method = "GET") => fetch(`${base}${rota}`, { method, headers: cab, redirect: "manual" });
+    const nav = { accept: "text/html,application/xhtml+xml,*/*;q=0.8" };
+    m.H.tropeco = m.S.a.tropeco = (c) => (c.includes("/token") ? new Response("não é JSON", { status: 200 }) : null);
+    for (const base of [m.web.hub, m.web.a]) {
+      const casos: [number, string, string, string, Record<string, string>][] = [
+        [404, "Página não encontrada", "GET", "/nao-existe", {}],
+        [403, "Envio recusado", "POST", "/sair", { origin: "https://fora.test" }],
+      ];
+      for (const [status, t, metodo, rota, extra] of casos) {
+        const r = await pedir(base, rota, { ...nav, ...extra }, metodo);
+        expect([r.status, r.headers.get("content-type")]).toEqual([status, "text/html; charset=utf-8"]);
+        const html = await r.text();
+        expect(html).toContain(`>${t}</h1>`);
+        expect(html).toContain('href="/">Voltar ao início</a>');
+        expect((await pedir(base, rota, extra, metodo)).headers.get("content-type")).toContain("application/json");
+      }
+      for (const rota of ["/api/nada", "/equipe/nada", "/local/nada"]) {
+        const r = await pedir(base, rota, nav);
+        expect([r.status, r.headers.get("content-type")], rota).toEqual([404, "application/json; charset=utf-8"]);
+      }
+    }
+    // 500: o cadastro não pôde ser lido no meio do consentimento.
+    await m.pessoa("ana_teste", { criouSenha: true });
+    m.H.tropeco = null;
+    const quem = new Navegador();
+    const ida = await m.ir(quem, `${m.web.a}/entrar`);
+    m.H.tropeco = (c) => (c.endsWith("/sistemas") ? new Response("{}", { status: 500 }) : null);
+    const v = await quem.ir(`${m.web.hub}/login`, { metodo: "POST", formulario: { nick: "ana_teste", senha: CADASTRO, next: new URL(ida.url).searchParams.get("next")! }, cabecalhos: nav });
+    expect([v.status, titulo(v)]).toEqual([500, "Algo falhou aqui"]);
+    expect(lido(v)).not.toContain("sistemas"); // o motivo fica no registro
   });
 
   // ---------------------------------------------------------------------------------------------- a proteção
@@ -492,6 +693,26 @@ describe("as peças das páginas", () => {
     expect(com({ nome: "Outra" })().marca.nome).toBe("Outra");
     for (const ruim of [{ nome: "" }, { time: undefined }, { portal: "javascript:alert(1)" }, { portal: "http://x.test" }, { icone: "../icone.svg" }, { icone: "marca.json" }, { icone: "estilo.css" }, { logo: { arquivo: "logo.svg" } }]) expect(com(ruim), JSON.stringify(ruim)).toThrow();
   });
+  it("fora do modo de teste, sem PASTA_DA_MARCA o servidor não sobe, e diz o que falta", () => {
+    const antes = process.env.PASTA_DA_MARCA;
+    const cfg = { api: "http://127.0.0.1:1", web: "http://127.0.0.1:1", anon: "x", servico: "x", modoTeste: false };
+    try {
+      delete process.env.PASTA_DA_MARCA;
+      expect(() => criarHub({ ...cfg, hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: cfg.web, b: cfg.web } })).toThrow(/Falta PASTA_DA_MARCA.*marca de exemplo/);
+      expect(() => criarSistema({ ...cfg, sistema: "a", hubApi: cfg.web, hubAnon: "x", chaveSistema: "x", segredoDoHub: "x" })).toThrow(/Falta PASTA_DA_MARCA/);
+      expect(() => exigirMarca(true)).not.toThrow();
+      expect(() => exigirMarca(false, "")).toThrow();
+      expect(() => exigirMarca(false, "uma/pasta")).not.toThrow();
+      // O programa de verdade, como quem hospeda o chamaria.
+      const env = { ...process.env, PAPEL: "hub" } as Record<string, string | undefined>;
+      delete env.POC_TESTE;
+      const r = spawnSync(process.execPath, [join(RAIZ, "node_modules", "tsx", "dist", "cli.mjs"), join(RAIZ, "src", "web", "servidor.ts")], { env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 20_000 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/^Falta PASTA_DA_MARCA/);
+    } finally {
+      process.env.PASTA_DA_MARCA = antes;
+    }
+  }, 30_000);
   it("cada letra servida tem a licença dela ao lado, e nenhuma reserva o nome", () => {
     for (const f of ["Anton", "Figtree"]) {
       const l = readFileSync(join(RAIZ, "src", "web", "recursos", `OFL-${f}.txt`), "utf8");
