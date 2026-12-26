@@ -1,13 +1,13 @@
 // O que dá para conferir dos casos de integração sem os três Supabase: a lista de casos, as peças novas
 // (segundo provedor falso, leitura dos links de confirmação) e a configuração de que eles dependem.
 // Os casos em si só rodam no GitHub Actions.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { GRUPOS, MSG_H4_INATIVA, gruposDoModo, julgarBarreira, lerSequencia, semear, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
-import { codigoTotp, linksNoCorpo } from "../../src/prova/mundo.ts";
+import { GRUPOS, MSG_H4_INATIVA, comIsolamento, gruposDoModo, julgarBarreira, lerSequencia, semear, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
+import { codigoTotp, linksNoCorpo, prontaNoSistema } from "../../src/prova/mundo.ts";
 import { ehEmbaralhado, ehUuid, embaralhar, embaralharCom, problemaDaSenha, segredoAleatorio, senhaConfere, temperoDe } from "../../src/lib/regras.ts";
 import { exigirHttps } from "../../src/lib/formatos.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
@@ -33,6 +33,31 @@ describe("lista de casos", () => {
         expect(lista.filter((n, i) => lista.indexOf(n) !== i), modo).toEqual([]);
       }
     }
+  });
+  it("um caso que quebra sai 'erro' só nele, com o motivo, sem apagar o que já foi medido, e os seguintes rodam", async () => {
+    const saiu: string[] = [];
+    let arrumou = 0;
+    const { anotar, isolar } = comIsolamento((id, r) => void saiu.push(`${id}: ${r.estado}${r.motivo ? ` (${r.motivo})` : ""}`), async () => {
+      arrumou++;
+      throw new Error("nem arrumar deu");
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await isolar(["a", "b"], async () => {
+      anotar("a", { estado: "passou" });
+      throw new Error("quebrou");
+    });
+    await isolar(["c"], async () => anotar("c", { estado: "falhou" }));
+    vi.restoreAllMocks();
+    expect(saiu).toEqual(["a: passou", "b: erro (o caso parou: quebrou)", "c: falhou"]);
+    expect(arrumou).toBe(1);
+  });
+  it("a pessoa semeada só está pronta quando o sistema soube também do acesso, e a conta não está bloqueada", () => {
+    expect(prontaNoSistema(undefined, "h", true)).toBe(false);
+    expect(prontaNoSistema(["h", "f", "t"], "h", true)).toBe(false); // só o aviso da ligação chegou: foi o que derrubou um grupo
+    expect(prontaNoSistema(["h", "t", "t"], "h", true)).toBe(false);
+    expect(prontaNoSistema(["x", "t", "f"], "h", true)).toBe(false);
+    expect(prontaNoSistema(["h", "t", "f"], "h", true)).toBe(true);
+    expect(prontaNoSistema(["h", "f", "t"], "h", false)).toBe(true); // sem acesso, por escolha do caso
   });
   it("todo grupo está montado: não sobra caso 'previsto e ainda não montado'", () => {
     expect(GRUPOS.filter((g) => !g.rodar).map((g) => g.nome)).toEqual([]);
@@ -254,10 +279,10 @@ describe("os roteiros do time", () => {
     const rotas = [...texto.matchAll(/`(?:GET|POST) (\/[a-z/-]+)/g)].map((m) => m[1]!);
     expect(rotas.length).toBeGreaterThan(8);
     for (const r of rotas) expect((r.startsWith("/local/") ? sistema : hub).includes(`"${r}"`), r).toBe(true);
-    const sql = ["hub", "sistema-a"].map((p) => ler(p, "supabase", "migrations", p === "hub" ? "20261225000001_senha_e_equipe.sql" : "20261225000001_convivencia.sql")).join();
+    const sql = ["hub", "sistema-a"].map((p) => ler(p, "supabase", "migrations", p === "hub" ? "20261225000001_senha_e_equipe.sql" : "20261225000001_convivencia.sql")).join() + ler("sistema-a", "supabase", "migrations", "20261224000001_sistema.sql");
     const funcoes = [...texto.matchAll(/public\.([a-z_]+)\(/g)].map((m) => m[1]!);
     expect(funcoes.length).toBeGreaterThan(2);
-    for (const f of funcoes) expect(sql, f).toContain(`function public.${f}(`);
+    for (const f of funcoes) expect(sql.includes(`function public.${f}(`), f).toBe(true);
   });
 });
 

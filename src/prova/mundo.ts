@@ -242,10 +242,11 @@ export class Mundo {
       // conta. Sem esperar isso aqui, um caso que entra logo em seguida mediria a corrida, não a regra.
       if (modo === "existente") {
         const conta = p.conta[s]!.id;
-        // Lê o que o aviso gravou, e não hub_sub_esperado: conta não liberada não espera ninguém, por desenho.
-        if ((await this.esperar(() => this.sql(s, `select coalesce((select hub_sub from public.hub_estado where user_id = ${Mundo.uuid(conta)}), (select hub_sub from public.hub_ligacao_pendente where user_id = ${Mundo.uuid(conta)}))`)[0]?.[0] === p.hubId, 30, 1)) === null) {
-          throw new Error(`o aviso da ligação de ${nick} não chegou ao sistema ${s} em 30 s`);
-        }
+        // E são DOIS avisos: o da ligação chega antes do acesso, e nessa hora o Hub ainda diz "sem acesso". Uma conta que
+        // já virou fica bloqueada no Auth até o segundo. Esperar só o primeiro era sorte.
+        const comAcesso = !opcoes.semAcesso?.includes(s);
+        const pronta = () => prontaNoSistema(this.sql(s, `select e.hub_sub, e.ativo, coalesce(u.banned_until > now(), false) from public.hub_estado e join auth.users u on u.id = e.user_id where e.user_id = ${Mundo.uuid(conta)}`)[0], p.hubId, comAcesso);
+        if ((await this.esperar(pronta, 60, 1)) === null) throw new Error(`o sistema ${s} não ficou sabendo da ligação${comAcesso ? " e do acesso" : ""} de ${nick} em 60 s`);
       }
     }
     return p;
@@ -752,10 +753,12 @@ export class Mundo {
     if (status !== 200) throw new Error(`não consegui mudar os relógios de ${papel} (${status})`);
   }
   private readonly cofrePronto = new Set<Papel>();
+  /** Há quantos segundos cada vigia deu sinal; nulo = nunca. */
+  idadeDoVigia = (papel: Papel) => Number(this.sql(papel, "select coalesce(public.vigia_idade_s(), 1e9)")[0]![0]);
   /** Agenda o vigia com o MESMO arquivo que se usa no ar. O endereço é o servidor da prova, visto de dentro do contêiner. */
   agendarVigia(papel: Papel): void {
     if (!this.cofrePronto.has(papel)) {
-      this.sql(papel, `select vault.create_secret(${Mundo.lit(`http://${HOST_INTERNO}:${PORTAS[papel].web}/vigia`)}, 'vigia_url'); select vault.create_secret(${Mundo.lit(this.seg.vigia)}, 'vigia_segredo')`);
+      this.sql(papel, `create extension if not exists supabase_vault; select vault.create_secret(${Mundo.lit(`http://${HOST_INTERNO}:${PORTAS[papel].web}/vigia`)}, 'vigia_url'); select vault.create_secret(${Mundo.lit(this.seg.vigia)}, 'vigia_segredo')`);
       this.cofrePronto.add(papel);
     }
     this.sql(papel, readFileSync(join(RAIZ, "agendar", "vigia.sql"), "utf8"));
@@ -784,6 +787,12 @@ export class Mundo {
     if (voltou === null) throw new Error("o Hub não voltou em 120 s");
   }
 }
+
+/**
+ * O sistema já sabe tudo o que o time disse sobre a conta? `linha`: hub_sub, ativo e bloqueio no Auth, como o psql devolve.
+ * Sem acesso dado, basta saber de quem é a conta.
+ */
+export const prontaNoSistema = (linha: string[] | undefined, hubId: string, comAcesso: boolean) => linha?.[0] === hubId && (!comAcesso || (linha[1] === "t" && linha[2] === "f"));
 
 /** O que uma tentativa feita direto no Auth do sistema devolveu. `corpo`: a recusa, quando não saiu token. */
 export interface TentativaDireta {

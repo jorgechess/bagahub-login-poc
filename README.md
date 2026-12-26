@@ -104,6 +104,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 
 **Últimas execuções** (Auth v2.200.0):
 
+- `com-gatilho`, 26/12/2026, commit `7fe3cba`, com a convivência, a senha nova e a segunda etapa: 71 casos, 58 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), 1 que **falhou** e 8 com **erro**. Falhou o 3.senha.restaurada: um sistema que voltou de uma cópia não percebia sozinho a senha nova. Deram erro os oito 6.vigia: o preparo do teste entrou com uma pessoa antes de o sistema saber do acesso dela. Os dois foram corrigidos depois, e **a correção ainda não rodou contra o Supabase**.
 - `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
 - `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois.
 - `sem-gatilho`, repetida depois da correção (51809693082): 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou. O 3.tras.faxina passou. Nela quem tirou a identidade errada foi a faxina; o caminho do aviso, que é o que foi corrigido, não foi exercido e segue testado só em memória.
@@ -176,7 +177,7 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 | 3.convive.nova | O servidor cria a conta sem senha; o Auth sorteia uma; o banco a reconhece como nova | Não tem: é a medida de um fato do Auth |
 | 3.convive.social | Entrada social ligada por SQL antes da liberação, antes da virada e depois dela | Sem ela, a mesma pessoa é liberada e vira |
 
-O 5e mudou: a segunda parte media a entrada pelo Hub devolvendo o acesso sozinha; agora mede o vigia. Nos outros casos, as contas nascem já viradas, para medirem o que sempre mediram. **Nada disto rodou ainda contra o Supabase.** A `prova-hospedada/` instala só a primeira migração, num commit fixo, e continua valendo como está; para repeti-la com a convivência, falta uma lista de conferência das funções novas.
+O 5e mudou: a segunda parte media a entrada pelo Hub devolvendo o acesso sozinha; agora mede o vigia. Nos outros casos, as contas nascem já viradas, para medirem o que sempre mediram. Os seis casos passaram contra o Supabase local em 26/12/2026. A `prova-hospedada/` instala só a primeira migração, num commit fixo, e continua valendo como está; para repeti-la com a convivência, falta uma lista de conferência das funções novas.
 
 ### Uma senha só
 
@@ -185,7 +186,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 - **O caminho.** O banco do Hub grava a senha e dá a ela um número que só cresce. O Hub manda a cada sistema só o embaralhado (bcrypt) e o número, pelo canal dos avisos, com nova tentativa. Antes da virada o sistema só guarda, por 15 minutos; depois dela, põe na conta na hora.
 - **O número resolve a ordem.** Envio repetido não muda nada, e um atrasado não passa por cima de um mais novo. O Hub manda sempre a senha que vale na hora do envio.
 - **Por fora não troca.** Um gatilho em `auth.users`, no Hub e no sistema, recusa a troca feita direto no Auth, pela pessoa, pela API de administrador ou pelo painel.
-- **Quem não recebeu percebe.** Em toda consulta o Hub diz o número da senha que vale. O sistema que está atrás para de aceitar a antiga na reserva, encerra as sessões da conta e pede a nova. Vale também para um sistema restaurado de uma cópia.
+- **Quem não recebeu percebe.** Em toda consulta o Hub diz o número da senha que vale. O sistema que está atrás para de aceitar a antiga na reserva, encerra as sessões da conta e pede a nova. Um sistema restaurado de uma cópia também percebe: o vigia dele pergunta ao Hub por quem ninguém confere há mais de 1 hora, até 25 pessoas por volta (umas 50 por minuto). Até chegar a vez de cada uma, a senha da cópia abriria a reserva; o roteiro 6 de `roteiros/equipe.md` diz o que fazer ao restaurar.
 - **A escolha escrita:** um sistema que não recebeu o envio **e** não consegue perguntar ao Hub não tem como saber da troca, e a reserva dele ainda abre com a senha de antes. O Hub mostra isso ao time em `/equipe/senhas`. O contrário (recusar a troca enquanto um sistema estiver fora do ar) deixaria a pessoa presa a uma senha que pode ter vazado.
 - **Conta criada pelo Hub** abre a reserva a partir do momento em que a pessoa escolhe a senha dela. **Conta que mudou de pessoa** não abre com a senha da anterior.
 - **Senha fácil não passa**, onde quer que uma senha seja escolhida: comum, sequência, só números ou o próprio nick, com os disfarces de sempre (`src/lib/senhas-comuns.ts`). Tudo é conferido no próprio servidor. O que isso **não** pega: uma senha forte que vazou em outro site. A proteção do Supabase contra senha vazada só age quando a senha em claro passa pelo Auth, e aqui ele recebe só o embaralhado. **A exceção:** quem ainda não virou para o Hub usa o login de sempre e pode trocar a senha direto no Auth do sistema, como antes; essa troca não passa pela lista.
@@ -216,7 +217,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 | 3.senha.atraso | Corta o caminho, troca, vê a diferença na lista do time, religa e espera | As senhas estavam iguais antes e ficam diferentes no corte |
 | 3.equipe.etapa | O dono só com a senha abre uma rota do time e tenta ligar outro aparelho | Com o código do aparelho dele, a rota abre |
 | 3.senha.provisoria | O time põe uma provisória: a de antes não entra, ela não abre sistema nenhum, a tela avisa, e a nova chega | A pessoa troca e entra |
-| 3.senha.restaurada | Põe o sistema de volta na senha de antes, como uma cópia faria, e abre uma página | As senhas estavam iguais antes e ficaram diferentes |
+| 3.senha.restaurada | Põe o sistema de volta na senha de antes, como uma cópia de 2 horas atrás faria. Ninguém entra nem navega: quem percebe é o vigia | As senhas estavam iguais antes e ficaram diferentes |
 | 3.senha.criada | Conta que o Hub mandou criar: a senha escolhida chega e abre a reserva; a do cadastro, não | A pessoa entra pelo Hub |
 | 3.senha.igual | Tenta usar como nova a senha que já usa no sistema | Outra senha passa |
 | 3.equipe.senha | Dá um papel sem ver o aparelho; e troca a senha de alguém do time só com a senha | Vendo o aparelho, o papel vale; com o código, a troca passa |
@@ -226,7 +227,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 
 **O limite de tentativas do código.** Pelas páginas, cinco erros acabam com a sessão. Direto na API do Auth, quem segura é ele: 15 pedidos por minuto, com até 30 de uma vez, por endereço de rede, sem ajuste. Quem já tem a senha de alguém do time e troca de endereço pode tentar por dias. O gancho que contaria os erros por conta só existe nos planos mais caros do Supabase.
 
-**Nada disto rodou ainda contra o Supabase.** Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
+**Em 26/12/2026, contra o Supabase local, todos passaram menos dois:** 3.senha.restaurada falhou e foi corrigido depois, e 3.equipe.limite saiu parcial. Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
 
 ### Os vigias, e o aviso ao time
 
@@ -267,7 +268,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 | 6.vigia.recusa | Desativa o sistema no Hub por mais de 2 minutos | Religado, o aviso de volta sai |
 | 6.vigia.fora | Tira as três tarefas e chama o vigia de fora, sem memória, a cada 30 segundos | Com todos vivos, ele não vê ninguém parado |
 
-**Nenhum deles rodou ainda contra o Supabase.** O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
+**Nenhum deles mediu nada ainda contra o Supabase:** na única execução, o preparo parou antes. O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
 
 ### Casos da segunda leva
 

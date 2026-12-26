@@ -64,3 +64,22 @@ update public.hub_reserva set ligado = true, motivo = 'manual', desde = now(), e
 ## 5. Ler a auditoria
 
 Uma vez por semana, um dono abre `GET /equipe/auditoria` no Hub e procura **senha provisória** que ninguém pediu: quem a põe pode entrar no lugar do jogador. O jogador também vê isso na tela dele, por 30 dias. No sistema, `GET /local/auditoria` mostra quem retirou, devolveu, definiu senha ou mexeu na reserva.
+
+## 6. Restaurar um sistema de uma cópia
+
+A cópia traz de volta o que havia nela: senhas já trocadas e o acesso de quem foi retirado depois. O vigia acerta sozinho quem já entra pelo Hub, mas leva tempo, e não vê quem só virou depois da cópia.
+
+1. **Com a reserva desligada**, no painel do banco do sistema: `select public.reserva_ligada();` tem de dar falso. A cópia pode ter voltado com ela ligada.
+2. Mande o vigia conferir todo mundo já, mesmo que a cópia seja de minutos atrás:
+
+   ```sql
+   update public.hub_estado set conferido_em = now() - interval '2 hours' where ativo;
+   ```
+
+3. Espere acabar, umas 50 pessoas por minuto. Terminou quando isto dá zero:
+
+   ```sql
+   select count(*) from public.hub_estado e join public.hub_convivencia c using (user_id) where e.ativo and c.estado = 'virou' and e.conferido_em < now() - interval '1 hour';
+   ```
+
+4. **Quem virou depois da cópia** voltou ao login de sempre com a senha antiga. Compare `GET /local/grupo` com a lista que você tinha, e peça a essas pessoas que entrem pelo Hub: a mudança se refaz sozinha. Quem foi retirado **só no sistema**, e não no Hub, precisa ser retirado de novo.

@@ -754,6 +754,9 @@ end $$;
 -- De quem o vigia pergunta ao Hub, além de quem navega: aviso guardado de conta já liberada, e quem virou e foi
 -- retirado pelo Hub. O segundo caso é novo: com o bloqueio no Auth, a pessoa não chega mais à página para que a
 -- própria entrada a devolva; se o aviso da devolução se perder, é esta pergunta que a traz de volta.
+-- E quem virou, está ativo e ninguém confere há mais de 1 hora: é como um sistema que voltou de uma cópia descobre, sem
+-- esperar a pessoa aparecer, que a senha dela mudou no Hub ou que ela foi retirada. Até lá a senha da cópia abriria a
+-- reserva. No máximo 25 por volta, os mais antigos primeiro, para nunca tomar o lugar dos outros casos.
 create function public.pessoas_a_conferir() returns setof uuid
 language sql stable security definer set search_path = public as $$
   select hub_sub from (
@@ -764,6 +767,9 @@ language sql stable security definer set search_path = public as $$
     -- quem está com a senha vencida: a conversa com o Hub é o que a pede de novo
     select e.hub_sub, e.conferido_em from hub_estado e join hub_senha s on s.user_id = e.user_id and s.hub_sub = e.hub_sub
       where e.ativo and (s.versao is distinct from s.esperada or s.hub_atras_desde is not null)
+    union all
+    (select e.hub_sub, e.conferido_em from hub_estado e join hub_convivencia c on c.user_id = e.user_id and c.estado = 'virou'
+      where e.ativo and e.hub_sub is not null and e.conferido_em < now() - interval '1 hour' order by e.conferido_em limit 25)
   ) q group by hub_sub order by min(em) limit 50;
 $$;
 

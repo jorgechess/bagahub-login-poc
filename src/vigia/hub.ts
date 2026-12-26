@@ -148,12 +148,20 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
   }
 
   let entregando = false;
+  /** Pediram outra entrega no meio desta: o aviso novo pode ter nascido depois de a fila ser lida. */
+  let deNovo = false;
   async function entregarAvisos(fim = Infinity): Promise<void> {
-    if (entregando) return;
+    if (entregando) {
+      deNovo = true; // quem está entregando dá mais uma passada; senão o aviso esperaria o vigia
+      return;
+    }
     entregando = true;
     try {
-      // O Hub pode estar parado durante o teste da reserva: a falha de um não derruba o outro nem a volta.
-      await Promise.allSettled(sistemas.map((s) => entregarDoSistema(s, fim)));
+      do {
+        deNovo = false;
+        // O Hub pode estar parado durante o teste da reserva: a falha de um não derruba o outro nem a volta.
+        await Promise.allSettled(sistemas.map((s) => entregarDoSistema(s, fim)));
+      } while (deNovo && Date.now() <= fim);
     } finally {
       entregando = false;
     }

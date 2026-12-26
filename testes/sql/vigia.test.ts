@@ -474,6 +474,29 @@ describe("o que o Hub mede", () => {
   });
 });
 
+describe("quem o vigia confere por conta própria", () => {
+  it("quem virou e ninguém confere há mais de 1 hora, no máximo 25 por volta; os casos urgentes nunca perdem o lugar", async () => {
+    const fila = async () => (await sis.query<{ p: string }>("select p from public.pessoas_a_conferir() p")).rows.map((l) => l.p);
+    const criar = async (idade: string, estado: string | null, ativo = true) => {
+      const [conta, sub] = [await novoUsuario(sis, `${randomUUID()}@exemplo.test`), randomUUID()];
+      if (estado) await sis.query("insert into hub_convivencia (user_id, estado) values ($1, $2)", [conta, estado]);
+      await sis.query(`insert into hub_estado (user_id, hub_sub, ativo, conferido_em, origem) values ($1, $2, $3, now() - interval '${idade}', 'aviso')`, [conta, sub, ativo]);
+      return sub;
+    };
+    await criar("59 minutes", "virou"); // conferida há pouco
+    await criar("2 hours", "liberado"); // não virou: o Hub não manda nela
+    await criar("2 hours", null);
+    expect(await fila()).toEqual([]);
+    const retirada = await criar("1 minute", "virou", false);
+    const velhas = [];
+    for (let i = 0; i < 30; i++) velhas.push(await criar(`${200 - i} hours`, "virou"));
+    const f = await fila();
+    expect(f).toHaveLength(26);
+    expect(f).toContain(retirada);
+    expect(f.slice(0, 25)).toEqual(velhas.slice(0, 25)); // as mais antigas primeiro
+  });
+});
+
 describe("o Hub com uma senha mais velha que a do sistema", () => {
   it("anota desde quando, avisa depois de 2 minutos, pergunta de novo, e limpa quando o Hub alcança", async () => {
     const [conta, sub] = [await novoUsuario(sis, "ana@exemplo.test"), randomUUID()];

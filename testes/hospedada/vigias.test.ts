@@ -12,6 +12,7 @@ import { Navegador } from "../../src/prova/navegador.ts";
 import type { Destino } from "../../src/vigia/aviso.ts";
 import { novaLembranca, olharDeFora, type Vigiado } from "../../src/vigia/fora.ts";
 import { criarFalso } from "../../src/falso/servidor.ts";
+import { criarVigiaDoHub } from "../../src/vigia/hub.ts";
 import { criarHub } from "../../src/web/hub.ts";
 import { criarSistema } from "../../src/web/sistema.ts";
 import { SQL_ADIANTA_A_VOLTA } from "../../src/prova/modo.ts";
@@ -197,6 +198,55 @@ describe("os vigias", { timeout: 40_000 }, () => {
     expect(await um(S.a.db, "select voltas::int from hub_vigia")).toBe(antes + 1);
     H.noAr = true;
     expect((await Promise.all(Array.from({ length: 5 }, () => acordar("hub")))).filter((x) => x.corpo.trabalhou).length).toBe(1);
+  });
+
+  it("o acesso dado no meio de uma entrega vai nela mesma: a conta que já virou não fica bloqueada esperando o vigia", async () => {
+    const email = "ana_teste@contas.interno.test";
+    const id = await um<string>(H.db, "insert into auth.users (email) values ($1) returning id", [email]);
+    await H.db.query("insert into pessoas (id, nick) values ($1, 'ana_teste')", [id]);
+    const conta = await um<string>(S.a.db, "insert into auth.users (email, email_confirmed_at) values ($1, now()) returning id", [email]);
+    await S.a.db.query("insert into hub_convivencia (user_id, estado) values ($1, 'virou')", [conta]);
+    const bloqueada = () => um<boolean>(S.a.db, "select coalesce(banned_until > now(), false) from auth.users where id = $1", [conta]);
+    const v = criarVigiaDoHub(cfgHub);
+    // O time confirma a ligação; enquanto esse aviso é entregue, dá o acesso, e pede a entrega de novo.
+    await H.db.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por) values ($1, 'a', $2, 'confirmada', $1)", [id, conta]);
+    let noMeio: boolean | null = null;
+    S.a.tropeco = async (c) => {
+      if (!c.includes("atencao") && !c.includes("situacao_da_conta")) return null;
+      S.a.tropeco = null;
+      noMeio = await bloqueada(); // o Hub ainda dizia "sem acesso"
+      await conceder(id);
+      await v.entregarAvisos();
+      return null;
+    };
+    await v.entregarAvisos();
+    expect(noMeio).toBe(true);
+    expect(await um(H.db, "select count(*)::int from fila_avisos where entregue_em is null and tipo <> 'senha'")).toBe(0);
+    expect(await bloqueada()).toBe(false);
+  });
+
+  it("o sistema voltou de uma cópia, e ninguém aparece: o vigia descobre sozinho a senha nova e quem foi retirado, antes de a reserva precisar", async () => {
+    const [p, q] = [await pessoa("ana_teste"), await pessoa("bia_teste")];
+    const copia = (await S.a.db.query<{ h: string; v: number }>("select u.encrypted_password h, s.versao v from auth.users u join hub_senha s on s.user_id = u.id where u.id = $1", [p.conta])).rows[0]!;
+    const nova = bcrypt.hashSync("outra-senha-22", 4);
+    await H.db.query("select public.gravar_senha($1, $2, true, null)", [p.id, nova]);
+    await H.db.query("select public.enfileirar_senha($1)", [p.id]);
+    await H.db.query("delete from acessos where pessoa_id = $1", [q.id]);
+    await volta("hub");
+    const naConta = (h: string) => um<boolean>(S.a.db, "select encrypted_password = $2 from auth.users where id = $1", [p.conta, h]);
+    expect(await naConta(nova)).toBe(true);
+    // A cópia, de duas horas atrás: a senha de antes, a retirada desfeita, e nenhum aviso devido no Hub.
+    await S.a.db.exec(`begin; select set_config('hub.trocando_senha','1',true); update auth.users set encrypted_password = '${copia.h}' where id = '${p.conta}'; commit;
+      update hub_senha set versao = ${copia.v}, esperada = ${copia.v} where user_id = '${p.conta}'; update hub_estado set ativo = true, conferido_em = now() - interval '2 hours'`);
+    await H.db.exec("update fila_avisos set entregue_em = entregue_em - interval '2 minutes'");
+    expect(await antigo(q)).toBe(false); // a reserva está desligada; é ela que a cópia abriria
+    for (let i = 0; i < 2; i++) {
+      await tempo(30);
+      await volta("a", "hub");
+    }
+    expect(await naConta(nova)).toBe(true);
+    expect(await um(S.a.db, "select ativo from hub_estado where user_id = $1", [q.conta])).toBe(false);
+    expect(await um(S.a.db, "select banned_until > now() from auth.users where id = $1", [q.conta])).toBe(true);
   });
 
   // ------------------------------------------------------------------- a reserva, com a memória no banco

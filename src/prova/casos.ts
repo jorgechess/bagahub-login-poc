@@ -42,6 +42,27 @@ const PROVEDOR_DISCORD_FALSO = "gitlab";
 export const MSG_H4_INATIVA = "Pessoa sem cadastro ativo";
 
 const c = (id: string, pergunta: CasoPrevisto["pergunta"], nucleo: boolean, titulo: string): CasoPrevisto => ({ id, pergunta, nucleo, titulo });
+/**
+ * Isola os casos de um grupo: o que quebra no meio de um deles sai "erro" só nele, com o motivo, e os seguintes rodam. Nada
+ * vira "passou" por isso. `depois`: devolve o ambiente ao ponto de partida quando um caso quebra.
+ */
+export function comIsolamento(reg: Registrar, depois: () => Promise<void> = async () => undefined) {
+  const feitos = new Set<string>();
+  const anotar: Registrar = (id, r) => {
+    feitos.add(id);
+    reg(id, r);
+  };
+  const isolar = async (ids: string[], rodar: () => Promise<void>): Promise<void> => {
+    try {
+      await rodar();
+    } catch (e) {
+      const motivo = `o caso parou: ${mensagem(e)}`;
+      for (const id of ids) if (!feitos.has(id)) anotar(id, { estado: "erro", motivo });
+      await depois().catch((x: unknown) => console.error(`   não consegui devolver o ambiente depois de ${ids.join(", ")}: ${mensagem(x)}`));
+    }
+  };
+  return { anotar, isolar };
+}
 const veredito = (certo: boolean, evidencia: unknown, motivo?: string, semeado = false): Parcial =>
   certo ? { estado: "passou", evidencia, semeado } : { estado: "falhou", evidencia, motivo, semeado };
 const mensagem = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -1691,7 +1712,8 @@ export const GRUPOS: Grupo[] = [
       c("3.equipe.sistema", 3, false, "No sistema, o time só age com o código do celular; só com a senha, não age nem liga outro aparelho"),
       c("3.equipe.limite", 3, false, "Chutar o código do celular direto na API do Auth esbarra no limite de tentativas dele"),
     ],
-    async rodar(m, reg) {
+    async rodar(m, registrar) {
+      const { anotar: reg, isolar } = comIsolamento(registrar);
       const s = "a" as const;
       const auth = m.sis.a.auth;
       const hubWeb = urlWeb("hub");
@@ -1699,7 +1721,7 @@ export const GRUPOS: Grupo[] = [
       const iguaisEm = (p: PessoaTeste, limiteS: number) => m.esperar(() => m.mesmaSenhaNosDois(p, s), limiteS, 2);
 
       const z = await m.semearPessoa("zelia_teste", { a: "existente" });
-      {
+      await isolar(["3.senha.provisoria"], async () => {
         const deAntes = z.senha;
         const provisoria = segredoAleatorio(18);
         const pos = await m.time("/equipe/senha", { pessoa_id: z.hubId, senha: provisoria });
@@ -1717,11 +1739,10 @@ export const GRUPOS: Grupo[] = [
         const evidencia = { pos: pos.status, login, tokenComAProvisoria: gancho, avisadaNaTela: avisada, trocou, chegouEmS, entrou };
         if (pos.status !== 200 || !trocou) reg("3.senha.provisoria", { estado: "erro", evidencia, motivo: "o preparo falhou: a provisória não foi posta, ou a pessoa não conseguiu trocá-la" });
         else reg("3.senha.provisoria", veredito(login.antiga === 400 && login.provisoria === 200 && gancho === "recusou" && avisada && chegouEmS !== null && entrou, evidencia, "a de antes ainda entrou, a provisória abriu um sistema, a pessoa não foi avisada, ou a nova não chegou"));
-      }
+      });
 
-      {
+      await isolar(["3.senha.restaurada"], async () => {
         const conta = Mundo.uuid(z.conta.a!.id);
-        const { nav } = await m.sessaoNoSistema(z, s);
         // A cópia fica no próprio banco: o embaralhado não passa pela prova.
         m.sql(s, `create table public.prova_copia as select u.encrypted_password as h, x.versao as v from auth.users u join public.hub_senha x on x.user_id = u.id where u.id = ${conta}; revoke all on public.prova_copia from anon, authenticated, service_role`);
         const navHub = new Navegador();
@@ -1729,18 +1750,19 @@ export const GRUPOS: Grupo[] = [
         const trocou = await m.trocarSenhaNoHub(navHub, z, segredoAleatorio(18));
         const antesDaCopia = await iguaisEm(z, 60);
         m.sql(s, `begin; select set_config('hub.trocando_senha', '1', true); update auth.users set encrypted_password = (select h from public.prova_copia) where id = ${conta}; commit`);
-        m.sql(s, `update public.hub_senha set versao = (select v from public.prova_copia), esperada = (select v from public.prova_copia) where user_id = ${conta}; drop table public.prova_copia; update public.hub_estado set conferido_em = now() - interval '61 seconds' where user_id = ${conta}`);
+        m.sql(s, `update public.hub_senha set versao = (select v from public.prova_copia), esperada = (select v from public.prova_copia) where user_id = ${conta}; drop table public.prova_copia; update public.hub_estado set conferido_em = now() - interval '2 hours' where user_id = ${conta}`);
         const voltouAtras = !m.mesmaSenhaNosDois(z, s);
         // O Hub não repete um envio feito há menos de 1 minuto: o teste envelhece o último.
         m.sql("hub", `update public.fila_avisos set entregue_em = entregue_em - interval '2 minutes' where pessoa_id = ${Mundo.uuid(z.hubId)} and tipo = 'senha'`);
-        await nav.ir(`${urlWeb(s)}/api/dados`); // uma página qualquer consulta o Hub
+        // Ninguém entra nem navega: a troca encerrou as sessões dela. Quem tem de perceber é o vigia, sozinho, por ver que
+        // ninguém confere a conta há horas, como fica numa cópia.
         const alcancouEmS = await iguaisEm(z, 90);
-        const evidencia = { trocou, iguaisAntesEmS: antesDaCopia, aCopiaDeixouDiferentes: voltouAtras, alcancouEmS };
+        const evidencia = { trocou, iguaisAntesEmS: antesDaCopia, aCopiaDeixouDiferentes: voltouAtras, idadeDaCopia: "2 horas (posta pelo teste)", alcancouEmS };
         if (!trocou || antesDaCopia === null || !voltouAtras) reg("3.senha.restaurada", { estado: "erro", evidencia, motivo: "o preparo falhou: a cópia não deixou o sistema com a senha de antes" });
         else reg("3.senha.restaurada", veredito(alcancouEmS !== null, evidencia, "o sistema restaurado continuou com a senha de antes"));
-      }
+      });
 
-      {
+      await isolar(["3.senha.criada"], async () => {
         const y = await m.semearPessoa("yuri_teste", { a: "a_criar" });
         const nasceu = await m.esperar(() => m.sql("hub", `select estado from public.contas_ligadas where pessoa_id = ${Mundo.uuid(y.hubId)}`)[0]?.[0] === "confirmada", 20);
         const id = m.sql(s, `select id from auth.users where email = ${Mundo.lit(y.email)}`)[0]?.[0];
@@ -1764,9 +1786,9 @@ export const GRUPOS: Grupo[] = [
           if (!trocou || !entrou) reg("3.senha.criada", { estado: "erro", evidencia, motivo: "o preparo falhou: a senha não foi trocada, ou a pessoa não entrou pelo Hub" });
           else reg("3.senha.criada", veredito(chegouEmS !== null && reserva.nova === 200 && reserva.doCadastro === 400, evidencia, "a senha não chegou à conta criada, ou a reserva não abriu só com ela"));
         }
-      }
+      });
 
-      {
+      await isolar(["3.senha.igual"], async () => {
         const u = await m.semearPessoa("ursula_teste", { a: "existente" }, { naoVirou: true });
         const nav = new Navegador();
         await m.entrarNoHub(nav, u.nick, u.senha);
@@ -1775,10 +1797,10 @@ export const GRUPOS: Grupo[] = [
         const evidencia = { status: recusa.status, motivo: motivoDaPagina(recusa.texto), controleOutraSenha: outra };
         if (!outra) reg("3.senha.igual", { estado: "erro", evidencia, motivo: "o controle falhou: nem uma senha diferente passou" });
         else reg("3.senha.igual", veredito(recusa.status === 400 && recusa.texto.includes("já usa no sistema A"), evidencia, "o Hub aceitou como nova a senha que a pessoa já usa no sistema"));
-      }
+      });
 
       // Alguém entra no time, troca a senha, perde o celular e volta.
-      {
+      await isolar(["3.equipe.senha", "3.equipe.celular"], async () => {
         const q = await m.semearPessoa("quico_teste", {});
         const nav = new Navegador();
         await m.entrarNoHub(nav, q.nick, q.senha);
@@ -1810,9 +1832,9 @@ export const GRUPOS: Grupo[] = [
         const evCelular = { tirou: tirou.corpo.tirada ?? tirou.status, aparelhosQueSobraram: sobraram, sessaoDeAntes: antigaSessao, ligouONovo: novo.chave !== null && novo.status === 200, novoSemAutorizar: semAutorizar, devolveu, depoisDeDevolver: await rota(depois) };
         if (deu !== 200 || !evCelular.ligouONovo) reg("3.equipe.celular", { estado: "erro", evidencia: evCelular, motivo: "o preparo falhou: a pessoa não estava no time, ou não conseguiu ligar o aparelho novo" });
         else reg("3.equipe.celular", veredito(tirou.corpo.tirada === true && sobraram === 0 && antigaSessao === 403 && semAutorizar === 403 && devolveu === 200 && evCelular.depoisDeDevolver === 200, evCelular, "o aparelho perdido não saiu da conta, ou alguém agiu como time sem um dono autorizar o novo"));
-      }
+      });
 
-      {
+      await isolar(["3.equipe.sistema"], async () => {
         const nav = new Navegador();
         await m.entrarComoTimeDoSistema(nav, s);
         const rota = async () => (await nav.ir(`${urlWeb(s)}/local/time`)).status;
@@ -1823,10 +1845,10 @@ export const GRUPOS: Grupo[] = [
         const evidencia = { soComASenha: soSenha, outroAparelhoSoComASenha: outro.chave === null ? outro.status : "o sistema deu a chave", comOCodigo: comCodigo };
         if (comCodigo !== 200) reg("3.equipe.sistema", { estado: "erro", evidencia, motivo: "o controle falhou: com o código, a mesma pessoa também não agiu" });
         else reg("3.equipe.sistema", veredito(soSenha === 401 && outro.chave === null, evidencia, "o time do sistema agiu só com a senha, ou ligou outro aparelho sem o primeiro"));
-      }
+      });
 
       // Por último: o limite é por endereço de rede, e os outros casos saem do mesmo.
-      {
+      await isolar(["3.equipe.limite"], async () => {
         const x = await cadastrar(m, "xico_teste");
         const fatorDe = async () => {
           const l = await m.hub.auth.senha(x.email, x.senha);
@@ -1863,7 +1885,7 @@ export const GRUPOS: Grupo[] = [
         else if (estranhas.length > 0) reg("3.equipe.limite", { estado: "falhou", evidencia, motivo: "um código errado foi aceito" });
         else if (primeiroLimite !== null) reg("3.equipe.limite", { estado: "passou", evidencia });
         else reg("3.equipe.limite", { estado: "parcial", evidencia, motivo: "nenhum código errado entrou, mas o Auth local não limitou 40 tentativas seguidas; o limite do hospedado (15 por minuto, por endereço) precisa ser medido lá" });
-      }
+      });
     },
   },
 
@@ -2219,16 +2241,30 @@ export const GRUPOS: Grupo[] = [
       c("6.vigia.recusa", 6, false, "O Hub está no ar e recusa o sistema: a reserva não liga sozinha, e o time ouve a causa certa"),
       c("6.vigia.fora", 6, false, "Os três de dentro param juntos: o de fora avisa, uma vez, e manda um recado por dia"),
     ],
-    async rodar(m, reg) {
-      await m.renovarSessoesDoTime();
+    async rodar(m, registrar) {
       const papeis = ["hub", "a", "b"] as const;
+      // Um caso que quebrou no meio pode ter deixado um vigia sem tarefa ou um caminho cortado.
+      const { anotar: reg, isolar } = comIsolamento(registrar, async () => {
+        await m.cortarAvisos("a", false);
+        for (const x of papeis) m.agendarVigia(x);
+        await m.esperar(() => papeis.every((x) => m.idadeDoVigia(x) < 40), 120, 5);
+      });
+      await m.renovarSessoesDoTime();
       const s = "a" as const;
       const disseram = async (frase: RegExp, desde: number) => (await m.avisosDoTime()).filter((x) => Date.parse(x.em) >= desde && frase.test(x.texto)).length;
       const ouvir = (frase: RegExp, desde: number, limiteS: number) => m.esperar(async () => (await disseram(frase, desde)) > 0, limiteS, 5);
-      const p = await m.semearPessoa("wilma_teste", { a: "existente" });
-      const sessao = await m.sessaoNoSistema(p, s);
-      const navHub = new Navegador();
-      await m.entrarNoHub(navHub, p.nick, p.senha);
+      // Só dois casos usam uma pessoa. Se o preparo dela falhar, param esses dois, com o motivo.
+      const preparo = await (async () => {
+        const p = await m.semearPessoa("wilma_teste", { a: "existente" });
+        const sessao = await m.sessaoNoSistema(p, s);
+        const navHub = new Navegador();
+        await m.entrarNoHub(navHub, p.nick, p.senha);
+        return { p, sessao, navHub };
+      })().catch((e: unknown) => `o preparo da pessoa falhou: ${mensagem(e)}`);
+      const comPessoa = () => {
+        if (typeof preparo === "string") throw new Error(preparo);
+        return preparo;
+      };
 
       for (const x of papeis) await m.pararRelogios(x, true);
       try {
@@ -2245,7 +2281,7 @@ export const GRUPOS: Grupo[] = [
         else reg("6.vigia.agenda", veredito(andouEmS !== null, evAgenda, "a tarefa agendada não acordou os três vigias"));
         if (andouEmS === null) throw new Error("sem a tarefa agendada, os outros casos dos vigias não medem nada");
 
-        {
+        await isolar(["6.vigia.dupla"], async () => {
           const rodadas: number[] = [];
           let todasResponderam = true;
           for (let i = 0; i < 4; i++) {
@@ -2257,9 +2293,9 @@ export const GRUPOS: Grupo[] = [
           const evidencia = { quantasTrabalharamPorRodada: rodadas, todasResponderam };
           if (!todasResponderam || !rodadas.includes(1)) reg("6.vigia.dupla", { estado: "erro", evidencia, motivo: "alguma execução não respondeu, ou nenhuma rodada pegou a vez: o caso não mediu nada" });
           else reg("6.vigia.dupla", veredito(rodadas.every((n) => n <= 1), evidencia, "duas execuções trabalharam ao mesmo tempo"));
-        }
+        });
 
-        {
+        await isolar(["6.vigia.sistema"], async () => {
           const t0 = Date.now();
           m.desagendarVigia(s);
           const avisouEmS = await ouvir(/PROBLEMA: O vigia do sistema A/, t0, 200);
@@ -2271,14 +2307,18 @@ export const GRUPOS: Grupo[] = [
           const falouDoB = await disseram(/O vigia do sistema B/, t0); // controle: o que não parou
           const evidencia = { avisouEmS, vezes, voltouEmS, avisosSobreOQueNaoParou: falouDoB };
           reg("6.vigia.sistema", veredito(avisouEmS !== null && avisouEmS <= 185 && vezes === 1 && voltouEmS !== null && falouDoB === 0, evidencia, "o aviso não veio em 3 minutos, se repetiu, não avisou a volta, ou falou de um vigia que não parou"));
-        }
+        });
 
-        {
+        await isolar(["6.vigia.hub"], async () => {
+          const { p, sessao } = comPessoa();
           const lia = await m.paginaEntrega(sessao.nav, s);
           const t0 = Date.now();
           m.desagendarVigia("hub");
           await m.cortarAvisos(s, true);
           await m.retirar(p, s); // a primeira entrega falha
+          // Só religa depois de a tentativa ter falhado mesmo: a entrega corre solta, e religar antes a deixaria passar.
+          const tentou = await m.esperar(() => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null and tentativas > 0`)[0]![0]) > 0, 20, 1);
+          if (tentou === null) throw new Error("a primeira entrega da retirada não chegou a falhar em 20 s");
           await m.cortarAvisos(s, false);
           const pendentes = () => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null`)[0]![0]);
           const paginaCaiuEmS = await m.esperar(async () => !(await m.paginaEntrega(sessao.nav, s)), 90, 5);
@@ -2291,9 +2331,9 @@ export const GRUPOS: Grupo[] = [
           else reg("6.vigia.hub", veredito(paginaCaiuEmS !== null && avisouEmS !== null && avisouEmS <= 185 && semOVigia > 0 && entregouEmS !== null, evidencia, "a consulta não cobriu a retirada, o aviso ao time não veio, ou o vigia não reenviou ao voltar"));
           await m.conceder(p, s);
           await m.esperar(() => m.estadoNoSistema(s, p.conta.a!.id)?.ativo === true, 60);
-        }
+        });
 
-        {
+        await isolar(["6.vigia.protecao"], async () => {
           const t0 = Date.now();
           let avisouEmS: number | null = null;
           m.mudarGatilhos(s, false);
@@ -2305,9 +2345,10 @@ export const GRUPOS: Grupo[] = [
             m.adiantarAVolta(s);
           }
           reg("6.vigia.protecao", veredito(avisouEmS !== null, { avisouEmS }, "a proteção caiu e o time não foi avisado em 3 minutos"));
-        }
+        });
 
-        {
+        await isolar(["6.vigia.senha"], async () => {
+          const { p, navHub } = comPessoa();
           const nova = segredoAleatorio(18);
           const t0 = Date.now();
           await m.cortarAvisos(s, true);
@@ -2317,7 +2358,7 @@ export const GRUPOS: Grupo[] = [
             trocou = await m.trocarSenhaNoHub(navHub, p, nova);
             // Não espera os 5 minutos: envelhece o envio.
             m.sql("hub", `update public.senhas set em = now() - interval '6 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)}; update public.fila_avisos set criado_em = now() - interval '6 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)} and tipo = 'senha' and entregue_em is null`);
-            avisouEmS = await ouvir(/PROBLEMA: A senha nova de 1 pessoa não chega ao sistema A/, t0, 90);
+            avisouEmS = await ouvir(/PROBLEMA: A senha nova de \d+ pessoas? não cheg(a|am) ao sistema A/, t0, 90);
           } finally {
             await m.cortarAvisos(s, false);
           }
@@ -2327,9 +2368,9 @@ export const GRUPOS: Grupo[] = [
           const evidencia = { trocou, adiantouORelogio: "5 minutos", avisouEmS, chegouQuandoOCaminhoVoltouEmS: chegouEmS, dadosNaMensagem: vazou };
           if (!trocou) reg("6.vigia.senha", { estado: "erro", evidencia, motivo: "o preparo falhou: a página do Hub não trocou a senha" });
           else reg("6.vigia.senha", veredito(avisouEmS !== null && chegouEmS !== null && vazou === 0, evidencia, "o time não foi avisado, a senha não chegou depois, ou a mensagem levou dado de alguém"));
-        }
+        });
 
-        {
+        await isolar(["6.vigia.recusa"], async () => {
           const t0 = Date.now();
           let avisouEmS: number | null = null;
           let resposta: { status: number; corpo: string } | null = null;
@@ -2349,9 +2390,9 @@ export const GRUPOS: Grupo[] = [
           const voltouEmS = await ouvir(/VOLTOU AO NORMAL[^\n]*recusa o sistema A/, t0, 330);
           const evidencia = { respostaDoHub: resposta, avisouEmS, reservaLigou: ligou, avisosDeQueda: erradas, voltouEmS };
           reg("6.vigia.recusa", veredito(avisouEmS !== null && !ligou && erradas === 0 && voltouEmS !== null, evidencia, "a recusa foi tratada como queda, ou o time não ouviu a causa certa"));
-        }
+        });
 
-        {
+        await isolar(["6.vigia.fora"], async () => {
           const nomes = { hub: "do Hub", a: "do sistema A", b: "do sistema B" } as const;
           const vigiados = papeis.map((x) => ({ nome: nomes[x], api: urlApi(x), anon: m.amb.chaves[x].anon, chave: m.sql(x, "select public.vigia_nova_chave()")[0]![0]! }));
           const destino = { tipo: "json", url: `http://127.0.0.1:${PORTAS.falso}/avisos` } as const;
@@ -2363,13 +2404,15 @@ export const GRUPOS: Grupo[] = [
           while (avisouEmS === null && (Date.now() - t0) / 1000 <= 200) {
             await dormir(30);
             await olhar();
-            if ((await disseram(/vigia de fora[\s\S]*O vigia do Hub está há[\s\S]*O vigia do sistema A está há/, t0)) > 0) avisouEmS = Math.round((Date.now() - t0) / 1000);
+            // Os três não param no mesmo segundo, então os avisos podem sair em mensagens diferentes: vale o que ELE disse, junto.
+            const disse = (await m.avisosDoTime()).filter((x) => x.quem === "vigia de fora" && Date.parse(x.em) >= t0).map((x) => x.texto).join("\n");
+            if (papeis.every((x) => disse.includes(`O vigia ${nomes[x]} está há`))) avisouEmS = Math.round((Date.now() - t0) / 1000);
           }
           const repetiu = (await olhar()).mandados;
           const evidencia = { comTodosVivos, avisouEmS, repetiuNaSeguinte: repetiu, recados: (await m.avisosDoTime()).filter((x) => x.texto.includes("TUDO CERTO")).length };
           if (comTodosVivos.parados.length > 0) reg("6.vigia.fora", { estado: "erro", evidencia, motivo: "o controle falhou: com todos trabalhando, o de fora viu algum parado" });
           else reg("6.vigia.fora", veredito(avisouEmS !== null && repetiu === 0 && evidencia.recados === 1, evidencia, "o vigia de fora não avisou, repetiu o aviso, ou não mandou um recado só"));
-        }
+        });
       } finally {
         for (const x of papeis) {
           m.desagendarVigia(x);
