@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { GRUPOS, MSG_H4_INATIVA, comIsolamento, gruposDoModo, julgarBarreira, lerSequencia, semear, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
-import { codigoTotp, linksNoCorpo, prontaNoSistema } from "../../src/prova/mundo.ts";
+import { causaDaAgenda, conferirAgenda } from "../../src/prova/conferir-agenda.ts";
+import { codigoTotp, erroDoPsql, linksNoCorpo, prontaNoSistema } from "../../src/prova/mundo.ts";
 import { ehEmbaralhado, ehUuid, embaralhar, embaralharCom, problemaDaSenha, segredoAleatorio, senhaConfere, temperoDe } from "../../src/lib/regras.ts";
 import { exigirHttps } from "../../src/lib/formatos.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
@@ -269,6 +270,52 @@ describe("os casos da senha e da segunda etapa que só o Auth prova", () => {
   it("todo caso previsto está explicado no README", () => {
     const readme = ler("README.md");
     for (const p of previstos.filter((x) => /^(3\.(senha|equipe|convive)|6\.vigia)\./.test(x.id))) expect(readme.includes(`| ${p.id} |`), p.id).toBe(true);
+  });
+});
+
+describe("a conferência da tarefa agendada, antes da prova longa", () => {
+  type Falso = Parameters<typeof conferirAgenda>[0];
+  /** Um mundo de mentira: o que cada banco responde a cada consulta. */
+  const mundo = (respostas: Partial<Record<string, [pedidos: string[][], execucoes: string[][]]>>, falhaAoAgendar = "") => {
+    const tirados: string[] = [];
+    const m: Falso = {
+      sql: (p, q) => (respostas[p] ?? [[["200", "1"]], [["succeeded", "", "1"]]])[q.includes("net._http_response") ? 0 : 1],
+      agendarVigia: (p) => {
+        if (p === falhaAoAgendar) throw new Error("o banco (a) recusou: ERROR:  extension não existe");
+      },
+      desagendarVigia: (p) => (tirados.push(p), []),
+      esperar: async (c) => ((await c()) ? 1 : null),
+    };
+    return { m, tirados };
+  };
+  it("os três acordaram: segue; e a tarefa sai, para não se misturar com os casos", async () => {
+    const { m, tirados } = mundo({});
+    expect(await conferirAgenda(m)).toMatchObject({ ok: true, acordouEmS: 1 });
+    expect(tirados).toEqual(["hub", "a", "b"]);
+  });
+  it("não acordou: diz em que ponto o caminho quebrou, em cada banco", async () => {
+    for (const [resposta, causa] of [
+      [[[["401", "4"]], []], /a: o pedido saiu, e a resposta foi 401 × 4/],
+      [[[["Couldn't resolve host name", "3"]], []], /a: o pedido saiu.*resolve host/],
+      [[[], [["succeeded", "1 row", "4"]]], /a: a tarefa rodou, e o pedido ficou sem resposta/],
+      [[[], [["failed", "permission denied", "4"]]], /a: a tarefa não terminou: failed permission denied/],
+      [[[], []], /a: o agendador não rodou a tarefa/],
+    ] as [[string[][], string[][]], RegExp][]) {
+      const a = await conferirAgenda(mundo({ a: resposta }).m);
+      expect(a.ok).toBe(false);
+      expect(causaDaAgenda(a)).toMatch(causa);
+      expect(causaDaAgenda(a)).not.toMatch(/hub:|b:/); // os outros dois estão certos
+    }
+    const semAgendar = await conferirAgenda(mundo({}, "a").m);
+    expect(semAgendar.ok).toBe(false);
+    expect(causaDaAgenda(semAgendar)).toMatch(/a: não consegui agendar .*extension não existe/);
+  });
+  it("o erro do psql vai ao registro sem o comando, sem o endereço do banco e sem o segredo", () => {
+    const db = "postgres" + "ql://postgres:senha-do-banco@127.0.0.1:1/x";
+    const e = erroDoPsql(`psql: error: connection to ${db} failed\nERROR:  valor segredo-xyz repetido\nLINE 1: select vault.create_secret('segredo-xyz')\n        ^`, ["segredo-xyz"]);
+    expect(e).toContain("ERROR:");
+    expect(e).not.toMatch(/senha-do-banco|segredo-xyz|create_secret/);
+    expect(erroDoPsql("")).toBe("sem mensagem");
   });
 });
 

@@ -14,6 +14,7 @@
     "preparar": "tsx src/prova/preparar.ts",
     "web": "tsx src/web/servidor.ts",
     "falso": "tsx src/falso/servidor.ts",
+    "agenda": "tsx src/prova/conferir-agenda.ts",
     "prova": "tsx src/prova/rodar.ts",
     "busca": "tsx src/prova/busca-segredos.ts",
     "limpar-registros": "tsx src/prova/limpar-registros.ts"

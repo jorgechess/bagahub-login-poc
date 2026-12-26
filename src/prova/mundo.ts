@@ -56,7 +56,14 @@ export class Mundo {
 
   /** Consulta o Postgres local com psql. É a evidência "no banco" dos casos que mexem com conta. */
   sql(papel: Papel, consulta: string): string[][] {
-    const saida = execFileSync("psql", [this.amb.chaves[papel].db, "-X", "-At", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", consulta], { encoding: "utf8" });
+    let saida: string;
+    try {
+      saida = execFileSync("psql", [this.amb.chaves[papel].db, "-X", "-At", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", consulta], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      // A mensagem original traz o comando inteiro, com o endereço do banco e o que ia na consulta: ela iria para o registro.
+      const stderr = String((e as { stderr?: unknown }).stderr ?? "");
+      throw Object.assign(new Error(`o banco (${papel}) recusou: ${erroDoPsql(stderr, [this.seg.vigia])}`), { stderr });
+    }
     return saida.split(/\r?\n/).filter((l) => l !== "").map((l) => l.split("\t"));
   }
   static uuid(v: string): string {
@@ -758,7 +765,7 @@ export class Mundo {
   /** Agenda o vigia com o MESMO arquivo que se usa no ar. O endereço é o servidor da prova, visto de dentro do contêiner. */
   agendarVigia(papel: Papel): void {
     if (!this.cofrePronto.has(papel)) {
-      this.sql(papel, `create extension if not exists supabase_vault; select vault.create_secret(${Mundo.lit(`http://${HOST_INTERNO}:${PORTAS[papel].web}/vigia`)}, 'vigia_url'); select vault.create_secret(${Mundo.lit(this.seg.vigia)}, 'vigia_segredo')`);
+      this.sql(papel, `create extension if not exists supabase_vault; select vault.create_secret(${Mundo.lit(`http://${HOST_INTERNO}:${PORTAS[papel].web}/vigia`)}, 'vigia_url') where not exists (select 1 from vault.secrets where name = 'vigia_url'); select vault.create_secret(${Mundo.lit(this.seg.vigia)}, 'vigia_segredo') where not exists (select 1 from vault.secrets where name = 'vigia_segredo')`);
       this.cofrePronto.add(papel);
     }
     this.sql(papel, readFileSync(join(RAIZ, "agendar", "vigia.sql"), "utf8"));
@@ -786,6 +793,14 @@ export class Mundo {
     const voltou = await this.esperar(async () => (await this.hub.auth.saude().catch(() => ({ ok: false }))).ok, 120, 3);
     if (voltou === null) throw new Error("o Hub não voltou em 120 s");
   }
+}
+
+/** Só o que o Postgres disse que está errado. A linha "LINE 1:" repete um pedaço da consulta, e fica de fora. */
+export function erroDoPsql(stderr: string, segredos: string[] = []): string {
+  const linhas = stderr.split(/\r?\n/).filter((l) => /\b(ERROR|FATAL|PANIC):|could not|connection/i.test(l) && !/^LINE \d+:/.test(l));
+  let saida = linhas.join(" ").replace(/postgres(ql)?:\/\/\S+/g, "[removido]").slice(0, 400);
+  for (const s of segredos) saida = saida.split(s).join("[removido]");
+  return saida || "sem mensagem";
 }
 
 /**

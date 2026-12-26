@@ -88,7 +88,8 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 - **Provisório**: o caminho funcionou, mas algum caso de segurança não rodou ou deu erro, ou o caso rodou com a ligação entre as contas semeada direto no banco. Caso de segurança que rodou e saiu parcial torna a pergunta **parcial**, não provisória.
 - Uma pergunta pode sair **"parcial e provisório"**: os dois aparecem juntos.
 - **"Não roda neste modo"**: a pergunta não faz parte do modo escolhido. Não é resposta nenhuma.
-- A execução fica vermelha se alguma pergunta ficar em "não" ou "não respondido", ou se a checagem curta parar o trabalho.
+- A execução fica vermelha se alguma pergunta ficar em "não" ou "não respondido", se **qualquer caso**, de núcleo ou não, falhar, der erro ou não rodar, ou se a checagem curta parar o trabalho. Só o parcial não derruba.
+- Antes da prova longa, `npm run agenda` confere em até 2 minutos se a tarefa agendada acorda os vigias. Se não acorda, o registro mostra onde o caminho quebrou, e a prova segue sem o grupo dos vigias: ele sai "erro", com a causa, e o resto é medido.
 
 ## O que cada pergunta prova
 
@@ -105,6 +106,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 **Últimas execuções** (Auth v2.200.0):
 
 - `com-gatilho`, 26/12/2026, commit `7fe3cba`, com a convivência, a senha nova e a segunda etapa: 71 casos, 58 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), 1 que **falhou** e 8 com **erro**. Falhou o 3.senha.restaurada: um sistema que voltou de uma cópia não percebia sozinho a senha nova. Deram erro os oito 6.vigia: o preparo do teste entrou com uma pessoa antes de o sistema saber do acesso dela. Os dois foram corrigidos depois, e **a correção ainda não rodou contra o Supabase**.
+- `sem-gatilho` (51932855722), 26/12/2026, mesmo commit `7fe3cba`: 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou nem deu erro.
 - `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
 - `sem-gatilho` (51806694408): 25 casos, 23 aprovados, 1 parcial (3f) e 1 que **falhou**, o 3.tras.faxina. A identidade errada saiu e ninguém errado leu, mas a sessão da dona foi encerrada junto: quem tirou a identidade foi um aviso do Hub, e esse caminho encerrava as sessões sem olhar se a identidade certa continuava na conta. Corrigido depois.
 - `sem-gatilho`, repetida depois da correção (51809693082): 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou. O 3.tras.faxina passou. Nela quem tirou a identidade errada foi a faxina; o caminho do aviso, que é o que foi corrigido, não foi exercido e segue testado só em memória.

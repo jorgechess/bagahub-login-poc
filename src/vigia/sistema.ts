@@ -300,7 +300,13 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
   async function conferirQuemEstaFora(fim: number): Promise<void> {
     const r = await banco.rpc<string[]>("pessoas_a_conferir", {});
     if (!r.ok || !Array.isArray(r.corpo)) return;
-    for (const sub of r.corpo) if (Date.now() > fim || !(await sincronizar(sub, "consulta")).hubRespondeu) return;
+    for (const sub of r.corpo) {
+      if (Date.now() > fim) return;
+      const s = await sincronizar(sub, "consulta");
+      if (!s.hubRespondeu) return;
+      // Resposta que não renova a conferência (mais velha que a daqui, conflito, erro): dá a vez aos outros.
+      if (s.resultado !== "gravado") await banco.rpc("marcar_perguntada", { p_sub: sub });
+    }
   }
 
   /**

@@ -26,6 +26,8 @@ create table public.hub_convivencia (
   espera       text check (espera in ('senha','conferencia')),
   -- Quando deixou de estar virada. Sessão nascida antes disso não vale mais.
   saiu_em      timestamptz,
+  -- A última vez que o vigia perguntou ao Hub por ela e a resposta não serviu para renovar a conferência.
+  perguntada_em timestamptz,
   mudou_em     timestamptz not null default now()
 );
 
@@ -757,6 +759,8 @@ end $$;
 -- E quem virou, está ativo e ninguém confere há mais de 1 hora: é como um sistema que voltou de uma cópia descobre, sem
 -- esperar a pessoa aparecer, que a senha dela mudou no Hub ou que ela foi retirada. Até lá a senha da cópia abriria a
 -- reserva. No máximo 25 por volta, os mais antigos primeiro, para nunca tomar o lugar dos outros casos.
+-- Se o Hub também voltou de uma cópia, a resposta dele pode ser mais velha que a daqui ("antigo"): ela não renova a
+-- conferência, porque não confirma ninguém. A pessoa sai da fila por 1 hora (perguntada_em), e dá a vez à seguinte.
 create function public.pessoas_a_conferir() returns setof uuid
 language sql stable security definer set search_path = public as $$
   select hub_sub from (
@@ -769,8 +773,15 @@ language sql stable security definer set search_path = public as $$
       where e.ativo and (s.versao is distinct from s.esperada or s.hub_atras_desde is not null)
     union all
     (select e.hub_sub, e.conferido_em from hub_estado e join hub_convivencia c on c.user_id = e.user_id and c.estado = 'virou'
-      where e.ativo and e.hub_sub is not null and e.conferido_em < now() - interval '1 hour' order by e.conferido_em limit 25)
+      where e.ativo and e.hub_sub is not null and e.conferido_em < now() - interval '1 hour'
+        and coalesce(c.perguntada_em, '-infinity') < now() - interval '1 hour' order by e.conferido_em limit 25)
   ) q group by hub_sub order by min(em) limit 50;
+$$;
+
+-- O Hub respondeu sobre ela, e nada foi gravado. Não mexe na conferência: a trava continua fechando no prazo.
+create function public.marcar_perguntada(p_sub uuid) returns void
+language sql security definer set search_path = public as $$
+  update hub_convivencia set perguntada_em = now() where user_id in (select user_id from hub_estado where hub_sub = p_sub);
 $$;
 
 -- A conta que o sistema tem para uma pessoa do Hub, para dizer ao time em que situação ela está quando o Hub a
@@ -1246,7 +1257,7 @@ revoke execute on function public.situacao_da_conta(uuid), public.marcar_no_auth
   public.identidade_social(uuid), public.retirada_de_novo(uuid), public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid),
   public.senha_nao_vale(uuid), public.definir_senha(uuid, text), public.receber_senha_do_hub(uuid, text, bigint),
   public.senha_anunciada(uuid, uuid, bigint, uuid), public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub(),
-  public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
+  public.marcar_perguntada(uuid), public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
   public.autorizar_time_pelo_painel(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int)
   from public, anon, authenticated;
 revoke execute on function public.autorizar_time_pelo_painel(uuid, uuid) from service_role;
@@ -1258,5 +1269,5 @@ grant execute on function public.situacao_da_conta(uuid), public.conferir_bloque
   public.tirar_do_grupo(uuid, text), public.pessoas_no_grupo(), public.pessoas_a_conferir(),
   public.conferir_desligamento(interval), public.conta_da_pessoa(uuid), public.definir_senha(uuid, text),
   public.receber_senha_do_hub(uuid, text, bigint), public.senha_anunciada(uuid, uuid, bigint, uuid),
-  public.tirar_entrada_social(uuid, text), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid),
+  public.tirar_entrada_social(uuid, text), public.marcar_perguntada(uuid), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid),
   public.tirar_aparelho(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int) to service_role;

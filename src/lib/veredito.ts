@@ -104,7 +104,11 @@ export function vereditoTempo(
   return piorApi <= prazoS ? "sim" : "parcial";
 }
 
-/** Código de saída do processo: zero só se nenhuma pergunta ficou em "nao" nem "nao_respondido". */
-export function codigoDeSaida(r: Record<string, Veredito>): number {
+/**
+ * Código de saída do processo: zero só se nenhuma pergunta ficou em "nao" nem "nao_respondido", e nenhum caso, de núcleo ou
+ * não, falhou, deu erro ou deixou de rodar. Parcial não derruba: já respondeu, e o resumo diz o que faltou.
+ */
+export function codigoDeSaida(r: Record<string, Veredito>, casos: ResultadoCaso[]): number {
+  if (casos.some((c) => c.estado !== "passou" && c.estado !== "parcial")) return 1;
   return Object.values(r).some((v) => v === "nao" || v === "nao_respondido") ? 1 : 0;
 }

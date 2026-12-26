@@ -155,8 +155,13 @@ jobs:
           done
           curl -fsS "http://127.0.0.1:3200/saude"
 
-      # Único passo que decide o resultado. Termina com erro se alguma pergunta ficou em "não" ou
-      # "não respondido".
+      # Até 2 minutos. Se a tarefa agendada não acordar os vigias, o registro mostra onde o caminho quebrou, e a prova segue
+      # sem o grupo deles (que sai "erro" e deixa a execução vermelha): assim a rodada ainda mede todo o resto.
+      - name: Conferir a tarefa agendada dos vigias
+        run: npm run agenda
+
+      # Único passo que decide o resultado. Termina com erro se alguma pergunta ficou em "não" ou "não respondido", ou se
+      # algum caso falhou, deu erro ou não rodou. Parcial não derruba.
       - name: Rodar a prova
         run: npm run prova
 

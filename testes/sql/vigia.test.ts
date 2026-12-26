@@ -2,10 +2,13 @@
 // PGlite tem uma conexão só: a corrida de verdade entre duas transações não é provada aqui. O que se prova é que a ordem
 // em que as chamadas de duas voltas se misturam não muda o resultado.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { SOBE_UM_BANCO, bancoComConvivencia, bancoDoHub, bancoSemMigracao, como, migracao, migracaoDaConvivencia, migracaoDoVigia, novoUsuario, passar } from "./apoio.ts";
 import { hashDaChave } from "../../src/lib/regras.ts";
+import { RAIZ } from "../../src/config.ts";
 
 type Obj = Record<string, unknown>;
 let sis: PGlite;
@@ -474,6 +477,24 @@ describe("o que o Hub mede", () => {
   });
 });
 
+describe("o roteiro de restaurar um sistema", () => {
+  it("a consulta do Hub lista quem está retirado de qualquer jeito, e só eles", async () => {
+    const blocos = [...readFileSync(join(RAIZ, "roteiros", "equipe.md"), "utf8").replace(/\r\n/g, "\n").matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    const sql = blocos.find((b) => b.includes("contas_ligadas"))!.replace("<letra>", "a");
+    for (const b of blocos.filter((x) => x.includes("hub_estado"))) await sis.exec(b); // e as do sistema também rodam
+    for (const s of ["a", "b"]) await hub.query("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $1, gen_random_uuid(), 'x')", [s]);
+    for (const [nick, estado, ativo, acesso] of [["ativa_teste", "confirmada", true, "a"], ["sem_acesso", "confirmada", true, null], ["acesso_so_no_b", "confirmada", true, "b"], ["inativa_teste", "confirmada", false, "a"], ["recusada_teste", "recusada", true, "a"]] as const) {
+      const p = await novoUsuario(hub, `${nick}@contas.interno.test`);
+      await hub.query("insert into pessoas (id, nick, ativo) values ($1, $2, $3)", [p, nick, ativo]);
+      await hub.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por) values ($1, 'a', $2, $3, $1)", [p, randomUUID(), estado]);
+      if (acesso) await hub.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1, $2, 'jogador', $1)", [p, acesso]);
+    }
+    const r = await hub.query<{ nick: string; conta_ref: string }>(sql);
+    expect(r.rows.map((l) => l.nick).sort()).toEqual(["acesso_so_no_b", "inativa_teste", "recusada_teste", "sem_acesso"]);
+    expect(r.rows.every((l) => l.conta_ref)).toBe(true);
+  });
+});
+
 describe("quem o vigia confere por conta própria", () => {
   it("quem virou e ninguém confere há mais de 1 hora, no máximo 25 por volta; os casos urgentes nunca perdem o lugar", async () => {
     const fila = async () => (await sis.query<{ p: string }>("select p from public.pessoas_a_conferir() p")).rows.map((l) => l.p);
@@ -494,6 +515,12 @@ describe("quem o vigia confere por conta própria", () => {
     expect(f).toHaveLength(26);
     expect(f).toContain(retirada);
     expect(f.slice(0, 25)).toEqual(velhas.slice(0, 25)); // as mais antigas primeiro
+    // As 25 receberam uma resposta que não renova nada: as seguintes entram, e elas voltam depois de 1 hora.
+    for (const v of velhas.slice(0, 25)) await sis.query("select public.marcar_perguntada($1)", [v]);
+    expect((await fila()).filter((x) => x !== retirada)).toEqual(velhas.slice(25));
+    expect(await um(sis, "select count(*)::int from hub_estado where conferido_em > now() - interval '30 minutes' and ativo")).toBe(0); // a conferência não foi renovada
+    await sis.exec("update hub_convivencia set perguntada_em = perguntada_em - interval '61 minutes'");
+    expect((await fila()).slice(0, 25)).toEqual(velhas.slice(0, 25));
   });
 });
 

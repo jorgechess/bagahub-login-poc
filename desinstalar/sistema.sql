@@ -107,7 +107,7 @@ drop function
   public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid), public.senha_nao_vale(uuid), public.definir_senha(uuid, text),
   public.receber_senha_do_hub(uuid, text, bigint), public.senha_anunciada(uuid, uuid, bigint, uuid),
   public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub(),
-  public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
+  public.marcar_perguntada(uuid), public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
   public.autorizar_time_pelo_painel(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int);
 
 commit;

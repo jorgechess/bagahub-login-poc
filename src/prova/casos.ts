@@ -13,6 +13,7 @@ import { Auth, Dados } from "../lib/supabase.ts";
 import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
 import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
+import { causaDaAgenda, lerAgenda } from "./conferir-agenda.ts";
 import { modoMedido, type Modo } from "./modo.ts";
 import { Mundo, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador } from "./navegador.ts";
@@ -2243,6 +2244,9 @@ export const GRUPOS: Grupo[] = [
     ],
     async rodar(m, registrar) {
       const papeis = ["hub", "a", "b"] as const;
+      // A conferência curta do começo já mostrou que a tarefa agendada não funciona aqui: não gasta 20 minutos esperando.
+      const agenda = lerAgenda();
+      if (agenda && !agenda.ok) throw new Error(`a tarefa agendada não acordou os vigias na conferência do começo · ${causaDaAgenda(agenda)}`);
       // Um caso que quebrou no meio pode ter deixado um vigia sem tarefa ou um caminho cortado.
       const { anotar: reg, isolar } = comIsolamento(registrar, async () => {
         await m.cortarAvisos("a", false);
@@ -2314,23 +2318,29 @@ export const GRUPOS: Grupo[] = [
           const lia = await m.paginaEntrega(sessao.nav, s);
           const t0 = Date.now();
           m.desagendarVigia("hub");
-          await m.cortarAvisos(s, true);
-          await m.retirar(p, s); // a primeira entrega falha
-          // Só religa depois de a tentativa ter falhado mesmo: a entrega corre solta, e religar antes a deixaria passar.
-          const tentou = await m.esperar(() => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null and tentativas > 0`)[0]![0]) > 0, 20, 1);
-          if (tentou === null) throw new Error("a primeira entrega da retirada não chegou a falhar em 20 s");
-          await m.cortarAvisos(s, false);
-          const pendentes = () => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null`)[0]![0]);
-          const paginaCaiuEmS = await m.esperar(async () => !(await m.paginaEntrega(sessao.nav, s)), 90, 5);
-          const avisouEmS = await ouvir(/PROBLEMA: O vigia do Hub/, t0, 200);
-          const semOVigia = pendentes();
-          m.agendarVigia("hub");
-          const entregouEmS = await m.esperar(() => pendentes() === 0, 150, 5);
-          const evidencia = { controleLia: lia, paginaCaiuEmS, avisouEmS, avisosParadosSemOVigia: semOVigia, entregouQuandoVoltouEmS: entregouEmS };
-          if (!lia) reg("6.vigia.hub", { estado: "erro", evidencia, motivo: "o controle falhou: a pessoa não lia antes" });
-          else reg("6.vigia.hub", veredito(paginaCaiuEmS !== null && avisouEmS !== null && avisouEmS <= 185 && semOVigia > 0 && entregouEmS !== null, evidencia, "a consulta não cobriu a retirada, o aviso ao time não veio, ou o vigia não reenviou ao voltar"));
-          await m.conceder(p, s);
-          await m.esperar(() => m.estadoNoSistema(s, p.conta.a!.id)?.ativo === true, 60);
+          // Quebre onde quebrar, a pessoa volta a ter acesso: o caso da senha usa a mesma.
+          try {
+            await m.cortarAvisos(s, true);
+            await m.retirar(p, s); // a primeira entrega falha
+            // Só religa depois de a tentativa ter falhado mesmo: a entrega corre solta, e religar antes a deixaria passar.
+            const tentou = await m.esperar(() => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null and tentativas > 0`)[0]![0]) > 0, 20, 1);
+            if (tentou === null) throw new Error("a primeira entrega da retirada não chegou a falhar em 20 s");
+            await m.cortarAvisos(s, false);
+            const pendentes = () => Number(m.sql("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and entregue_em is null`)[0]![0]);
+            const paginaCaiuEmS = await m.esperar(async () => !(await m.paginaEntrega(sessao.nav, s)), 90, 5);
+            const avisouEmS = await ouvir(/PROBLEMA: O vigia do Hub/, t0, 200);
+            const semOVigia = pendentes();
+            m.agendarVigia("hub");
+            const entregouEmS = await m.esperar(() => pendentes() === 0, 150, 5);
+            const evidencia = { controleLia: lia, paginaCaiuEmS, avisouEmS, avisosParadosSemOVigia: semOVigia, entregouQuandoVoltouEmS: entregouEmS };
+            if (!lia) reg("6.vigia.hub", { estado: "erro", evidencia, motivo: "o controle falhou: a pessoa não lia antes" });
+            else reg("6.vigia.hub", veredito(paginaCaiuEmS !== null && avisouEmS !== null && avisouEmS <= 185 && semOVigia > 0 && entregouEmS !== null, evidencia, "a consulta não cobriu a retirada, o aviso ao time não veio, ou o vigia não reenviou ao voltar"));
+          } finally {
+            m.agendarVigia("hub");
+            await m.cortarAvisos(s, false);
+            await m.conceder(p, s);
+            if ((await m.esperar(() => m.estadoNoSistema(s, p.conta.a!.id)?.ativo === true, 90, 3)) === null) console.error("   o acesso da pessoa não voltou ao sistema em 90 s: o caso da senha vai sentir");
+          }
         });
 
         await isolar(["6.vigia.protecao"], async () => {

@@ -249,6 +249,17 @@ describe("os vigias", { timeout: 40_000 }, () => {
     expect(await um(S.a.db, "select banned_until > now() from auth.users where id = $1", [q.conta])).toBe(true);
   });
 
+  it("o Hub também voltou de uma cópia: a resposta mais velha não confirma ninguém, e a pessoa dá a vez às outras", async () => {
+    const p = await pessoa("ana_teste");
+    await S.a.db.exec("update hub_estado set versao = versao + 1000, conferido_em = now() - interval '2 hours'"); // o sistema conhece uma ligação mais nova
+    const fila = () => um<number>(S.a.db, "select count(*)::int from public.pessoas_a_conferir()");
+    expect(await fila()).toBe(1);
+    await tempo(30);
+    await volta("a");
+    expect(await fila()).toBe(0);
+    expect(await um(S.a.db, "select conferido_em < now() - interval '1 hour' from hub_estado where user_id = $1", [p.conta])).toBe(true); // a trava segue fechada
+  });
+
   // ------------------------------------------------------------------- a reserva, com a memória no banco
 
   it("o Hub cai: a reserva liga sozinha, o time é avisado uma vez, e ela desliga sozinha na volta", async () => {

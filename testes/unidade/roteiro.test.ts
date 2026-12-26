@@ -72,6 +72,13 @@ describe("roteiro do GitHub Actions", () => {
     expect(prova).not.toMatch(/^\s*if:/m); // sem "if": só roda se tudo antes passou
     expect(posicao("npm run preparar")).toBeLessThan(posicao("npm run prova"));
   });
+  it("a tarefa agendada é conferida depois de as páginas subirem e antes da prova, sem poder impedi-la", () => {
+    expect(posicao("npm run falso")).toBeLessThan(posicao("npm run agenda"));
+    expect(posicao("npm run agenda")).toBeLessThan(posicao("npm run prova"));
+    const codigo = readFileSync(join(RAIZ, "src", "prova", "conferir-agenda.ts"), "utf8");
+    expect(codigo).not.toContain("process.exit");
+    expect(codigo).not.toMatch(/select[^"]*\b(command|content|headers|decrypted_secret)\b/); // nada do que leva o segredo
+  });
   it("o endereço temporário é fechado e os resultados só são publicados depois da limpeza de chaves", () => {
     const fechar = passoCom("Fechar o endereço temporário");
     expect(fechar).toContain("if: always()");

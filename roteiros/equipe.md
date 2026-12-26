@@ -67,19 +67,30 @@ Uma vez por semana, um dono abre `GET /equipe/auditoria` no Hub e procura **senh
 
 ## 6. Restaurar um sistema de uma cópia
 
-A cópia traz de volta o que havia nela: senhas já trocadas e o acesso de quem foi retirado depois. O vigia acerta sozinho quem já entra pelo Hub, mas leva tempo, e não vê quem só virou depois da cópia.
+A cópia traz de volta o que havia nela: as senhas já trocadas e **o acesso de quem foi retirado depois**. O vigia só acerta sozinho quem a cópia traz como `virou`. Todos os outros voltam como "ainda não virou", com o login de sempre e a senha antiga valendo na hora, e o vigia não os confere. Por isso, **não reabra o sistema antes do passo 3.**
 
-1. **Com a reserva desligada**, no painel do banco do sistema: `select public.reserva_ligada();` tem de dar falso. A cópia pode ter voltado com ela ligada.
-2. Mande o vigia conferir todo mundo já, mesmo que a cópia seja de minutos atrás:
+1. **Reserva desligada:** no painel do banco do sistema, `select public.reserva_ligada();` tem de dar falso. A cópia pode ter voltado com ela ligada.
+2. **Liste quem está retirado no Hub**, no painel do banco **do Hub**, com a letra do sistema:
+
+   ```sql
+   select p.nick, c.conta_ref from public.contas_ligadas c join public.pessoas p on p.id = c.pessoa_id
+     left join public.acessos a on a.pessoa_id = c.pessoa_id and a.sistema_id = c.sistema_id
+     where c.sistema_id = '<letra>' and c.conta_ref is not null and (a.pessoa_id is null or not p.ativo or c.estado = 'recusada');
+   ```
+
+   Some a essa lista quem teve a ligação apagada (em `GET /equipe/auditoria`) e quem foi retirado **só no sistema** depois da cópia: a auditoria do sistema também voltou no tempo, então vale o que o time lembrar ou tiver anotado.
+3. **Retire de novo no sistema todos os que não aparecem como `virou`.** Para cada `conta_ref` da lista, no painel do banco do sistema, `select public.situacao_da_conta('<conta_ref>');`. Deu qualquer coisa diferente de `virou` ou `bloqueada`: `POST /local/retirar`. Isso pega quem virou depois da cópia e foi retirado no Hub, e quem nunca virou e foi retirado nos dois lugares. Na dúvida, retire: devolver é um pedido.
+4. **Mande o vigia conferir já quem está como `virou`**, mesmo que a cópia seja de minutos atrás:
 
    ```sql
    update public.hub_estado set conferido_em = now() - interval '2 hours' where ativo;
    ```
 
-3. Espere acabar, umas 50 pessoas por minuto. Terminou quando isto dá zero:
+   São umas 50 pessoas por minuto. Terminou quando isto dá zero (quem o Hub não soube responder fica de fora da conta por 1 hora):
 
    ```sql
-   select count(*) from public.hub_estado e join public.hub_convivencia c using (user_id) where e.ativo and c.estado = 'virou' and e.conferido_em < now() - interval '1 hour';
+   select count(*) from public.hub_estado e join public.hub_convivencia c using (user_id)
+     where e.ativo and c.estado = 'virou' and e.conferido_em < now() - interval '1 hour' and coalesce(c.perguntada_em, '-infinity') < now() - interval '1 hour';
    ```
 
-4. **Quem virou depois da cópia** voltou ao login de sempre com a senha antiga. Compare `GET /local/grupo` com a lista que você tinha, e peça a essas pessoas que entrem pelo Hub: a mudança se refaz sozinha. Quem foi retirado **só no sistema**, e não no Hub, precisa ser retirado de novo.
+5. **Quem virou depois da cópia e continua com acesso** está de volta ao login de sempre, com a senha antiga. Compare `GET /local/grupo` com a lista que você tinha e peça a cada uma que entre pelo Hub: a mudança se refaz sozinha.

@@ -88,7 +88,7 @@ export function relatorio(casos: ResultadoCaso[], modo: Modo = "com-gatilho"): {
   for (const cso of casos) {
     linhas.push(`| ${cso.id} · ${cso.titulo} | ${cso.nucleo ? "sim" : "não"} | ${cso.estado.replace("_", " ")}${cso.semeado ? " (ligação semeada)" : ""} | ${cso.motivo ?? ""} |`);
   }
-  return { resumo: mostrado, texto: linhas.join("\n") + "\n", saida: codigoDeSaida(r) };
+  return { resumo: mostrado, texto: linhas.join("\n") + "\n", saida: codigoDeSaida(r, casos) };
 }
 
 /** O modo pedido e o que o banco dos sistemas mostrou. Se os dois não batem, o resumo diz em voz alta. */

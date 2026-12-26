@@ -87,9 +87,13 @@ describe("veredito: nada vira sim por ausência", () => {
     expect(r.pergunta_2).toBe("sim");
   });
   it("o processo só termina com zero se nada ficou em não nem em não respondido", () => {
-    expect(codigoDeSaida({ p: "sim", q: "provisorio", r: "parcial" })).toBe(0);
-    expect(codigoDeSaida({ p: "sim", q: "nao_respondido" })).toBe(1);
-    expect(codigoDeSaida({ p: "nao" })).toBe(1);
+    expect(codigoDeSaida({ p: "sim", q: "provisorio", r: "parcial" }, [])).toBe(0);
+    expect(codigoDeSaida({ p: "sim", q: "nao_respondido" }, [])).toBe(1);
+    expect(codigoDeSaida({ p: "nao" }, [])).toBe(1);
+    // Caso de segurança que erra não derruba a pergunta, mas derruba a execução. Parcial, não.
+    for (const [estado, saida] of [["passou", 0], ["parcial", 0], ["erro", 1], ["falhou", 1], ["nao_respondido", 1]] as const) {
+      expect(codigoDeSaida({ p: "parcial" }, [caso("a", 6, true, "passou"), caso("b", 6, false, estado)]), estado).toBe(saida);
+    }
   });
 });
 
