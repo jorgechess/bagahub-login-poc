@@ -1488,10 +1488,12 @@ export const GRUPOS: Grupo[] = [
       c("3.convive.virada", 3, false, "A virada: sem a senha nova nada muda; com ela, as sessões antigas acabam e só a senha nova vale"),
       c("3.convive.saida", 3, false, "Sair do grupo: ativa volta ao login de sempre com a senha nova; retirada continua bloqueada"),
       c("3.convive.bloqueio", 3, false, "O bloqueio na conta do Auth recusa senha e renovação sozinho, sem depender do gancho"),
+      c("3.convive.nova", 3, false, "Conta criada pelo servidor sem senha: o Auth sorteia uma, e o banco a reconhece como nova"),
+      c("3.convive.social", 3, false, "Entrada social própria e Hub não ficam na mesma conta: liberar recusa, e a ligação é recusada dos dois lados"),
     ],
     async rodar(m, reg) {
       const s = "a" as const;
-      const p = await m.semearPessoa("vera_teste", { a: "existente" }, { naoVirou: true });
+      const p = await m.semearPessoa("vilma_teste", { a: "existente" }, { naoVirou: true });
       const conta = p.conta.a!;
       const auth = m.sis.a.auth;
       const ligadas = () => m.identidadesHubNoBanco(s, conta.id).length;
@@ -1552,10 +1554,38 @@ export const GRUPOS: Grupo[] = [
       if (!revirou || caiu === null) reg("3.convive.saida", { estado: "erro", evidencia: { saida, retirada }, motivo: "o preparo falhou: a pessoa não virou de novo, ou a retirada não chegou ao sistema" });
       else reg("3.convive.saida", veredito(saida.ligacoes === 0 && saida.registros === 1 && !tentativa.ok && tentativa.status < 500 && bloqueada && deVolta.ok, { saida, retirada }, "quem saiu ativa não voltou ao login de sempre, ou quem estava retirada entrou, ou não voltou depois de devolvida"));
 
+      // Conta nova pelo aviso de concessão. O fato que o teste em memória só imita: a senha que o Auth sorteia.
+      {
+        const nova = await m.semearPessoa("nilo_teste", { a: "a_criar" });
+        const nasceu = await m.esperar(() => m.sql("hub", `select estado from public.contas_ligadas where pessoa_id = ${Mundo.uuid(nova.hubId)}`)[0]?.[0] === "confirmada", 20);
+        const l = m.sql(s, `select id, coalesce(encrypted_password, '') <> '', raw_app_meta_data ? 'hub_criou' from auth.users where email = ${Mundo.lit(nova.email)}`)[0];
+        const evidencia = { confirmadaEmS: nasceu, senhaSorteadaPeloAuth: l?.[1] === "t", marcaDeCriacaoSaiu: l?.[2] === "f", situacao: l ? m.situacaoDaConta(s, l[0]!) : "sem conta" };
+        reg("3.convive.nova", veredito(nasceu !== null && evidencia.marcaDeCriacaoSaiu && evidencia.situacao === "virou", evidencia, "a conta nova não foi criada, ou o banco não a reconheceu como nova"));
+      }
+
+      // Entrada social. Antes da liberação, entre a liberação e a virada, e depois da virada.
+      {
+        const q = await m.semearPessoa("vito_teste", { a: "existente" }, { naoVirou: true });
+        const id = q.conta.a!.id;
+        const navQ = new Navegador();
+        const liberar = () => m.local(s, "/local/grupo/liberar", { user_id: id });
+        const antes = { ligou: m.ligarSocial(s, id), liberar: (await liberar()).status };
+        m.tirarSocial(s, id);
+        const semSocial = (await liberar()).status; // controle
+        const entre = { ligou: m.ligarSocial(s, id), peloHub: (await m.entrarPeloHub(navQ, q, s)).status, ligacoesDoHub: m.identidadesHubNoBanco(s, id).length };
+        m.tirarSocial(s, id);
+        m.confirmarSenhaNova(s, id, q.hubId, bcrypt.hashSync(segredoAleatorio(18), 10));
+        const virou = m.entrouNoSistema(await m.entrarPeloHub(navQ, q, s), s); // controle: pelo mesmo caminho, sem a social
+        const depois = m.ligarSocial(s, id);
+        const evidencia = { antesDeLiberar: antes, controleLiberar: semSocial, entreALiberacaoEAVirada: entre, controleVirou: virou, depoisDaVirada: depois };
+        if (antes.ligou !== "ligou" || entre.ligou !== "ligou" || semSocial !== 200 || !virou || depois === "erro") reg("3.convive.social", { estado: "erro", evidencia, motivo: "um controle falhou: a entrada social não pôde ser ligada a quem não virou, ou a mesma pessoa não virou sem ela" });
+        else reg("3.convive.social", veredito(antes.liberar === 409 && entre.peloHub === 403 && entre.ligacoesDoHub === 0 && depois === "recusou", evidencia, "a conta ficou com o Hub e outra entrada social ao mesmo tempo"));
+      }
+
       // O bloqueio sozinho. Conta que não virou e não está retirada: o gancho a deixaria entrar (é o controle). Só o
       // campo do Auth é posto, por SQL. É o que tem de segurar quando o gancho estiver desligado.
       {
-        const s2 = await m.contaNoSistema(s, "zeca_teste", enderecoInterno("zeca_teste"), false);
+        const s2 = await m.contaNoSistema(s, "zuleica_teste", enderecoInterno("zuleica_teste"), false);
         const antes = await auth.senha(s2.email, s2.senha);
         m.sql(s, `update auth.users set banned_until = now() + interval '100 years' where id = ${Mundo.uuid(s2.id)}`);
         const senha = await auth.senha(s2.email, s2.senha);

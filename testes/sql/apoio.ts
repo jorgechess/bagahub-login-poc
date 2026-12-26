@@ -48,7 +48,8 @@ create table auth.identities (
 create table auth.sessions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null,
-  oauth_client_id uuid
+  oauth_client_id uuid,
+  created_at timestamptz default now()
 );
 create table auth.flow_state (
   id uuid primary key default gen_random_uuid(),

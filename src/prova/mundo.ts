@@ -111,6 +111,19 @@ export class Mundo {
 
   situacaoDaConta = (s: Sistema, conta: string) => this.sql(s, `select public.situacao_da_conta(${Mundo.uuid(conta)})`)[0]?.[0] ?? "";
   bloqueadaNoAuth = (s: Sistema, conta: string) => this.sql(s, `select coalesce(banned_until > now(), false) from auth.users where id = ${Mundo.uuid(conta)}`)[0]?.[0] === "t";
+  /**
+   * Liga uma entrada social à conta, por SQL: os sistemas da prova não têm provedor social próprio. Passa pelos
+   * gatilhos de verdade. O que isto NÃO mostra é a entrada em si por esse provedor.
+   */
+  ligarSocial(s: Sistema, conta: string): "ligou" | "recusou" | "erro" {
+    try {
+      this.sql(s, `insert into auth.identities (provider_id, user_id, provider, identity_data, created_at, updated_at) values (${Mundo.uuid(conta)}, ${Mundo.uuid(conta)}, 'google', '{"sub":"prova"}'::jsonb, now(), now())`);
+      return "ligou";
+    } catch (e) {
+      return `${(e as { stderr?: unknown }).stderr ?? ""}`.includes("outra entrada social") ? "recusou" : "erro";
+    }
+  }
+  tirarSocial = (s: Sistema, conta: string) => this.sql(s, `delete from auth.identities where user_id = ${Mundo.uuid(conta)} and provider = 'google'`);
   /** Faz o papel do envio da senha do Hub ao sistema, que ainda não existe: entrega o embaralhado direto ao banco. */
   confirmarSenhaNova = (s: Sistema, conta: string, sub: string, hash: string) =>
     this.sql(s, `select public.confirmar_senha_nova(${Mundo.uuid(conta)}, ${Mundo.uuid(sub)}, ${Mundo.lit(hash)})`)[0]?.[0] ?? "";

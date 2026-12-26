@@ -92,7 +92,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 0 | Três Supabase sobem juntos no mesmo executor, e o sistema aceita o Hub como provedor? | 0.1, 0.2a | |
 | 1 | Entrou no Hub uma vez: o segundo sistema abre sem senha? | 1 | 1h |
 | 2 | A senha embaralhada (bcrypt) de um sistema entra no Hub sem a pessoa trocar? | 2 | |
-| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
+| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
 | 4 | Quem não é cadastrado, ou não tem acesso, fica de fora, inclusive aprovando direto pela API? | 4a, 4b, 4f, 4g | 4c, 4d, 4e, 4h, 4i |
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
 | 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e |
@@ -157,6 +157,8 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 - **Quem não virou não depende do Hub.** Se uma tabela ou função daqui falhar, essa pessoa continua entrando e lendo, e quem virou ou foi retirado fica de fora. O que separa os dois nessa hora é uma marca na conta do Auth (`app_metadata`).
 - **O bloqueio de quem foi retirado mora também na conta do Auth** (`banned_until`), e sobrevive ao gancho desligado e à desinstalação. O bloqueio que o time já tinha posto por outro motivo é devolvido como estava. Efeito a saber: o Auth recusa a pessoa bloqueada antes de a página conferir, então a própria entrada não a devolve mais. Se o aviso da devolução se perder, quem a devolve é a pergunta que o vigia faz ao Hub a cada volta.
 - **Tirar uma pessoa do grupo** pergunta ao Hub na hora. Ativa: volta ao login de sempre com a senha que a conta tem. Retirada, sem resposta do Hub, ou criada pelo Hub e sem senha: fica bloqueada até o time agir.
+- **Entrada social própria do sistema e Hub não ficam na mesma conta.** O gancho recebe só "oauth", sem o provedor, e não distinguiria uma da outra. Conta com outra entrada social não é liberada (a resposta diz o motivo), e quem virou não liga uma nova. Quem não foi liberado segue como antes.
+- **Conta que saiu esperando uma senha e depois foi retirada**, pelo time ou pelo Hub, só volta se o time liberar de novo. O Hub mostra isso ao time.
 - **Desligar tudo** segue a ordem escrita em `desinstalar/sistema.sql`, que para se faltar um passo. **Emergência:** desligar só o gancho.
 - **Aviso que chega com a conta retirada pelo time** fica guardado. Antes se perdia, e a conta liberada seguia recusada até o Hub mandar outro.
 
@@ -166,6 +168,8 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 | 3.convive.virada | Entra pelo Hub sem a senha nova (nada muda) e depois com ela (a sessão antiga acaba) | O token antigo lê a tabela sem trava |
 | 3.convive.saida | Ativa sai e volta ao login de sempre; vira de novo, é retirada, sai e segue bloqueada | O time devolve e ela entra |
 | 3.convive.bloqueio | Só o bloqueio na conta do Auth, sem retirada: senha e renovação recusadas | A mesma conta entra antes e depois |
+| 3.convive.nova | O servidor cria a conta sem senha; o Auth sorteia uma; o banco a reconhece como nova | Não tem: é a medida de um fato do Auth |
+| 3.convive.social | Entrada social ligada por SQL antes da liberação, antes da virada e depois dela | Sem ela, a mesma pessoa é liberada e vira |
 
 O 5e mudou: a segunda parte media a entrada pelo Hub devolvendo o acesso sozinha; agora mede o vigia. Nos outros casos, as contas nascem já viradas, para medirem o que sempre mediram. **Nada disto rodou ainda contra o Supabase.** A `prova-hospedada/` instala só a primeira migração, num commit fixo, e continua valendo como está; para repeti-la com a convivência, falta uma lista de conferência das funções novas.
 

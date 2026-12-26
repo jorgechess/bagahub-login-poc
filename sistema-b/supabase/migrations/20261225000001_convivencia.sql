@@ -19,7 +19,8 @@
 create table public.hub_convivencia (
   user_id      uuid primary key references auth.users (id) on delete cascade,
   estado       text not null check (estado in ('fora','liberado','virou')),
-  -- Conta que nasceu pelo Hub: nunca teve login de sempre.
+  -- A senha que está na conta não é de quem a usa hoje: ela nasceu pelo Hub (o Auth sorteia uma), ou já tinha virado
+  -- e passou de uma pessoa a outra. Ao sair do grupo, só volta com uma senha definida pelo time.
   conta_do_hub boolean not null default false,
   -- O que falta para uma conta que saiu bloqueada voltar: o time definir uma senha, ou conferir.
   espera       text check (espera in ('senha','conferencia')),
@@ -108,11 +109,18 @@ language sql stable security definer set search_path = public as $$
      and not exists (select 1 from hub_quarentena where user_id = p_user and ate > now());
 $$;
 
+-- Tem entrada social própria do sistema? Uma conta tem essa entrada OU o Hub, nunca as duas: o gancho não
+-- distingue uma da outra, e quem tivesse ligado a própria conta social antes entraria como se fosse pelo Hub.
+create function public.identidade_social(p_user uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from auth.identities where user_id = p_user and provider not in ('email','phone','custom:hub'));
+$$;
+
 -- Em conta que NÃO virou: esta sessão veio do Hub, ou é de antes de a pessoa sair do grupo? Então não vale.
 create function public.sessao_nao_e_de_sempre(p_user uuid, p_claims jsonb) returns boolean
 language sql stable security definer set search_path = public as $$
   select coalesce(p_claims ->> 'hub_sub', '') <> ''
-    or exists (select 1 from hub_sessao h where h.session_id::text = p_claims ->> 'session_id')
+    or exists (select 1 from hub_sessao h where h.user_id = p_user and h.session_id::text = p_claims ->> 'session_id')
     or (amr_tem_oauth(p_claims -> 'amr') and not entrada_social_de_sempre(p_user))
     or exists (select 1 from hub_convivencia c
                where c.user_id = p_user and c.saiu_em is not null
@@ -211,7 +219,57 @@ begin
     end if;
     return jsonb_build_object('error', jsonb_build_object('http_code', 403, 'message', 'Entrada parada nesta conta. Fale com o time.'));
   end;
-  return gancho_de_quem_virou(event);   -- virou ou bloqueada. Erro aqui não abre nada: o Auth recusa.
+  -- Virou ou bloqueada. Erro daqui em diante não abre nada: o Auth recusa.
+  if metodo = 'oauth' and identidade_social(uid) then
+    return nega('Esta conta tem outra entrada social ligada, e por isso a entrada pelo Hub está parada nela. Fale com o time.');
+  end if;
+  return gancho_de_quem_virou(event);
+end $$;
+
+-- 4b. As duas entradas não se misturam -------------------------------------------------------------------------
+-- O gatilho da primeira migração, com uma regra a mais: a identidade do Hub não entra em conta que tem entrada
+-- social própria, nem o contrário. Quem não foi liberado e usa a entrada social segue como hoje.
+
+create or replace function public.vigiar_identidades() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  esperado uuid;
+  recusa   boolean;
+begin
+  if tg_op = 'DELETE' then
+    if old.provider = 'custom:hub'
+       and coalesce(current_setting('hub.liberando', true), '') <> '1'
+       and exists (select 1 from auth.users where id = old.user_id)        -- apagar a conta leva tudo
+       and old.provider_id = hub_sub_esperado(old.user_id)::text then
+      raise exception 'Só o time desliga a identidade do Hub.' using errcode = 'check_violation';
+    end if;
+    return old;
+  end if;
+  if new.provider = 'custom:hub' then
+    esperado := hub_sub_esperado(new.user_id);
+    if esperado is null or new.provider_id is distinct from esperado::text then
+      raise exception 'Identidade do Hub não prevista para esta conta.' using errcode = 'check_violation';
+    end if;
+    if tg_op = 'INSERT' and identidade_social(new.user_id) then
+      raise exception 'Esta conta tem outra entrada social ligada: o Hub não pode ser ligado a ela.' using errcode = 'check_violation';
+    end if;
+    return new;
+  end if;
+  if new.provider in ('email', 'phone') then return new; end if;
+  -- Entrada social do sistema. O Auth atualiza a identidade a cada entrada: isso não é ligar uma nova.
+  if tg_op = 'UPDATE' then
+    if new.provider = old.provider and new.provider_id = old.provider_id and new.user_id = old.user_id then return new; end if;
+  end if;
+  begin
+    recusa := exists (select 1 from auth.identities where user_id = new.user_id and provider = 'custom:hub')
+              or exists (select 1 from hub_convivencia where user_id = new.user_id and estado = 'virou');
+  exception when others then   -- peça nossa que falhou: só quem virou é barrado
+    recusa := exists (select 1 from auth.users where id = new.user_id and coalesce(raw_app_meta_data, '{}'::jsonb) ? 'hub_virou');
+  end;
+  if recusa then
+    raise exception 'Esta conta entra pelo Hub: outra entrada social não pode ser ligada a ela.' using errcode = 'check_violation';
+  end if;
+  return new;
 end $$;
 
 -- 5. A guarda da senha e do e-mail ------------------------------------------------------------------------
@@ -269,8 +327,6 @@ end $$;
 -- O que o Hub manda encerrar só alcança, em quem não virou, as sessões que vieram do Hub.
 create or replace function public.encerrar_sessoes(p_user uuid) returns boolean
 language plpgsql security definer set search_path = public as $$
-declare
-  ok boolean := true;
 begin
   if situacao_da_conta(p_user) not in ('nao_liberado', 'liberado') then
     return encerrar_todas_as_sessoes(p_user);
@@ -278,10 +334,11 @@ begin
   begin
     delete from auth.sessions where user_id = p_user and id in (select session_id from hub_sessao where user_id = p_user);
   exception when others then
-    ok := false;
+    -- O registro fica: é ele que mantém a sessão do Hub sem ler, e que a deixa à vista do desligamento.
+    return false;
   end;
   delete from hub_sessao where user_id = p_user;
-  return ok;
+  return true;
 end $$;
 
 -- 7. O bloqueio na conta do Auth --------------------------------------------------------------------------
@@ -371,6 +428,7 @@ end $$;
 
 -- O time abre o Hub para uma conta. O login de sempre dela não muda em nada.
 --   'liberado' | 'ja_virou' | 'bloqueada' | 'sem_conta'
+--   'entrada_social'  a conta tem entrada social própria do sistema: não é atendida nesta versão
 create function public.liberar_para_o_hub(p_user uuid) returns text
 language plpgsql security definer set search_path = public as $$
 declare
@@ -379,6 +437,7 @@ begin
   if not exists (select 1 from auth.users where id = p_user) then return 'sem_conta'; end if;
   if sit = 'bloqueada' then return 'bloqueada'; end if;
   if sit = 'virou' then return 'ja_virou'; end if;
+  if identidade_social(p_user) then return 'entrada_social'; end if;
   insert into hub_convivencia (user_id, estado) values (p_user, 'liberado')
     on conflict (user_id) do update set estado = 'liberado', espera = null, mudou_em = now()
       where hub_convivencia.estado = 'fora';
@@ -386,15 +445,19 @@ begin
 end $$;
 
 -- Conta que o sistema acabou de criar a pedido do Hub. Não tem login de sempre: nasce virada, com todas as
--- proteções. Falso se a conta já tem senha ou já foi usada: não é conta nova.
+-- proteções. O que prova que ela é nova é a marca 'hub_criou', que só o servidor põe, no mesmo pedido que cria a
+-- conta (app_metadata, que a pessoa não muda), e que sai aqui. A senha não prova nada: o Auth sorteia uma quando o
+-- pedido não traz. Falso se falta a marca, se a conta já foi usada ou se o sistema já a conhece.
 create function public.registrar_conta_do_hub(p_user uuid) returns boolean
 language plpgsql security definer set search_path = public as $$
 begin
-  if not exists (select 1 from auth.users where id = p_user and coalesce(encrypted_password, '') = '' and last_sign_in_at is null) then
+  if not exists (select 1 from auth.users where id = p_user and coalesce(raw_app_meta_data, '{}'::jsonb) ? 'hub_criou' and last_sign_in_at is null)
+     or exists (select 1 from auth.sessions where user_id = p_user) or exists (select 1 from hub_estado where user_id = p_user) then
     return false;
   end if;
   insert into hub_convivencia (user_id, estado, conta_do_hub) values (p_user, 'virou', true) on conflict (user_id) do nothing;
   if not found then return false; end if;
+  update auth.users set raw_app_meta_data = raw_app_meta_data - 'hub_criou' where id = p_user;
   perform marcar_no_auth(p_user, true);
   return true;
 end $$;
@@ -404,6 +467,7 @@ end $$;
 --   'confirmada'    guardada; falta concluir_virada
 --   'senha_antiga'  é o mesmo embaralhado que a conta já tem: não é senha nova
 --   'outra_pessoa'  o time não confirmou esta pessoa do Hub para a conta
+--   'entrada_social'  uma entrada social própria do sistema foi ligada depois da liberação
 --   'nao_liberado' | 'ja_virou' | 'bloqueada'
 create function public.confirmar_senha_nova(p_user uuid, p_sub uuid, p_hash text) returns text
 language plpgsql security definer set search_path = public as $$
@@ -417,6 +481,7 @@ begin
   sit := situacao_da_conta(p_user);
   if sit = 'virou' then return 'ja_virou'; end if;
   if sit <> 'liberado' then return sit; end if;
+  if identidade_social(p_user) then return 'entrada_social'; end if;
   if p_sub is distinct from hub_sub_esperado(p_user) or p_sub is null then return 'outra_pessoa'; end if;
   if exists (select 1 from auth.users where id = p_user and encrypted_password = p_hash) then return 'senha_antiga'; end if;
   insert into hub_virada (user_id, hub_sub, senha_hash) values (p_user, p_sub, p_hash)
@@ -430,7 +495,7 @@ end $$;
 --   'espera_senha'  a entrada está certa e falta confirmar_senha_nova
 --   'sem_entrada'   não há entrada pelo Hub conferida agora, desta pessoa, nesta sessão
 --   'sem_protecao'  os gatilhos do Auth não estão de pé
---   'ja_virou' | 'outra_pessoa' | 'nao_liberado' | 'bloqueada'
+--   'ja_virou' | 'outra_pessoa' | 'nao_liberado' | 'bloqueada' | 'entrada_social'
 create function public.concluir_virada(p_user uuid, p_sub uuid, p_sessao uuid) returns text
 language plpgsql security definer set search_path = public as $$
 declare
@@ -446,6 +511,7 @@ begin
   if c.estado = 'virou' then
     return case when e.hub_sub = p_sub then 'ja_virou' else 'outra_pessoa' end;
   end if;
+  if identidade_social(p_user) then return 'entrada_social'; end if;
   if e.ativo is not true or e.hub_sub is distinct from p_sub or e.conferido_em <= now() - interval '240 seconds'
      or not exists (select 1 from auth.identities where user_id = p_user and provider = 'custom:hub' and provider_id = p_sub::text)
      or exists (select 1 from auth.identities where user_id = p_user and provider = 'custom:hub' and provider_id <> p_sub::text)
@@ -458,7 +524,7 @@ begin
     return 'espera_senha';
   end if;
 
-  update hub_convivencia set estado = 'virou', espera = null, mudou_em = now() where user_id = p_user;
+  update hub_convivencia set estado = 'virou', conta_do_hub = false, espera = null, mudou_em = now() where user_id = p_user;
   -- A senha nova entra, e morrem os pedidos feitos pelo login de sempre (troca de e-mail, link, código): um
   -- pedido guardado não pode valer depois da virada.
   perform set_config('hub.trocando_senha', '1', true);
@@ -542,13 +608,21 @@ begin
 end $$;
 
 -- Quem ainda está no grupo, com a pessoa do Hub, para o servidor perguntar ao Hub e tirar uma por uma.
-create function public.pessoas_no_grupo() returns table (user_id uuid, hub_sub uuid, estado text)
+-- impedimento: por que a pessoa não consegue virar, ou entrar, até o time resolver.
+create function public.pessoas_no_grupo() returns table (user_id uuid, hub_sub uuid, estado text, impedimento text)
 language sql stable security definer set search_path = public as $$
-  select c.user_id, e.hub_sub, c.estado from hub_convivencia c left join hub_estado e on e.user_id = c.user_id
+  select c.user_id, e.hub_sub, c.estado, case when identidade_social(c.user_id) then 'entrada_social' end from hub_convivencia c left join hub_estado e on e.user_id = c.user_id
     where c.estado in ('liberado','virou') order by c.mudou_em;
 $$;
 
 -- 10. Retirar e devolver ----------------------------------------------------------------------------------
+
+-- Conta que saiu bloqueada e esperava só uma senha, e agora foi retirada, pelo time ou pelo Hub: deixa de esperar.
+-- Definir a senha não a devolve mais; o time precisa liberar de novo.
+create function public.retirada_de_novo(p_user uuid) returns void
+language sql security definer set search_path = public as $$
+  update hub_convivencia set espera = null, mudou_em = now() where user_id = p_user and espera is not null;
+$$;
 
 create or replace function public.retirar_local(p_user uuid) returns boolean
 language plpgsql security definer set search_path = public as $$
@@ -561,6 +635,7 @@ begin
     on conflict (user_id) do update set ativo = false, origem = 'local', conferido_em = now();
   delete from hub_ligacao_pendente where user_id = p_user;
   delete from hub_virada where user_id = p_user;
+  perform retirada_de_novo(p_user);
   perform encerrar_sessoes(p_user);
   return true;
 end $$;
@@ -609,6 +684,13 @@ language sql stable security definer set search_path = public as $$
   ) q order by em limit 50;
 $$;
 
+-- A conta que o sistema tem para uma pessoa do Hub, para dizer ao time em que situação ela está quando o Hub a
+-- retira. Uma pessoa cabe numa conta só.
+create function public.conta_da_pessoa(p_sub uuid) returns uuid
+language sql stable security definer set search_path = public as $$
+  select user_id from hub_estado where hub_sub = p_sub;
+$$;
+
 create or replace function public.trocar_senha_pelo_time(p_user uuid, p_hash text) returns boolean
 language plpgsql security definer set search_path = public as $$
 declare
@@ -632,7 +714,13 @@ begin
 end $$;
 
 -- 11. Gravar o que o Hub disse ----------------------------------------------------------------------------
--- Igual à da primeira migração, com duas diferenças, marcadas com (*).
+-- Igual à da primeira migração, menos o que está marcado com (*).
+
+-- A conta deixou de ser de uma pessoa do Hub. Se ela já tinha virado, a senha guardada é daquela pessoa.
+create function public.senha_e_de_outra(p_user uuid) returns void
+language sql security definer set search_path = public as $$
+  update hub_convivencia set conta_do_hub = true where user_id = p_user and (estado = 'virou' or saiu_em is not null);
+$$;
 
 create or replace function public.gravar_estado_do_hub(
   p_user uuid, p_sub uuid, p_ativo boolean, p_papel text, p_nivel text, p_origem text, p_confirmada boolean,
@@ -656,6 +744,7 @@ begin
         on conflict (user_id) do update set hub_sub = excluded.hub_sub, versao = excluded.versao
           where coalesce(excluded.versao, 0) >= coalesce(hub_aviso_guardado.versao, 0);
     end if;
+    if not p_ativo then perform retirada_de_novo(p_user); end if;   -- (*)
     return 'retirada_local';
   end if;
   if found and atual.hub_sub is not null and atual.hub_sub <> p_sub then
@@ -663,6 +752,7 @@ begin
       delete from hub_aviso_guardado where user_id = p_user and hub_sub = p_sub;
       return 'outra_pessoa';
     end if;
+    perform senha_e_de_outra(p_user);   -- (*)
     if not tirar_identidade(p_user, atual.hub_sub::text) then
       perform encerrar_sessoes(p_user);
     end if;
@@ -675,6 +765,7 @@ begin
   end if;
 
   for ant in select * from hub_estado where hub_sub = p_sub and user_id <> p_user for update loop
+    perform senha_e_de_outra(ant.user_id);   -- (*)
     if not ant.ativo and ant.origem = 'local' then
       update hub_estado set hub_sub = null where user_id = ant.user_id;   -- a retirada local fica
     else
@@ -737,6 +828,7 @@ begin
     perform encerrar_sessoes(l.user_id);
     n := n + 1;
   end loop;
+  perform retirada_de_novo(user_id) from hub_estado where hub_sub = p_sub and not ativo and origem = 'local';
   -- Quem já estava inativa foi conferida agora: vai para o fim da fila do vigia.
   update hub_estado set conferido_em = now() where hub_sub = p_sub and not ativo and origem <> 'local';
   return n;
@@ -766,7 +858,15 @@ begin
   if n > 0 then falta := falta || to_jsonb(format('passo 3: %s pessoa(s) ainda no grupo', n)); end if;
   select count(*) into n from auth.identities where provider = 'custom:hub';
   if n > 0 then falta := falta || to_jsonb(format('passo 3: %s ligação(ões) com o Hub ainda nas contas', n)); end if;
-  select count(*) into n from hub_sessao h join auth.sessions s on s.id = h.session_id;
+  -- Sessão que devia ter acabado quando a pessoa saiu e o Auth ainda guarda: sem o gancho, ela voltaria a renovar.
+  -- Tenta apagar de novo; o que sobrar, conta.
+  begin
+    delete from auth.sessions s using hub_convivencia c where c.user_id = s.user_id and c.estado = 'fora'
+      and (coalesce(s.created_at, '-infinity') < c.saiu_em or exists (select 1 from hub_sessao h where h.session_id = s.id));
+  exception when others then null;
+  end;
+  select count(*) into n from auth.sessions s left join hub_convivencia c on c.user_id = s.user_id
+    where coalesce(s.created_at, '-infinity') < c.saiu_em or exists (select 1 from hub_sessao h where h.session_id = s.id);
   if n > 0 then falta := falta || to_jsonb(format('passo 3: %s sessão(ões) do Hub ainda abertas', n)); end if;
   select count(*) into n from hub_estado e join auth.users u on u.id = e.user_id
     where deve_bloquear(e.user_id) and coalesce(u.banned_until, '-infinity') <= now();
@@ -804,11 +904,12 @@ revoke execute on function public.situacao_da_conta(uuid), public.marcar_no_auth
   public.gancho_token(jsonb), public.encerrar_todas_as_sessoes(uuid), public.deve_bloquear(uuid), public.acertar_bloqueio(uuid),
   public.bloqueio_acompanha(), public.conferir_bloqueios(), public.liberar_para_o_hub(uuid), public.registrar_conta_do_hub(uuid),
   public.confirmar_senha_nova(uuid, uuid, text), public.concluir_virada(uuid, uuid, uuid), public.tirar_do_grupo(uuid, text),
-  public.pessoas_no_grupo(), public.pessoas_a_conferir(), public.conferir_desligamento(interval)
+  public.pessoas_no_grupo(), public.pessoas_a_conferir(), public.conferir_desligamento(interval),
+  public.identidade_social(uuid), public.retirada_de_novo(uuid), public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid)
   from public, anon, authenticated;
 
 grant execute on function public.gancho_token(jsonb) to supabase_auth_admin;
 grant execute on function public.situacao_da_conta(uuid), public.conferir_bloqueios(), public.liberar_para_o_hub(uuid),
   public.registrar_conta_do_hub(uuid), public.confirmar_senha_nova(uuid, uuid, text), public.concluir_virada(uuid, uuid, uuid),
   public.tirar_do_grupo(uuid, text), public.pessoas_no_grupo(), public.pessoas_a_conferir(),
-  public.conferir_desligamento(interval) to service_role;
+  public.conferir_desligamento(interval), public.conta_da_pessoa(uuid) to service_role;

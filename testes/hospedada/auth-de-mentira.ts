@@ -48,8 +48,10 @@ export class SupabaseDeMentira {
     if (alvo.startsWith("rpc/")) {
       if (!servico) return resposta(403, { message: "permission denied" });
       const nomes = Object.keys(corpo);
+      const lista = await this.db.query<{ l: boolean }>("select proretset as l from pg_proc where proname = $1 and pronamespace = 'public'::regnamespace", [alvo.slice(4)]);
+      if (lista.rows.length === 0) return resposta(404, { message: "função não existe" });
       const r = await this.db.query<{ r: unknown }>(`select to_jsonb(public.${alvo.slice(4)}(${nomes.map((n, i) => `${n} => $${i + 1}`).join(",")})) as r`, Object.values(corpo));
-      return resposta(200, alvo.endsWith("/identidades_hub") ? r.rows.map((l) => l.r) : r.rows[0]!.r); // a que devolve várias linhas vem como lista
+      return resposta(200, lista.rows[0]!.l ? r.rows.map((l) => l.r) : r.rows[0]!.r); // a que devolve várias linhas vem como lista
     }
     const valor = (v: unknown) => (v !== null && typeof v === "object" ? JSON.stringify(v) : v);
     if (metodo === "POST") {
@@ -80,7 +82,7 @@ export class SupabaseDeMentira {
   }
 
   protected async emitir(usuario: string, metodo: string, sessao: string, nasceuPor: string): Promise<Response> {
-    let claims: Obj = { sub: usuario, role: "authenticated", session_id: sessao, amr: [{ method: nasceuPor, timestamp: 1 }] };
+    let claims: Obj = { sub: usuario, role: "authenticated", session_id: sessao, amr: [{ method: nasceuPor, timestamp: Math.floor(this.agora / 1000) }] };
     if (this.ganchoLigado) {
       const r = await this.db.query<{ g: { claims?: Obj; error?: { http_code: number; message: string } } }>("select public.gancho_token($1::jsonb) as g", [JSON.stringify({ user_id: usuario, authentication_method: metodo, claims })]);
       const g = r.rows[0]!.g;
@@ -98,8 +100,13 @@ export class SupabaseDeMentira {
     const q = url.searchParams;
     if (rota.startsWith("/admin/") && !servico) return resposta(401, { msg: "sem permissão" });
     if (rota === "/admin/users") {
-      const r = await this.db.query<{ id: string }>("insert into auth.users (email, email_confirmed_at, encrypted_password) values ($1, now(), $2) returning id", [corpo.email, `$2a$10$${String(corpo.password)}`]);
-      return resposta(200, { id: r.rows[0]!.id });
+      // Sem senha no pedido, o Auth SORTEIA uma e a guarda embaralhada (internal/api/admin.go): a conta criada pelo
+      // administrador nunca fica com a senha vazia. Também nasce com a identidade "email" e com app_metadata.
+      const meta = { provider: "email", providers: ["email"], ...(corpo.app_metadata as Obj | undefined) };
+      const r = await this.db.query<{ id: string }>("insert into auth.users (email, email_confirmed_at, encrypted_password, raw_app_meta_data) values ($1, now(), $2, $3) returning id", [corpo.email, `$2a$10$${String(corpo.password ?? randomUUID())}`, JSON.stringify(meta)]);
+      const id = r.rows[0]!.id;
+      await this.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'email', $2)", [id, id]);
+      return resposta(200, { id });
     }
     if (rota.startsWith("/admin/custom-providers/") && metodo === "DELETE") {
       const havia = this.provedor !== null;

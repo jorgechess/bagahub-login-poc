@@ -86,6 +86,7 @@ drop function
   public.bloqueio_acompanha(), public.conferir_bloqueios(), public.liberar_para_o_hub(uuid),
   public.registrar_conta_do_hub(uuid), public.confirmar_senha_nova(uuid, uuid, text), public.concluir_virada(uuid, uuid, uuid),
   public.tirar_do_grupo(uuid, text), public.pessoas_no_grupo(), public.pessoas_a_conferir(),
-  public.conferir_desligamento(interval);
+  public.conferir_desligamento(interval), public.identidade_social(uuid), public.retirada_de_novo(uuid),
+  public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid);
 
 commit;

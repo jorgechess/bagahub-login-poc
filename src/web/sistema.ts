@@ -65,6 +65,15 @@ interface Sincronia {
 
 /** O que o Hub mostra ao time quando retira quem ainda usa só o login de sempre: a retirada lá não vale aqui. */
 export const ATENCAO_NAO_VIROU = "ainda não virou; retire também no próprio sistema";
+/** E quando a conta já estava bloqueada lá (saiu do grupo, ou o time a tinha retirado): definir uma senha não a devolve. */
+export const ATENCAO_BLOQUEADA = "já estava bloqueada no próprio sistema; para voltar a entrar, o time precisa liberar de novo lá";
+/** Por que uma conta não pode ser liberada, para o time ler. */
+const MOTIVO_DA_RECUSA: Record<string, string> = {
+  entrada_social: "a conta tem outra entrada social ligada (Google, por exemplo); tire essa ligação antes de liberar",
+  bloqueada: "a conta está bloqueada neste sistema; libere a retirada antes",
+  ja_virou: "a pessoa já entra pelo Hub",
+  sem_conta: "a conta não existe neste sistema",
+};
 
 export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   const app = criarApp(`sid_${cfg.sistema}`);
@@ -165,7 +174,9 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     let userId = e.conta_ref ?? null;
 
     if (!userId && e.ativo && e.estado_da_ligacao === "a_criar" && e.email_interno && e.nick) {
-      const novo = await admin.criarUsuario({ email: e.email_interno, email_confirm: true });
+      // hub_criou: a prova, para o banco, de que foi este servidor que acabou de criar a conta. O Auth sorteia uma
+      // senha para ela, então "sem senha" não serviria.
+      const novo = await admin.criarUsuario({ email: e.email_interno, email_confirm: true, app_metadata: { hub_criou: true } });
       if (!novo.ok || !novo.corpo.id) return { hubRespondeu: true, resultado: "conta não criada (o endereço já existe neste sistema)" };
       const perfil = await banco.inserir("perfis", { id: novo.corpo.id, nick: e.nick });
       // Conta sem login de sempre: nasce virada, com todas as proteções.
@@ -182,7 +193,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       // Sem conta prevista aqui (ligação apagada, ou acesso dado antes da ligação): limpa o que o hub_sub tinha.
       const l = await banco.rpc<number>("limpar_hub_sub", { p_sub: sub });
       if (!l.ok) return { hubRespondeu: true, erro: `limpeza não gravada (${l.status})` };
-      return { hubRespondeu: true, resultado: "sem conta prevista neste sistema" };
+      return { hubRespondeu: true, resultado: "sem conta prevista neste sistema", ...(await atencaoDaPessoa(sub)) };
     }
 
     const g = await banco.rpc<string>("gravar_estado_do_hub", {
@@ -203,14 +214,24 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       if (e.estado_da_ligacao !== "confirmada") {
         const l = await banco.rpc<number>("limpar_hub_sub", { p_sub: sub });
         if (!l.ok) return { hubRespondeu: true, erro: `limpeza não gravada (${l.status})` };
-        return { hubRespondeu: true, resultado: "a ligação não está confirmada no Hub e a conta é de outra pessoa: nada a gravar nela" };
+        return { hubRespondeu: true, resultado: "a ligação não está confirmada no Hub e a conta é de outra pessoa: nada a gravar nela", ...(await atencaoDaPessoa(sub)) };
       }
       // Confirmada, mas não mais nova que a que o sistema tem. Não é "entregue": aparece para o time. O Hub
       // tenta mais algumas vezes, com espera crescente, e desiste (hub.ts).
       return { hubRespondeu: true, conflito: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
     }
-    if (!e.ativo && naoVirou(await situacaoDe(userId))) return { hubRespondeu: true, resultado: g.corpo, atencao: ATENCAO_NAO_VIROU };
-    return { hubRespondeu: true, resultado: g.corpo };
+    return { hubRespondeu: true, resultado: g.corpo, ...(e.ativo ? {} : await atencaoDaConta(userId)) };
+  }
+
+  /** O Hub retirou a pessoa: sobra algo que só o time pode fazer neste sistema? */
+  async function atencaoDaConta(userId: string): Promise<{ atencao?: string }> {
+    const situacao = await situacaoDe(userId);
+    return naoVirou(situacao) ? { atencao: ATENCAO_NAO_VIROU } : situacao === "bloqueada" ? { atencao: ATENCAO_BLOQUEADA } : {};
+  }
+  /** O mesmo, quando o Hub já não diz qual é a conta (a ligação foi apagada lá). */
+  async function atencaoDaPessoa(sub: string): Promise<{ atencao?: string }> {
+    const r = await banco.rpc<string | null>("conta_da_pessoa", { p_sub: sub });
+    return r.ok && typeof r.corpo === "string" ? atencaoDaConta(r.corpo) : {};
   }
 
   /**
@@ -291,9 +312,14 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   async function virarSePreciso(userId: string, sub: string, acesso: string): Promise<{ ok: boolean; motivo?: string }> {
     const situacao = await situacaoDe(userId);
     if (situacao === "sem_resposta" || situacao === "nao_liberado") return { ok: false, motivo: "este sistema ainda não abriu a entrada pelo Hub para você; use o login de sempre" };
+    // Duas entradas ao mesmo tempo: a que conclui a virada encerra as outras sessões, inclusive a desta.
+    const continuaAberta = async () => ((await auth.usuario(acesso)).ok ? { ok: true } : { ok: false, motivo: "esta entrada foi encerrada por outra que você fez ao mesmo tempo; entre de novo" });
+    if (situacao === "virou") return continuaAberta();
     if (situacao !== "liberado") return { ok: true };
     const v = await banco.rpc<string>("concluir_virada", { p_user: userId, p_sub: sub, p_sessao: numeroDaSessao(acesso) });
-    if (v.ok && (v.corpo === "virou" || v.corpo === "ja_virou")) return { ok: true };
+    if (v.ok && v.corpo === "virou") return { ok: true };
+    if (v.ok && v.corpo === "ja_virou") return continuaAberta();
+    if (v.ok && v.corpo === "entrada_social") return { ok: false, motivo: "sua conta tem outra entrada social ligada; use o login de sempre e fale com o time" };
     if (v.ok && v.corpo === "espera_senha") return { ok: false, motivo: "falta criar a senha nova no Hub; até lá, use o login de sempre" };
     console.error(`[sistema ${cfg.sistema}] a virada da conta ${userId} não aconteceu: ${v.ok ? v.corpo : `erro ${v.status}`}`);
     return { ok: false, motivo: "não consegui concluir a mudança para o Hub; use o login de sempre e tente de novo" };
@@ -482,7 +508,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const f = await c.json();
     const r = await banco.rpc<{ liberado: boolean; hub_sub?: string | null; falta?: string }>("liberar_retirada_local", { p_user: String(f.user_id ?? "") });
     if (!r.ok) return json(c.res, 500, { liberado: false, erro: `liberação não gravada (${r.status})` });
-    if (r.corpo.falta === "senha") return json(c.res, 409, { liberado: false, erro: "esta conta foi criada pelo Hub e não tem login de sempre: defina uma senha para ela" });
+    if (r.corpo.falta === "senha") return json(c.res, 409, { liberado: false, erro: "a senha desta conta não é de quem a usa (ela nasceu pelo Hub ou mudou de pessoa): defina uma senha para ela voltar" });
     if (!r.corpo.liberado) return json(c.res, 404, { liberado: false });
     const s = r.corpo.hub_sub ? await sincronizar(r.corpo.hub_sub, "consulta") : { hubRespondeu: true, resultado: "sem estado anterior" };
     json(c.res, 200, { liberado: true, ...s });
@@ -494,7 +520,14 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const f = await c.json();
     const r = await banco.rpc<string>("liberar_para_o_hub", { p_user: String(f.user_id ?? "") });
     if (!r.ok) return json(c.res, 500, { erro: `não gravado (${r.status})` });
-    json(c.res, r.corpo === "liberado" ? 200 : 409, { resultado: r.corpo });
+    json(c.res, r.corpo === "liberado" ? 200 : 409, { resultado: r.corpo, ...(MOTIVO_DA_RECUSA[r.corpo] ? { motivo: MOTIVO_DA_RECUSA[r.corpo] } : {}) });
+  });
+
+  // Quem está no grupo e o que impede alguém de virar. "entrada_social": ligada depois da liberação.
+  app.get("/local/grupo", async (c) => {
+    if (!doTime(c)) return json(c.res, 401, { erro: "não autorizado" });
+    const pessoas = await noGrupo();
+    json(c.res, pessoas ? 200 : 500, pessoas ? { pessoas } : { erro: "não consegui ler quem está no grupo" });
   });
 
   /**

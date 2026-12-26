@@ -153,7 +153,7 @@ describe("as mensagens que os casos procuram são as que o banco do sistema devo
     expect(ler("sistema-a", "supabase", "migrations", "20261225000001_convivencia.sql")).toContain(MSG_S2_NAO_LIBERADA);
   });
   it("os casos da convivência e da volta atrás estão na lista", () => {
-    for (const id of ["3.convive.fora", "3.convive.virada", "3.convive.saida", "3.convive.bloqueio"]) expect(previstos.find((p) => p.id === id), id).toMatchObject({ pergunta: 3, nucleo: false });
+    for (const id of ["3.convive.fora", "3.convive.virada", "3.convive.saida", "3.convive.bloqueio", "3.convive.nova", "3.convive.social"]) expect(previstos.find((p) => p.id === id), id).toMatchObject({ pergunta: 3, nucleo: false });
   });
 });
 
