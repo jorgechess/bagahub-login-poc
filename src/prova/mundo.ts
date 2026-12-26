@@ -148,12 +148,12 @@ export class Mundo {
    * Liga a segunda etapa pelas páginas, com o código calculado aqui, como o aplicativo do celular faria. Devolve a
    * chave, ou null se o Hub não a deu.
    */
-  async ligarSegundaEtapa(nav: Navegador): Promise<{ chave: string | null; status: number }> {
-    const v = await nav.ir(`${urlWeb("hub")}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} });
+  async ligarSegundaEtapa(nav: Navegador, papel: Papel = "hub"): Promise<{ chave: string | null; status: number }> {
+    const v = await nav.ir(`${urlWeb(papel)}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} });
     const chave = /id="chave">([^<]+)</.exec(v.texto)?.[1] ?? null;
-    return chave ? { chave, status: (await this.confirmarSegundaEtapa(nav, chave)).status } : { chave: null, status: v.status };
+    return chave ? { chave, status: (await this.confirmarSegundaEtapa(nav, chave, papel)).status } : { chave: null, status: v.status };
   }
-  confirmarSegundaEtapa = (nav: Navegador, chave: string) => nav.ir(`${urlWeb("hub")}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoTotp(chave) } });
+  confirmarSegundaEtapa = (nav: Navegador, chave: string, papel: Papel = "hub") => nav.ir(`${urlWeb(papel)}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoTotp(chave) } });
 
   /** O primeiro dono: nasce pelo servidor, liga a segunda etapa, e quem lhe dá o papel é o banco, como no painel. */
   async semearDono(): Promise<void> {
@@ -178,13 +178,32 @@ export class Mundo {
   }
 
   private readonly timeDoSistema: Record<Sistema, Navegador> = { a: new Navegador(), b: new Navegador() };
-  /** Alguém do time de um sistema: conta que nunca vira, na lista do time, logada pelo login de sempre dela. */
+  /** A conta e o "celular" de quem é do time de cada sistema, para os casos que entram de novo como ele. */
+  readonly doTimeDoSistema = {} as Record<Sistema, { id: string; email: string; senha: string; chave: string }>;
+  /** Alguém do time de um sistema: conta que nunca vira, na lista do time, com o login de sempre e o celular dela. */
   private async semearTimeDoSistema(s: Sistema): Promise<void> {
     const conta = await this.contaNoSistema(s, "time_teste", "time_teste@exemplo.test", false);
-    this.sql(s, `insert into public.hub_time (user_id) values (${Mundo.uuid(conta.id)})`);
-    await this.timeDoSistema[s].ir(`${urlWeb(s)}/entrar-antigo`, { metodo: "POST", formulario: { identificador: conta.email, senha: conta.senha } });
+    await this.entrarComoTimeDoSistema(this.timeDoSistema[s], s, conta);
+    const etapa = await this.ligarSegundaEtapa(this.timeDoSistema[s], s);
+    if (!etapa.chave || etapa.status !== 200) throw new Error(`o time do sistema ${s} não conseguiu ligar a segunda etapa (${etapa.status})`);
+    this.doTimeDoSistema[s] = { ...conta, chave: etapa.chave };
+    // As duas chamadas do painel: a primeira mostra o aparelho e a hora, a segunda autoriza.
+    this.sql(s, `select public.autorizar_time_pelo_painel(${Mundo.uuid(conta.id)}, (public.autorizar_time_pelo_painel(${Mundo.uuid(conta.id)}) ->> 'fator_id')::uuid)`);
     const v = await this.timeDoSistema[s].ir(`${urlWeb(s)}/local/grupo`);
     if (v.status !== 200) throw new Error(`o time do sistema ${s} não conseguiu entrar (${v.status})`);
+  }
+  entrarComoTimeDoSistema = (nav: Navegador, s: Sistema, conta: { email: string; senha: string } = this.doTimeDoSistema[s]) =>
+    nav.ir(`${urlWeb(s)}/entrar-antigo`, { metodo: "POST", formulario: { identificador: conta.email, senha: conta.senha } });
+  /** As páginas da prova não renovam o token, que dura 1 hora. Antes do último grupo, que é o mais demorado, o time entra de novo. */
+  async renovarSessoesDoTime(): Promise<void> {
+    await this.entrarNoHub(this.equipe, this.dono.nick, this.dono.senha);
+    const hub = await this.confirmarSegundaEtapa(this.equipe, this.chaveDoDono);
+    if (hub.status !== 200) throw new Error(`o dono não conseguiu entrar de novo (${hub.status})`);
+    for (const s of ["a", "b"] as const) {
+      await this.entrarComoTimeDoSistema(this.timeDoSistema[s], s);
+      const v = await this.confirmarSegundaEtapa(this.timeDoSistema[s], this.doTimeDoSistema[s].chave, s);
+      if (v.status !== 200) throw new Error(`o time do sistema ${s} não conseguiu entrar de novo (${v.status})`);
+    }
   }
 
   async time<T = Record<string, unknown>>(caminho: string, corpo: unknown): Promise<{ status: number; corpo: T }> {

@@ -104,6 +104,7 @@ describe("páginas do Hub", () => {
       if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/AUT-A")) return [200, { authorization_id: "AUT-A", client: { id: "cli-a" } }];
       if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/AUT-B")) return [200, { authorization_id: "AUT-B", client: { id: "cli-b" } }];
       if (c.metodo === "GET" && c.caminho.endsWith("/oauth/authorizations/ANTIGA-A")) return [200, { redirect_url: `${retornoDoSistema("a")}?code=antigo` }];
+      if (c.caminho.includes("/rpc/senha_para_o_sistema")) return [200, null]; // a pessoa ainda não escolheu senha: nada a mandar
       if (c.metodo === "POST" && c.caminho.includes("/consent")) {
         consentimentos.push(c.corpo);
         const aprovou = (c.corpo as { action: string }).action === "approve";
@@ -648,7 +649,7 @@ describe("servidor do sistema: conferência da conta a cada entrada, aviso e ret
       for (const rota of ["retirar", "liberar", "senha", "social/tirar", "grupo/liberar", "grupo/tirar"]) {
         for (const ruim of ["conta-9", `${CONTA}&ativo=eq.true`, "*", null, 7, { a: 1 }]) expect((await pedir(`/local/${rota}`, { user_id: ruim, senha: "senha-boa-1" })).status, rota).toBe(400);
       }
-      expect(sb.teve("POST", "/rpc/").filter((c) => !c.caminho.includes("eh_do_time")).length).toBe(0);
+      expect(sb.teve("POST", "/rpc/").filter((c) => !c.caminho.includes("eh_do_time")).length).toBe(0); // nem à auditoria
       sb.chamadas = [];
       const todos = await pedir("/local/grupo/tirar-todos", {});
       expect(todos.status).toBe(200);

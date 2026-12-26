@@ -20,6 +20,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `agendar/` | O SQL que agenda o vigia de dentro, e o passo a passo para ligar e desligar todos. Fora das migrações de propósito |
 | `src/falso/` | Provedor falso, no papel do Google e do Discord, e o canal de avisos de mentira |
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
+| `roteiros/` | O que o time faz, passo a passo: liberar um jogador por vez, senha vencida com o Hub fora, dois donos, celular perdido |
 | `desinstalar/` | O roteiro para desligar tudo e tirar o Hub de um sistema, na ordem certa. Fora das migrações de propósito |
 | `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Essa ainda não rodou**: só foi ensaiada em memória (`testes/hospedada/`). Nunca publicar num projeto de verdade |
 | `testes/` | O que roda sem Docker: regras, páginas contra um Supabase de mentira e o SQL em banco de memória |
@@ -75,7 +76,7 @@ npm run busca     # procura segredo e chave nos arquivos
 
 O modo `sem-gatilho` não é uma chave do sistema: nem a migração nem os servidores sabem que ele existe. Quem muda o banco é a própria prova (`src/prova/modo.ts`), por dentro do contêiner local, e ela se recusa fora do GitHub Actions ou num banco que não seja local.
 
-**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos da convivência e da senha devem somar de 1 a 3 minutos no modo padrão, e os dos vigias, de 15 a 20, quase tudo espera de verdade. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 65.
+**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos da convivência e da senha devem somar de 1 a 3 minutos no modo padrão; os dos vigias, de 15 a 20; e a segunda leva (senha, segunda etapa e recusa do Hub), de 6 a 8, quase tudo espera de verdade. Com a subida do ambiente, de 45 a 60 minutos. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 75.
 
 ## Como ler o resultado
 
@@ -96,10 +97,10 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 0 | Três Supabase sobem juntos no mesmo executor, e o sistema aceita o Hub como provedor? | 0.1, 0.2a | |
 | 1 | Entrou no Hub uma vez: o segundo sistema abre sem senha? | 1 | 1h |
 | 2 | A senha embaralhada (bcrypt) de um sistema entra no Hub sem a pessoa trocar? | 2 | |
-| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.equipe.etapa; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
+| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.senha.provisoria, 3.senha.restaurada, 3.senha.criada, 3.senha.igual, 3.equipe.etapa, 3.equipe.senha, 3.equipe.celular, 3.equipe.sistema, 3.equipe.limite; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
 | 4 | Quem não é cadastrado, ou não tem acesso, fica de fora, inclusive aprovando direto pela API? | 4a, 4b, 4f, 4g | 4c, 4d, 4e, 4h, 4i |
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
-| 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e, 6.vigia.agenda, 6.vigia.dupla, 6.vigia.sistema, 6.vigia.hub, 6.vigia.protecao, 6.vigia.senha, 6.vigia.fora |
+| 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e, 6.vigia.agenda, 6.vigia.dupla, 6.vigia.sistema, 6.vigia.hub, 6.vigia.protecao, 6.vigia.senha, 6.vigia.recusa, 6.vigia.fora |
 
 **Últimas execuções** (Auth v2.200.0):
 
@@ -143,7 +144,7 @@ Qualquer pessoa pode falar direto com o Auth de um sistema e com a API de dados 
 Quem sabe a senha antiga de uma conta ainda não ligada consegue abrir a sessão da primeira ligação. Ela não lê nada, mas falava com o Auth, e podia trocar a senha e o e-mail. Exigir a senha atual não resolve: ele a conhece. O gatilho em `auth.users` recusa a troca de senha, e-mail ou telefone enquanto a primeira ligação está pendente, enquanto existe na conta alguma sessão que não nasceu pelo Hub, enquanto a reserva está ligada, e por 2 minutos depois de qualquer dessas situações acabar (um pedido já em curso no Auth não pode passar).
 
 - **A dona troca a senha no Hub**, e só lá (ver "Uma senha só"). O e-mail ela troca no sistema, dentro pelo Hub, passados os 2 minutos da primeira ligação. A troca de e-mail precisa ser pedida com PKCE: sem ele, o Auth abre uma sessão no fim da confirmação, o gancho a nega e a troca é desfeita.
-- **O time** usa a função `trocar_senha_pelo_time`, que vale sempre e encerra as sessões da conta. A API de administrador do Auth também é recusada nas situações acima.
+- **O time**, para quem já virou, manda trocar **no Hub** (`/equipe/senha`): a senha dela é a de lá. Para quem usa o login de sempre, define uma no sistema (`/local/senha`). Por baixo, no sistema, trabalha a função `trocar_senha_pelo_time`, que vale nas situações acima e encerra as sessões da conta; posta à mão numa conta que virou, a senha fica marcada como vencida. A API de administrador do Auth também é recusada nas situações acima.
 - **O que isto não fechava:** a senha antiga abria a reserva até ser trocada. Com a convivência instalada, a virada exige a senha nova.
 
 ### Os dois logins convivendo
@@ -187,6 +188,9 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 - **Quem não recebeu percebe.** Em toda consulta o Hub diz o número da senha que vale. O sistema que está atrás para de aceitar a antiga na reserva, encerra as sessões da conta e pede a nova. Vale também para um sistema restaurado de uma cópia.
 - **A escolha escrita:** um sistema que não recebeu o envio **e** não consegue perguntar ao Hub não tem como saber da troca, e a reserva dele ainda abre com a senha de antes. O Hub mostra isso ao time em `/equipe/senhas`. O contrário (recusar a troca enquanto um sistema estiver fora do ar) deixaria a pessoa presa a uma senha que pode ter vazado.
 - **Conta criada pelo Hub** abre a reserva a partir do momento em que a pessoa escolhe a senha dela. **Conta que mudou de pessoa** não abre com a senha da anterior.
+- **Senha fácil não passa**, onde quer que uma senha seja escolhida: comum, sequência, só números ou o próprio nick, com os disfarces de sempre (`src/lib/senhas-comuns.ts`). Tudo é conferido no próprio servidor. O que isso **não** pega: uma senha forte que vazou em outro site. A proteção do Supabase contra senha vazada só age quando a senha em claro passa pelo Auth, e aqui ele recebe só o embaralhado.
+- **Nem a senha que ela já usava no sistema.** O sistema manda ao Hub só o tempero do embaralhado de lá; o Hub embaralha a nova com ele e pergunta se deu igual. Nem a senha nem o embaralhado de lá viajam. Sistema que não responde não segura a troca: nesse caso não há como saber.
+- **A pessoa é avisada** quando a equipe põe uma provisória na conta dela: na tela, ao entrar e na conta, por 30 dias, sem como dispensar. Quem usasse a provisória no lugar dela não apaga o aviso.
 - **O time manda trocar** em `/equipe/senha`, com ou sem uma provisória. A provisória não vai a sistema nenhum, e a pessoa não pode voltar para a senha de antes.
 
 | Parou em | No Hub vale | No sistema vale | Quem resolve |
@@ -200,9 +204,10 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 ### O time, com segunda etapa
 
 - **No Hub**, papel de equipe e de dono vale só na sessão que passou pelo código do celular. Quem confere é o banco (`papel_em_vigor`), pela sessão e pelo aparelho que um dono autorizou. Só com a senha, a conta de um dono é a de um jogador.
-- **Só um dono dá papel**, e só a quem já ligou a segunda etapa. Nem a chave do servidor muda papel. O primeiro dono é nomeado no painel do banco (`nomear_dono_pelo_painel`).
+- **Só um dono dá papel**, e só a quem já ligou a segunda etapa. Nem a chave do servidor muda papel. Antes, ele vê quando o aparelho foi ligado e confere com a pessoa; sem dizer qual aparelho viu, nada muda. O primeiro dono é nomeado no painel do banco (`nomear_dono_pelo_painel`).
+- **A senha de quem é do time** só muda na sessão que passou pelo código. Quem confere é o banco.
 - **Perdeu o celular:** um dono tira a segunda etapa, e a pessoa sai do time. Ela entra como jogador, liga o aparelho novo, e um dono devolve o papel depois de conferir com ela. Dono único: pelo painel do banco. Por isso convém ter dois.
-- **No sistema**, o time entra com o login de sempre, com a conta dele, e precisa estar em `hub_time`. A chave única no cabeçalho deixou de valer. Conta do time não vira para o Hub: ela é a que age quando o Hub cai, e assim ninguém do Hub consegue tomar a conta de quem manda no sistema.
+- **No sistema**, o time entra com o login de sempre, com a conta dele, e com o código do celular. As duas coisas moram no Auth do próprio sistema: funcionam com o Hub fora do ar. Precisa estar em `hub_time`, com o aparelho conferido por um colega ou pelo painel do banco. Perdeu o celular: um colega tira e autoriza o novo; ficou sozinho, o painel. Os passos estão em `roteiros/equipe.md`. A chave única no cabeçalho deixou de valer. Conta do time não vira para o Hub: ela é a que age quando o Hub cai, e assim ninguém do Hub consegue tomar a conta de quem manda no sistema.
 
 | Caso (modo com-gatilho) | O que faz | Controle |
 |---|---|---|
@@ -210,6 +215,16 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 | 3.senha.direta | Quatro trocas por fora: no Hub e no sistema, pela pessoa e pelo administrador | A troca pela página, na mesma conta, passou |
 | 3.senha.atraso | Corta o caminho, troca, vê a diferença na lista do time, religa e espera | As senhas estavam iguais antes e ficam diferentes no corte |
 | 3.equipe.etapa | O dono só com a senha abre uma rota do time e tenta ligar outro aparelho | Com o código do aparelho dele, a rota abre |
+| 3.senha.provisoria | O time põe uma provisória: a de antes não entra, ela não abre sistema nenhum, a tela avisa, e a nova chega | A pessoa troca e entra |
+| 3.senha.restaurada | Põe o sistema de volta na senha de antes, como uma cópia faria, e abre uma página | As senhas estavam iguais antes e ficaram diferentes |
+| 3.senha.criada | Conta que o Hub mandou criar: a senha escolhida chega e abre a reserva; a do cadastro, não | A pessoa entra pelo Hub |
+| 3.senha.igual | Tenta usar como nova a senha que já usa no sistema | Outra senha passa |
+| 3.equipe.senha | Dá um papel sem ver o aparelho; e troca a senha de alguém do time só com a senha | Vendo o aparelho, o papel vale; com o código, a troca passa |
+| 3.equipe.celular | O dono tira o aparelho perdido: some do Auth, a sessão antiga não age, e o novo só vale autorizado | Antes, a pessoa agia; depois de autorizada, volta a agir |
+| 3.equipe.sistema | O time do sistema, só com a senha, tenta agir e ligar outro aparelho | Com o código, age |
+| 3.equipe.limite | Quarenta códigos errados direto na API do Auth. Sem limite no Auth local sai **parcial**: falta medir no hospedado | Passado um minuto, o código certo entra |
+
+**O limite de tentativas do código.** Pelas páginas, cinco erros acabam com a sessão. Direto na API do Auth, quem segura é ele: 15 pedidos por minuto, com até 30 de uma vez, por endereço de rede, sem ajuste. Quem já tem a senha de alguém do time e troca de endereço pode tentar por dias. O gancho que contaria os erros por conta só existe nos planos mais caros do Supabase.
 
 **Nada disto rodou ainda contra o Supabase.** Em memória, `testes/hospedada/senha-nos-dois-lugares.test.ts` liga os três servidores de verdade aos três bancos de verdade, com o Auth imitado.
 
@@ -218,7 +233,7 @@ Na primeira entrada pelo Hub a pessoa digita a senha que já usava, o Hub exige 
 O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendada em cada banco acorda o vigia dele a cada 30 segundos; ele trabalha e some. O que ele precisa lembrar mora no banco: a contagem de falhas, o último sinal, o que o time já sabe.
 
 - **O do Hub** (`src/vigia/hub.ts`) entrega avisos e senhas que não chegaram de primeira, e mede o que está errado.
-- **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos.
+- **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas **seguidas** em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos. Uma resposta no meio, ou mais de 2 minutos sem ninguém olhar, recomeça a conta. **Recusa não é queda:** se o Hub responde que a chave está errada, que o sistema está desativado ou que falta uma migração, a reserva não liga sozinha, e o aviso diz a causa.
 - **O de fora** (`src/vigia/fora.ts`), feito para a Vercel, roda a cada minuto e só pergunta "os vigias deram sinal?". Tem uma chave que não abre mais nada. Não tem memória: guarda o que já disse nos bancos que vigia.
 - **Os 3 minutos do de fora** contam com a Vercel chamando em qualquer ponto do minuto: entre duas chamadas podem passar quase 120 segundos. Por isso, quando vê um sinal de 40 a 120 segundos, ele não vai embora: olha de 10 em 10 segundos até o sinal se renovar ou vencer. Se a Vercel pular uma chamada (ela avisa que pode), o prazo passa disso.
 - **Duas execuções ao mesmo tempo** são esperadas. Uma pega a vez, por 45 segundos renováveis; a outra sai sem fazer nada. Quem perdeu a vez no meio não consegue gravar.
@@ -232,6 +247,7 @@ O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendad
 | O vigia do Hub | O que falhou na primeira entrega não é reenviado: acesso novo não chega. A consulta do sistema cobre a retirada | Cada sistema, em até 3 minutos. O de fora também |
 | Os de dentro, todos | As linhas acima, juntas | O de fora, em até 3 minutos |
 | O de fora | Nada muda para ninguém | O dia sem o recado dele ("tudo certo", depois das 9 horas de Brasília) |
+| Nada: o Hub responde, mas recusa o sistema | A reserva não liga, e a que uma queda ligou não desliga. Quem entra pelo Hub pode parar de ler em até 4 minutos: acertar a causa ou ligar a reserva à mão | O do sistema, em até 30 segundos |
 | O Hub, com o vigia do sistema de pé | A reserva liga em até cerca de 2 min 30 s. Se uma ligada à mão estava valendo e vence no meio, a automática entra no lugar; se o time a desligou, fica desligada | O do sistema, na mesma volta |
 
 Quem não virou para o Hub não é afetado por nenhuma dessas linhas.
@@ -248,6 +264,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 | 6.vigia.hub | Tira a tarefa do Hub com uma retirada que falhou na primeira entrega | A pessoa lia antes; o aviso sai quando a tarefa volta |
 | 6.vigia.protecao | Desliga os gatilhos de um sistema | Não tem: o fechamento da entrada é medido no 3.fecha |
 | 6.vigia.senha | Corta o caminho e troca a senha (o teste envelhece o envio em 5 minutos) | A senha chega quando o caminho volta |
+| 6.vigia.recusa | Desativa o sistema no Hub por mais de 2 minutos | Religado, o aviso de volta sai |
 | 6.vigia.fora | Tira as três tarefas e chama o vigia de fora, sem memória, a cada 30 segundos | Com todos vivos, ele não vê ninguém parado |
 
 **Nenhum deles rodou ainda contra o Supabase.** O 6.vigia.fora chama o código do vigia de fora de dentro da prova, e não pela Vercel; e a tarefa agendada, na prova, acorda o servidor da prova, e não a função do Supabase.
@@ -310,7 +327,8 @@ Quem prova o resto é a execução com os três Supabase.
 
 - O servidor web é mínimo (`node:http`, sessão em memória) e as chamadas ao Supabase são HTTP puro. Serve para o teste, não para uso.
 - Um sistema ligado recebe o embaralhado da senha de cada pessoa que tem acesso a ele, e ela é a mesma do Hub. Quem roubar o banco de um sistema pode tentar adivinhar senhas fracas fora do ar e usá-las no Hub. Ligar um sistema de terceiro pede essa conversa antes.
-- O time do sistema entra só com a senha dele: a segunda etapa existe no Hub, não no sistema.
+- As rotas do time respondem JSON: falta uma tela para elas, no Hub e no sistema.
+- O endereço de cada sistema, o do Hub e os que o vigia de fora olha têm de ser `https://`; só `localhost` e `127.0.0.1` escapam. Endereço errado para o servidor na subida, com o nome do que está errado.
 - Um sistema ligado ao Hub consegue ler a conta da pessoa no Hub com o token que recebe (`GET /auth/v1/user`), inclusive as identidades que ela ligou. O teste 4h mede isso.
 - A conferência da conta mora no banco do sistema (ver "Onde mora a conferência da conta"); a do servidor é a segunda. O que continua só no servidor do sistema ou do Hub, e pode ser pulado por quem fala direto com o Auth: a página de consentimento (quem barra é o gancho do token do Hub), a checagem de colisão ao cadastrar e ao confirmar conta (quem barra é o banco do sistema), a renovação da conferência a cada 60 segundos (sem ela a trava fecha sozinha em 240) e a faxina.
 - Sessão aberta antes de a migração entrar não está registrada: não lê, não renova e não troca a senha. Ainda assim, numa instalação real, encerrá-las todas na virada: enquanto existem, falam com o Auth. E cadastrar o Hub como provedor só depois da migração.

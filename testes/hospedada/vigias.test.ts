@@ -78,11 +78,11 @@ describe("os vigias", { timeout: 40_000 }, () => {
     for (const p of [H, S.a, S.b]) {
       p.tropeco = null;
       p.noAr = true;
-      await p.db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, dia_certo = null");
+      await p.db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, dia_certo = null, fora_em = null");
     }
     await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from hub_vigia_dos_sistemas; delete from auth.users; delete from auth.sessions");
     for (const s of ["a", "b"] as const) {
-      await S[s].db.exec(`delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_queda set falhas = 0, primeira_falha = null, armou = false, acertado = null; ${SQL_ADIANTA_A_VOLTA}`);
+      await S[s].db.exec(`delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = false, armou = false, acertado = null; ${SQL_ADIANTA_A_VOLTA}`);
       expect((await cortar(s, false)).status).toBe(200);
     }
     // Duas voltas de cada um, como num dia comum: todos já deram sinal, e cada um já ouviu o outro.
@@ -241,6 +241,109 @@ describe("os vigias", { timeout: 40_000 }, () => {
     expect(reservaNaHora).toBe(true); // ela já estava retirada quando a reserva foi desligada
     expect(await reserva()).toBe(false);
     expect(await antigo(p)).toBe(false);
+  });
+
+  it("o Hub tropeça de vez em quando, e a leitura falha sempre que ele volta: tropeços separados nunca viram queda", async () => {
+    S.a.tropeco = (c) => (c.includes("queda_proximas") ? new Response("{}", { status: 500 }) : null);
+    for (let i = 0; i < 8; i++) {
+      H.noAr = i % 2 === 1;
+      await tempo(30);
+      await volta("a");
+    }
+    expect(await reserva()).toBe(false);
+    expect((await novos()).filter((t) => /O Hub não responde/.test(t))).toEqual([]);
+  });
+
+  describe("o Hub responde, mas RECUSA: não é queda", () => {
+    const casos: [string, () => Promise<unknown> | void, () => Promise<unknown> | void, RegExp][] = [
+      ["a chave do sistema mudou", () => H.db.query("update sistemas set chave_hash = 'outra' where id = 'a'"), () => H.db.query("update sistemas set chave_hash = $1 where id = 'a'", [hashDaChave("chave-a")]), /a chave deste sistema no Hub não confere/],
+      ["o sistema foi desativado", () => H.db.exec("update sistemas set ativo = false where id = 'a'"), () => H.db.exec("update sistemas set ativo = true where id = 'a'"), /este sistema está desativado no Hub/],
+      ["falta a migração do vigia no Hub", () => void (H.tropeco = (c) => (c.includes("sinal_do_vigia") ? new Response(JSON.stringify({ code: "PGRST202", message: "Could not find the function" }), { status: 404 }) : null)), () => void (H.tropeco = null), /falta uma migração lá/],
+      ["a chave pública não vale", () => void (H.tropeco = () => new Response(JSON.stringify({ message: "Invalid API key" }), { status: 401 })), () => void (H.tropeco = null), /a chave pública do Hub guardada neste sistema não vale/],
+    ];
+    for (const [nome, quebrar, consertar, causa] of casos) {
+      it(`${nome}: o time ouve a causa em 30 segundos, a reserva NÃO liga sozinha, e o time pode ligá-la`, async () => {
+        await quebrar();
+        try {
+          expect(await ateAvisar(causa, ["a", "b"])).toBe(30);
+          for (let i = 0; i < 10; i++) {
+            await tempo(30);
+            await volta("a", "b");
+          }
+          expect(await reserva()).toBe(false);
+          const depois = (await novos()).filter((t) => t.includes("sistema A"));
+          expect(depois.join()).not.toMatch(/O Hub não responde ao sistema A|Isto não é queda/); // nem a frase errada, nem repetida
+          await S.a.db.exec("update hub_reserva set ligado = true, motivo = 'manual', expira_em = now() + interval '1 hour'");
+          await volta("a");
+          expect(await reserva()).toBe(true);
+        } finally {
+          await consertar();
+        }
+        expect(await ateAvisar(/VOLTOU AO NORMAL. O aviso era: O Hub está no ar, mas recusa o sistema A/, ["a", "b", "hub"])).toBeLessThanOrEqual(90);
+      });
+    }
+    it("ele caiu, a reserva ligou, e ele volta recusando: a reserva fica, e só desliga quando ele atender", async () => {
+      const p = await pessoa("ana_teste");
+      H.noAr = false;
+      await ateAvisar(/A reserva está ligada/, ["a"]);
+      await H.db.exec("update sistemas set chave_hash = 'outra' where id = 'a'");
+      H.noAr = true;
+      try {
+        expect(await ateAvisar(/recusa o sistema A.*Ela está ligada/, ["a"])).toBe(30);
+        expect(await reserva()).toBe(true);
+        expect(await antigo(p)).toBe(true); // ninguém fica trancado por causa disso
+      } finally {
+        await H.db.query("update sistemas set chave_hash = $1 where id = 'a'", [hashDaChave("chave-a")]);
+      }
+      await volta("a");
+      expect(await reserva()).toBe(false);
+    });
+    it("um tropeço do banco do próprio sistema não conta como queda do Hub", async () => {
+      S.a.tropeco = (c) => (c.includes("vigia_idade_s") ? new Response("{}", { status: 500 }) : null);
+      for (let i = 0; i < 5; i++) {
+        await tempo(30);
+        await volta("a", "b", "hub");
+      }
+      expect(await um(S.a.db, "select falhas from hub_queda")).toBe(0);
+      expect(await reserva()).toBe(false);
+    });
+  });
+
+  it("o Hub volta depois de uma hora: o sistema não acusa o vigia dele antes da primeira volta; se ele não vier mesmo, acusa", async () => {
+    H.noAr = false;
+    for (let i = 0; i < 6; i++) {
+      await tempo(30);
+      await volta("a", "b");
+    }
+    await tempo(3600);
+    await volta("a", "b");
+    H.noAr = true;
+    await novos();
+    await volta("a", "b"); // o sistema chega antes da tarefa do Hub
+    await tempo(30);
+    await volta("a", "b", "hub");
+    for (let i = 0; i < 6; i++) {
+      await tempo(30);
+      await volta("a", "b", "hub");
+    }
+    expect((await novos()).join()).not.toMatch(/PROBLEMA[^\n]*O vigia do Hub/);
+    // O Hub cai e volta, e o vigia dele não: aí é verdade.
+    H.noAr = false;
+    await tempo(30);
+    await volta("a", "b");
+    H.noAr = true;
+    expect(await ateAvisar(/PROBLEMA: O vigia do Hub/, ["a", "b"])).toBeLessThanOrEqual(180);
+  });
+
+  it("a senha guardada para uma virada some na volta seguinte ao fim dos 15 minutos", async () => {
+    const c = await um<string>(S.a.db, "insert into auth.users (email) values ('x@exemplo.test') returning id");
+    await S.a.db.query("insert into hub_virada (user_id, hub_sub, senha_hash, confirmada_em) values ($1, gen_random_uuid(), 'x', now() - interval '14 minutes')", [c]);
+    const guardadas = () => um<number>(S.a.db, "select count(*)::int from hub_virada");
+    await volta("a");
+    expect(await guardadas()).toBe(1);
+    await S.a.db.exec("update hub_virada set confirmada_em = confirmada_em - interval '1 minute'");
+    await volta("a");
+    expect(await guardadas()).toBe(0);
   });
 
   it("a reserva vence com o Hub ainda fora: o time ouve que ninguém entra, e só ele a liga de novo", async () => {
@@ -493,6 +596,81 @@ describe("os vigias", { timeout: 40_000 }, () => {
       for (const p of [H, S.a, S.b]) p.noAr = true;
       await olhar();
       expect(mensagens(await novos(), /VOLTOU AO NORMAL. O aviso era: O banco do Hub/)).toBe(1);
+    });
+    it("o lembrete de 24 horas sai, mesmo que nessa hora um banco tenha acabado de voltar sem saber de nada", async () => {
+      await tempo(180);
+      await volta("b", "hub");
+      await olhar();
+      expect((await novos()).join()).toContain("PROBLEMA: O vigia do sistema A");
+      for (let i = 0; i < 23; i++) {
+        await tempo(3600);
+        await volta("b", "hub");
+        await olhar();
+      }
+      expect((await novos()).filter((t) => t.includes("sistema A está há"))).toEqual([]);
+      await tempo(3600);
+      await volta("b", "hub");
+      await H.db.exec("delete from hub_vigia_problema; update hub_vigia set fora_em = null"); // o Hub, restaurado, não lembra de nada
+      await olhar();
+      const t = (await novos()).filter((x) => x.startsWith("[vigia de fora]")).join();
+      expect(t).toContain("CONTINUA: O vigia do sistema A");
+      expect(t).not.toContain("PROBLEMA: O vigia do sistema A");
+      await tempo(60);
+      await volta("b", "hub");
+      await olhar();
+      expect((await novos()).filter((x) => x.startsWith("[vigia de fora]")).join()).not.toContain("O vigia do sistema A"); // e uma vez só
+    });
+    it("problema que acaba e reaparece enquanto um banco está fora: é avisado de novo, e continua devido se a mensagem não sair", async () => {
+      /** Só o que o vigia de FORA disse: o do Hub também fala do sistema A. */
+      const deFora = async () => (await novos()).filter((x) => x.startsWith("[vigia de fora]")).join();
+      const andar = async (s: number, vivos: ("hub" | Sistema)[]) => {
+        await tempo(s);
+        await volta(...vivos);
+        await olhar();
+      };
+      await olhar();
+      await andar(180, ["b", "hub"]); // o A parou: todos ouvem, e os três bancos lembram
+      expect(await deFora()).toContain("PROBLEMA: O vigia do sistema A");
+      S.b.noAr = false; // o B cai lembrando disso
+      await andar(60, ["a", "hub"]);
+      await andar(61, ["a", "hub"]);
+      expect(await deFora()).toContain("VOLTOU AO NORMAL. O aviso era: O vigia do sistema A");
+      await tempo(150); // o A para de novo, e o B volta
+      S.b.noAr = true;
+      await volta("b", "hub");
+      const certo = destino;
+      destino = { tipo: "json", url: `${canal}/nao-existe` };
+      await olhar(); // e nessa hora o canal não aceita
+      destino = certo;
+      await novos();
+      await tempo(60);
+      await volta("b", "hub");
+      await olhar();
+      expect(await deFora()).toContain("PROBLEMA: O vigia do sistema A");
+      await tempo(60);
+      await volta("b", "hub");
+      await olhar();
+      expect(await deFora()).not.toContain("O vigia do sistema A");
+    });
+    it("enquanto espera por um, o que acontece com os outros também é visto: ninguém é dado por parado com uma leitura velha", async () => {
+      await olhar();
+      await novos();
+      // O A está na dúvida (100 s). O B acaba de vencer (125 s), mas volta logo depois da primeira olhada.
+      await S.a.db.exec("update hub_vigia set ultimo_sinal = now() - interval '100 seconds'");
+      await S.b.db.exec("update hub_vigia set ultimo_sinal = now() - interval '125 seconds'");
+      const r = await olhar(async (s) => {
+        await tempo(s);
+        await volta("b", "hub");
+      });
+      expect(r.parados).toEqual(["sinal:do sistema A"]);
+      // E o contrário: quem estava bem e cai durante a espera aparece nesta mesma execução.
+      for (const p of [H, S.a, S.b]) await p.db.exec("delete from hub_vigia_problema; update hub_vigia set ultimo_sinal = now()");
+      await S.a.db.exec("update hub_vigia set ultimo_sinal = now() - interval '100 seconds'");
+      const q = await olhar(async (s) => {
+        await tempo(s);
+        S.b.noAr = false;
+      });
+      expect(q.parados).toContain("banco:do sistema B");
     });
     it("um banco que volta sem saber do que já foi dito não faz o aviso se repetir", async () => {
       await olhar();

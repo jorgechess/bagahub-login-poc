@@ -4,7 +4,7 @@
 
 ## 1. O vigia de dentro (no Hub e em cada sistema)
 
-**Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele conclui que o Hub está fora e liga a reserva.
+**Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
 1. As migrações, até `20261226000001_vigia.sql`: a do Hub antes da de qualquer sistema.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
@@ -34,7 +34,7 @@
 ## 2. O vigia de fora (na Vercel)
 
 1. Em cada banco, no painel: `select public.vigia_nova_chave();`. Ela aparece uma vez.
-2. Na Vercel, no ambiente de produção: `CRON_SECRET` (16 caracteres ou mais), `AVISO_TIPO`, `AVISO_URL` e `VIGIADOS`:
+2. Na Vercel, no ambiente de produção: `CRON_SECRET` (16 caracteres ou mais), `AVISO_TIPO`, `AVISO_URL` e `VIGIADOS` (só endereços `https://`):
 
    ```
    [{"nome":"do Hub","api":"<endereço>","anon":"<chave pública>","chave":"<a do passo 1>"},
@@ -56,7 +56,14 @@ Nesta ordem, para ninguém avisar de uma parada que foi pedida.
    select cron.unschedule('hub-vigia-historico');
    ```
 
-   Se só um sistema sai, o vigia do Hub avisa que ele parou: marque o sistema como inativo no Hub antes.
+   **Se só um sistema sai**, o Hub e os outros continuam. Primeiro esvazie o grupo dele (`desinstalar/sistema.sql`, passos 1 a 3): marcar inativo fecha a entrada pelo Hub. Depois, nesta ordem:
+
+   1. tire o sistema da lista `VIGIADOS`, na Vercel, e publique de novo;
+   2. no banco **do sistema**, rode as duas linhas acima;
+   3. **só então**, e em até 2 minutos, para o vigia do Hub não avisar que ele parou, marque-o inativo no banco **do Hub**: `update public.sistemas set ativo = false where id = '<letra>';`
+   4. no banco do sistema, confira que a reserva está desligada: `select public.reserva_ligada();` tem de dar falso. Se der verdadeiro, desligue-a antes de seguir: ninguém mais a desligaria.
+
+   Ao contrário (inativo antes), o vigia do sistema continua acordando a cada 30 segundos e avisa o time de que o Hub o recusa.
 3. **Os segredos no cofre de cada banco:**
 
    ```sql

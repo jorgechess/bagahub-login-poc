@@ -14,7 +14,8 @@ create table public.hub_vigia (
   ultimo_sinal timestamptz,
   voltas       bigint not null default 0,
   chave_de_fora text,          -- resumo da chave do vigia de fora; nulo = ninguém de fora pergunta
-  dia_certo    date            -- o último dia em que o vigia de fora mandou o recado diário
+  dia_certo    date,           -- o último dia em que o vigia de fora mandou o recado diário
+  fora_em      timestamptz     -- a última vez que o vigia de fora contou a este banco o que viu
 );
 insert into public.hub_vigia (id) values (true);
 
@@ -136,11 +137,28 @@ begin
   return (select jsonb_build_object('idade_s', vigia_idade_s(), 'dia_feito', coalesce(dia_certo >= vigia_dia(), false)) from hub_vigia where id);
 end $$;
 
+-- Cada item leva também "anterior_s": há quantos segundos o vigia de fora tinha falado com ESTE banco pela última vez
+-- (nulo = nunca). É o que lhe diz qual banco ficou de fora por um tempo e guarda uma lembrança velha.
 create function public.vigia_de_fora(p_chave text, p_medidos jsonb, p_problemas jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  s     numeric;
+  itens jsonb;
+begin
+  perform vigia_exigir_chave(p_chave);
+  itens := vigia_problemas('fora', p_medidos, p_problemas);   -- trava a linha: uma conferência por vez
+  select round(extract(epoch from now() - fora_em)::numeric, 1) into s from hub_vigia where id;
+  update hub_vigia set fora_em = now() where id;
+  return (select coalesce(jsonb_agg(x || jsonb_build_object('anterior_s', s)), '[]'::jsonb) from jsonb_array_elements(itens) x);
+end $$;
+
+-- Este banco acha que o time já sabe, mas o que ele lembra é de outra vez: o problema acabou e voltou enquanto ele estava
+-- fora do ar. Volta a contar como não avisado até a mensagem sair, e fica reservado para quem chamou, que vai mandá-la.
+create function public.vigia_de_fora_esquecer(p_chave text, p_chaves jsonb) returns void
 language plpgsql security definer set search_path = public as $$
 begin
   perform vigia_exigir_chave(p_chave);
-  return vigia_problemas('fora', p_medidos, p_problemas);
+  update hub_vigia_problema set avisado_em = null, enviando_ate = now() + interval '50 seconds', desde = now() where dono = 'fora' and p_chaves ? chave;
 end $$;
 
 create function public.vigia_de_fora_avisou(p_chave text, p_chaves jsonb, p_certo boolean) returns void
@@ -176,11 +194,11 @@ end $$;
 revoke execute on function public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
   public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean), public.vigia_exigir_chave(text), public.vigia_dia(),
   public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
-  public.vigia_de_fora_dia(text, boolean), public.vigia_nova_chave() from public, anon, authenticated, service_role;
+  public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb), public.vigia_nova_chave() from public, anon, authenticated, service_role;
 grant execute on function public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
   public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean) to service_role;
 grant execute on function public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
-  public.vigia_de_fora_dia(text, boolean) to anon, authenticated, service_role;
+  public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb) to anon, authenticated, service_role;
 
 -- <<< FIM DA PARTE COMUM -----------------------------------------------------------------------------------------
 
@@ -188,8 +206,11 @@ grant execute on function public.vigia_sinal(text), public.vigia_de_fora(text, j
 -- perdem quando a tarefa termina, e não dependem de qual execução viu cada falha.
 create table public.hub_queda (
   id             boolean primary key default true check (id),
-  falhas         int not null default 0,
+  falhas         int not null default 0,           -- seguidas: uma resposta do Hub, ou 2 minutos sem ninguém olhar, recomeça
   primeira_falha timestamptz,
+  ultima_falha   timestamptz,
+  no_ar_desde    timestamptz,                      -- desde quando o Hub responde sem falhar; nulo = a última tentativa falhou
+  por_acertar    boolean not null default false,   -- houve falha, e o estado de todos ainda não foi acertado com ele
   armou          boolean not null default false,   -- a reserva automática liga uma vez por queda; depois, só o time
   acertado       uuid,                             -- na volta do Hub: até qual conta o estado já foi acertado
   limpeza_em     timestamptz
@@ -197,6 +218,19 @@ create table public.hub_queda (
 insert into public.hub_queda (id) values (true);
 alter table public.hub_queda enable row level security;
 revoke all on public.hub_queda from anon, authenticated, service_role;
+
+-- O Hub respondeu, nem que tenha sido para recusar: a sequência de falhas acaba AQUI, e não quando o acerto termina. Senão,
+-- uma falha de agora se somaria a uma de horas atrás. Não desliga a reserva. Devolve há quantos segundos ele responde sem
+-- falhar. Nulo = esta volta perdeu a vez.
+create function public.hub_respondeu(p_vez uuid) returns numeric
+language plpgsql security definer set search_path = public as $$
+declare
+  d timestamptz;
+begin
+  if not vigia_continua(p_vez) then return null; end if;
+  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = coalesce(no_ar_desde, now()) where id returning no_ar_desde into d;
+  return round(extract(epoch from now() - d)::numeric, 1);
+end $$;
 
 -- O Hub não respondeu. Com 3 falhas seguidas, em 90 segundos ou mais, liga a reserva por 12 horas.
 -- 'fora': já é uma queda, e não um tropeço. Nulo = esta volta perdeu a vez, e nada mudou.
@@ -207,7 +241,12 @@ declare
   fora boolean;
 begin
   if not vigia_continua(p_vez) then return null; end if;
-  update hub_queda set falhas = falhas + 1, primeira_falha = coalesce(primeira_falha, now()), acertado = null where id returning * into q;
+  -- O vigia ficou mais de 2 minutos parado desde a última falha: ninguém sabe se o Hub respondeu no meio, e a conta
+  -- recomeça. Menos se já era queda (3 falhas em 90 segundos): recomeçar esqueceria que o time desligou a reserva nela.
+  update hub_queda set falhas = 0, primeira_falha = null where id and ultima_falha < now() - interval '2 minutes'
+    and not (falhas >= 3 and ultima_falha >= primeira_falha + interval '90 seconds');
+  update hub_queda set falhas = falhas + 1, primeira_falha = coalesce(primeira_falha, now()), ultima_falha = now(), no_ar_desde = null, por_acertar = true, acertado = null
+    where id returning * into q;
   fora := q.falhas >= 3 and q.primeira_falha <= now() - interval '90 seconds';
   -- Com uma reserva manual valendo, nada muda; se ela VENCER nesta queda, a automática entra no lugar. Se o time a
   -- DESLIGOU nesta queda (encerrada_em é a hora em que ela deixou de valer por uma mudança, e não por vencer), fica desligada.
@@ -222,7 +261,7 @@ end $$;
 -- O Hub respondeu. Há uma queda a encerrar? Também se uma reserva automática ficou ligada sem queda anotada.
 create function public.queda_aberta() returns boolean
 language sql stable security definer set search_path = public as $$
-  select exists (select 1 from hub_queda where falhas > 0 or armou) or exists (select 1 from hub_reserva where ligado and motivo = 'automatica');
+  select exists (select 1 from hub_queda where por_acertar or armou) or exists (select 1 from hub_reserva where ligado and motivo = 'automatica');
 $$;
 
 -- As próximas contas a acertar com o Hub antes de desligar a reserva. Uma volta que não termina continua na seguinte.
@@ -246,14 +285,16 @@ language plpgsql security definer set search_path = public as $$
 begin
   if not vigia_continua(p_vez) then return false; end if;
   update hub_reserva set ligado = false, motivo = 'hub voltou', desde = null, expira_em = null where id and ligado and motivo = 'automatica';
-  update hub_queda set falhas = 0, primeira_falha = null, armou = false, acertado = null where id;
+  update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, por_acertar = false, armou = false, acertado = null where id;
   return true;
 end $$;
 
--- Uma vez por hora, tira do registro as sessões que o Auth já não tem. Nulo = ainda não é hora. -1 = não pôde olhar.
+-- A cada volta, apaga a senha guardada para uma virada que venceu. Uma vez por hora, tira do registro as sessões que o
+-- Auth já não tem. Nulo = ainda não é hora. -1 = não pôde olhar.
 create function public.vigia_limpeza() returns int
 language plpgsql security definer set search_path = public as $$
 begin
+  perform apagar_viradas_vencidas();
   update hub_queda set limpeza_em = now() where id and (limpeza_em is null or limpeza_em <= now() - interval '1 hour');
   if not found then return null; end if;
   return limpar_sessoes_antigas();
@@ -266,7 +307,7 @@ language sql stable security definer set search_path = public as $$
   select 'hub_atras', null::text, count(*)::int from hub_senha where hub_atras_desde < now() - interval '2 minutes' having count(*) > 0;
 $$;
 
-revoke execute on function public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(), public.queda_acertou(uuid, uuid),
+revoke execute on function public.hub_respondeu(uuid), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(), public.queda_acertou(uuid, uuid),
   public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir() from public, anon, authenticated, service_role;
-grant execute on function public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(), public.queda_acertou(uuid, uuid),
+grant execute on function public.reserva_ligada(), public.hub_respondeu(uuid), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(), public.queda_acertou(uuid, uuid),
   public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir() to service_role;

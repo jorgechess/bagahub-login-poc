@@ -2,6 +2,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { DOMINIO_INTERNO } from "../config.ts";
+import { senhaFacil } from "./senhas-comuns.ts";
 
 /** Formato do nick: 3 a 30 letras, números, ponto, traço e sublinhado. */
 export const FORMATO_NICK = /^[A-Za-z0-9_.-]{3,30}$/;
@@ -51,15 +52,18 @@ export function novoPkce(): Pkce {
   return { verificador, desafio };
 }
 
-/** O número da sessão escrito num token que o Auth acabou de nos dar. Só lê, não confere assinatura. Null se não há. */
-export function numeroDaSessao(token: string): string | null {
+function doToken(token: string, campo: string): string | null {
   try {
-    const dados = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { session_id?: unknown };
-    return typeof dados.session_id === "string" ? dados.session_id : null;
+    const v = (JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as Record<string, unknown>)[campo];
+    return typeof v === "string" ? v : null;
   } catch {
     return null;
   }
 }
+/** O número da sessão escrito num token que o Auth acabou de nos dar. Só lê, não confere assinatura. Null se não há. */
+export const numeroDaSessao = (token: string) => doToken(token, "session_id");
+/** De quem é o token. Só lê: use depois de o Auth ou a API de dados ter aceitado este mesmo token. */
+export const donoDoToken = (token: string) => doToken(token, "sub");
 
 export { ehEmbaralhado, ehUuid } from "./formatos.ts";
 import { ehEmbaralhado } from "./formatos.ts";
@@ -69,12 +73,22 @@ export const SENHA_MINIMO = 8;
 /** O bcrypt ignora em silêncio o que passa de 72 bytes: duas senhas diferentes valeriam como a mesma. */
 export const SENHA_MAXIMO_BYTES = 72;
 
-/** Por que esta senha não serve, ou null. */
-export function problemaDaSenha(senha: string): string | null {
+/** Por que esta senha não serve, ou null. Vale onde quer que uma senha seja escolhida, pela pessoa ou pelo time. */
+export function problemaDaSenha(senha: string, nick = ""): string | null {
   if ([...senha].length < SENHA_MINIMO) return `A senha precisa de pelo menos ${SENHA_MINIMO} caracteres.`;
   if (Buffer.byteLength(senha, "utf8") > SENHA_MAXIMO_BYTES) return "A senha é longa demais.";
   if (senha.includes("\0")) return "A senha tem um caractere que não serve.";
+  if (senhaFacil(senha, nick)) return "Essa senha é fácil de adivinhar: é uma palavra comum, uma sequência, só números ou o seu nick. Junte três ou quatro palavras que não tenham nada a ver uma com a outra.";
   return null;
+}
+
+/** O começo de um embaralhado em bcrypt: versão, custo e tempero. Sozinho, não diz nada da senha. */
+const TEMPERO = /^\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{22}$/;
+export const temperoDe = (embaralhada: string) => embaralhada.slice(0, 29);
+/** Embaralha com o tempero de outra senha: dá o mesmo valor só se a senha for a mesma. Custo alto demais é recusado. */
+export async function embaralharCom(senha: string, tempero: unknown): Promise<string | null> {
+  const custo = typeof tempero === "string" ? Number(TEMPERO.exec(tempero)?.[1] ?? 99) : 99;
+  return custo <= 12 ? bcrypt.hash(senha, tempero as string) : null;
 }
 
 /** Custo 10, o mesmo do Auth: com outro, ele refaz a conta a cada login. */

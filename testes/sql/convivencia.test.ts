@@ -779,6 +779,38 @@ describe("a senha que vem do Hub", () => {
     expect(await um("select public.concluir_virada($1,$2,$3,$4)", [ana, P, s.id, 200])).toBe("virou");
     expect(await senhaDe(ana)).toBe(OUTRA);
   });
+  it("a senha guardada para a virada some do banco quando os 15 minutos vencem, e não antes; o login de sempre não sente", async () => {
+    await gravar(ana, P, true);
+    await liberar(ana);
+    await gravar(vizinha, Q, true);
+    await liberar(vizinha);
+    await receber(P, NOVA, 100);
+    await receber(Q, NOVA, 100);
+    const guardadas = () => um<number>("select count(*)::int from hub_virada");
+    await db.query("update hub_virada set confirmada_em = now() - interval '14 minutes' where user_id = $1", [ana]);
+    await um("select public.vigia_limpeza()");
+    expect(await guardadas()).toBe(2);
+    await db.query("update hub_virada set confirmada_em = now() - interval '15 minutes' where user_id = $1", [ana]);
+    await um("select public.vigia_limpeza()"); // a segunda na mesma hora: a de sessões não roda, esta sim
+    expect((await db.query<{ u: string }>("select user_id u from hub_virada")).rows).toEqual([{ u: vizinha }]);
+    // Vigia parado: quem tenta virar com a vencida também a apaga.
+    const s = deu(await pedeEntradaPeloHub(vizinha, Q));
+    await gravar(vizinha, Q, true, "entrada");
+    await db.exec("update hub_virada set confirmada_em = now() - interval '16 minutes'");
+    expect(await um("select public.concluir_virada($1,$2,$3,$4)", [vizinha, Q, s.id, 100])).toBe("espera_senha");
+    expect(await guardadas()).toBe(0);
+    await loginDeSempreInteiro(ana, "ana_teste");
+    expect(await receber(P, NOVA, 100)).toBe("confirmada"); // chega de novo: recomeça
+  });
+  it("a senha de sempre, para comparar com a nova: só de quem não virou", async () => {
+    const deSempre = () => um<string | null>("select public.senha_de_sempre($1)", [P]);
+    expect(await deSempre()).toBeNull();
+    await gravar(ana, P, true);
+    expect(await deSempre()).toBe(ANTIGA);
+    await viraCom(ana, P, NOVA, 100);
+    expect(await deSempre()).toBeNull();
+    expect((await como(db, "authenticated", { sub: ana }, `select public.senha_de_sempre('${P}')`)).erro).toMatch(/permission denied/);
+  });
   it("depois da virada vale na hora: as sessões acabam uma vez só, a repetida e a atrasada não mudam nada, e a reserva só abre com a nova", async () => {
     const s = await viraCom(ana, P, NOVA, 100);
     expect(await receber(P, OUTRA, 200)).toBe("valendo");
@@ -982,11 +1014,22 @@ describe("tirar a entrada social que impede a liberação", () => {
 
 describe("o time deste sistema", () => {
   const ehDoTime = async (s: Sessao) => (await como<{ r: boolean }>(db, "authenticated", s.claims, "select public.eh_do_time() r")).linhas[0]!.r;
-  it("só com sessão viva do login de sempre de uma conta que está na lista; retirada, sai na hora", async () => {
-    const s = deu(await entra(ana, ANTIGA));
-    expect(await ehDoTime(s)).toBe(false);
+  /** Passa a sessão pela segunda etapa com um aparelho novo, como o Auth deixa. */
+  async function comCelular(s: Sessao): Promise<{ s: Sessao; fator: string }> {
+    const fator = await um<string>("insert into auth.mfa_factors (user_id, status) values ($1,'verified') returning id", [s.user]);
+    await db.query("update auth.sessions set aal = 'aal2', factor_id = $2 where id = $1", [s.id, fator]);
+    return { s: { ...s, claims: { ...s.claims, aal: "aal2" } }, fator };
+  }
+  it("só com sessão viva do login de sempre, que passou pelo celular conferido, de uma conta que está na lista; retirada, sai na hora", async () => {
+    const soSenha = deu(await entra(ana, ANTIGA));
     await db.query("insert into hub_time (user_id) values ($1)", [ana]);
+    expect(await ehDoTime(soSenha)).toBe(false); // na lista, e só com a senha
+    const { s, fator } = await comCelular(deu(await entra(ana, ANTIGA)));
+    expect(await ehDoTime(s)).toBe(false); // passou por um celular que ninguém conferiu
+    await db.query("select public.autorizar_time_pelo_painel($1, $2)", [ana, fator]);
     expect(await ehDoTime(s)).toBe(true);
+    expect(await ehDoTime({ ...s, claims: { ...s.claims, aal: "aal1" } })).toBe(false);
+    expect(await ehDoTime(soSenha)).toBe(false);
     expect(await ehDoTime({ ...s, claims: { ...s.claims, session_id: randomUUID() } })).toBe(false);
     expect(await ehDoTime(deu(await entra(vizinha, ANTIGA)))).toBe(false);
     await retirar(ana);
@@ -999,10 +1042,13 @@ describe("o time deste sistema", () => {
     await expect(db.query("insert into hub_time (user_id) values ($1)", [vizinha])).rejects.toThrow(/login de sempre/);
   });
   it("nem a chave do servidor escreve na lista do time", async () => {
-    await expect(db.transaction(async (tx) => {
-      await tx.exec("set local role service_role");
-      await tx.query("insert into public.hub_time (user_id) values ($1)", [ana]);
-    })).rejects.toThrow(/permission denied/);
+    for (const sql of [`insert into public.hub_time (user_id) values ('${ana}')`, `select public.autorizar_time_pelo_painel('${ana}')`, "delete from public.hub_auditoria", "insert into public.hub_auditoria (o_que) values ('x')"]) {
+      await expect(db.transaction(async (tx) => {
+        await tx.exec("set local role service_role");
+        await tx.query(sql);
+      }), sql).rejects.toThrow(/permission denied/);
+    }
+    await expect(um("select public.anotar_do_time($1, 'retirar')", [ana])).rejects.toThrow(/Só o time/); // nem em nome de quem não é
   });
 });
 
@@ -1171,7 +1217,7 @@ describe("o desligamento inteiro, com gente retirada, na ordem escrita", () => {
       }
       expect(await um("select banned_until = '2099-01-01' from auth.users where id = $1", [doTime])).toBe(true);
       // sobra só a lista de quem segue bloqueado, que ninguém logado lê, e os dois ganchos neutros
-      expect((await db.query<{ t: string }>("select tablename t from pg_tables where schemaname = 'public' order by 1")).rows.map((l) => l.t)).toEqual(["hub_bloqueio", "linha_de_base", "perfis", "registros"]);
+      expect((await db.query<{ t: string }>("select tablename t from pg_tables where schemaname = 'public' order by 1")).rows.map((l) => l.t)).toEqual(["hub_auditoria", "hub_bloqueio", "linha_de_base", "perfis", "registros"]);
       expect((await db.query<{ f: string }>("select proname f from pg_proc where pronamespace = 'public'::regnamespace order by 1")).rows.map((l) => l.f)).toEqual(["gancho_antes_de_criar", "gancho_token"]);
       expect((await db.query("select user_id from hub_bloqueio")).rows.length).toBe(2);
       expect((await como(db, "authenticated", aberta.claims, "select * from hub_bloqueio")).erro).toMatch(/permission denied/);
@@ -1311,7 +1357,7 @@ describe("ataques, com conta que não virou ao lado de conta que virou", () => {
       `select public.gancho_de_quem_virou('{}')`, "select public.conferir_bloqueios()", "select public.conferir_desligamento()", "select * from public.pessoas_no_grupo()", "select * from public.pessoas_a_conferir()",
       `select public.encerrar_todas_as_sessoes('${ana}')`, `select public.sessao_nao_e_de_sempre('${ana}', '{}')`, "select public.acesso_valido_de_quem_virou()", `select public.deve_bloquear('${ana}')`,
       `select public.receber_senha_do_hub('${P}', '${NOVA}', 1)`, `select public.senha_anunciada('${ana}', '${P}', 1)`, `select public.definir_senha('${ana}', '${NOVA}')`,
-      `select public.tirar_entrada_social('${ana}')`, `select public.senha_nao_vale('${ana}')`, "select * from hub_senha", "select * from hub_time", `insert into hub_time (user_id) values ('${ana}')`,
+      `select public.tirar_entrada_social('${ana}')`, `select public.senha_nao_vale('${ana}')`, "select * from hub_senha", "select * from hub_time", "select * from hub_auditoria", "select * from public.quem_e_do_time()", "select * from public.ler_auditoria()", `select public.tirar_aparelho('${ana}', '${ana}')`, `select public.autorizar_time_pelo_painel('${ana}')`, `insert into hub_time (user_id) values ('${ana}')`,
       "select * from hub_convivencia", "select * from hub_virada", "select * from hub_bloqueio", "select * from hub_aviso_guardado",
       `insert into hub_convivencia (user_id, estado) values ('${ana}', 'fora')`, `update hub_convivencia set estado = 'fora'`, "delete from hub_convivencia",
     ];

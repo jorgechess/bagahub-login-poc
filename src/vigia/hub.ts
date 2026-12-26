@@ -2,7 +2,7 @@
 // O servidor das páginas usa a entrega na hora da mudança; o vigia agendado a repete a cada 30 segundos.
 // Sem nada do Node nem pacote: a função agendada do Supabase (Deno) carrega este arquivo.
 import type { Sistema } from "../config.ts";
-import { ehEmbaralhado } from "../lib/formatos.ts";
+import { ehEmbaralhado, exigirHttps } from "../lib/formatos.ts";
 import { Dados } from "../lib/supabase.ts";
 import { Medidas, SEM_SINAL_S, relatar, type Destino } from "./aviso.ts";
 
@@ -59,6 +59,9 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
   const banco = new Dados(cfg.api, cfg.servico);
   const cortado = cfg.cortado ?? (() => false);
   const sistemas = Object.keys(cfg.hubParaSistema) as Sistema[];
+  // Por eles passam a chave de serviço do Hub, o segredo de cada sistema e a senha embaralhada das pessoas.
+  exigirHttps("o endereço do Hub", cfg.api);
+  for (const s of sistemas) exigirHttps(`o endereço do sistema ${s.toUpperCase()}`, cfg.webDoSistema[s]);
 
   /**
    * Manda a um sistema a senha que vale AGORA, só embaralhada, pelo mesmo canal dos avisos. Pode repetir à vontade: o
@@ -68,19 +71,21 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
     try {
       const p = await banco.rpc<{ senha?: string; versao?: number } | null>("senha_para_o_sistema", { p_pessoa: pessoaId, p_sistema: s });
       if (!p.ok) return { status: p.status };
-      if (!ehEmbaralhado(p.corpo?.senha)) return { status: 200, nada: true };
+      if (p.corpo === null) return { status: 200, nada: true };
+      // Há senha, e ela não veio no formato esperado: é defeito, e não "nada a mandar". O aviso continua na fila.
+      if (!ehEmbaralhado(p.corpo.senha)) return { status: 500 };
       if (cortado(s)) return { status: 0 };
       const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/senha`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
-        body: JSON.stringify({ hub_sub: pessoaId, senha: p.corpo!.senha, versao: p.corpo!.versao }),
+        body: JSON.stringify({ hub_sub: pessoaId, senha: p.corpo.senha, versao: p.corpo.versao }),
         redirect: "error", // o embaralhado só vai para o endereço configurado
         signal: AbortSignal.timeout(5000),
       });
       const situacao = r.ok ? ((await r.json().catch(() => null)) as { situacao?: unknown } | null)?.situacao : undefined;
       if (typeof situacao !== "string" || !SITUACOES_DA_SENHA.includes(situacao)) return { status: r.ok ? 502 : r.status };
       // Falso = ela trocou de novo enquanto esta ia: o aviso continua na fila, e leva a nova.
-      await banco.rpc("anotar_senha", { p_pessoa: pessoaId, p_sistema: s, p_versao: p.corpo!.versao, p_situacao: situacao });
+      await banco.rpc("anotar_senha", { p_pessoa: pessoaId, p_sistema: s, p_versao: p.corpo.versao, p_situacao: situacao });
       return { status: r.status, situacao };
     } catch {
       return { status: 0 };
@@ -107,7 +112,13 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
         // Entregue, quem dá baixa é o banco (anotar_senha), e só se ela ainda for a que vale.
         const e = await entregarSenha(s, aviso.pessoa_id);
         if (e.situacao) continue;
-        await anotar(aviso.id, depoisDaTentativa(e.status, e.nada ? null : e.status === 0 ? "o sistema não respondeu" : `o sistema respondeu ${e.status}`, aviso.tentativas + 1, new Date()));
+        if (e.nada) {
+          // Também aqui quem dá baixa é o banco, e só se ainda não houver o que mandar: a pessoa pode ter criado a senha
+          // neste instante, e ela vai por este mesmo aviso.
+          await banco.rpc<boolean>("baixar_senha_sem_envio", { p_aviso: aviso.id });
+          continue;
+        }
+        await anotar(aviso.id, depoisDaTentativa(e.status, e.status === 0 ? "o sistema não respondeu" : `o sistema respondeu ${e.status}`, aviso.tentativas + 1, new Date()));
         if (e.status === 0) return;
         continue;
       }
@@ -120,6 +131,7 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
           body: JSON.stringify({ hub_sub: aviso.pessoa_id, tipo: aviso.tipo }),
+          redirect: "error",
           signal: AbortSignal.timeout(5000),
         });
         status = r.status;

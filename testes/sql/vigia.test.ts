@@ -22,7 +22,7 @@ beforeAll(async () => {
 }, 60_000);
 beforeEach(async () => {
   for (const db of [sis, hub]) await db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, chave_de_fora = null, dia_certo = null");
-  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
+  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = false, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
   await hub.exec("delete from fila_avisos; delete from hub_vigia_dos_sistemas; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.users; delete from sistemas");
 });
 
@@ -104,6 +104,67 @@ describe("a contagem de falhas e a reserva", () => {
     for (let i = 0; i < 6; i++) await falhar();
     expect((await reserva()).ligado).toBe(false);
   });
+  const respondeu = async () => {
+    const v = (await comecar(sis))!;
+    const s = await um<string>(sis, "select public.hub_respondeu($1)", [v]);
+    await terminar(sis, v);
+    return Number(s);
+  };
+  it("falhas separadas não somam: uma resposta no meio recomeça a conta, mesmo que o acerto com o Hub não tenha terminado", async () => {
+    for (let i = 0; i < 12; i++) {
+      await falhar();
+      await passar(sis, 30);
+      await falhar();
+      await passar(sis, 30);
+      await respondeu(); // respondeu, e a volta caiu antes de queda_acabou
+      expect(await um(sis, "select public.queda_aberta()")).toBe(true); // o acerto continua devido
+      await passar(sis, 30);
+    }
+    expect((await reserva()).ligado).toBe(false);
+    expect(await falhar()).toMatchObject({ falhas: 1, fora: false });
+    // Controle: seguidas de verdade, liga.
+    for (let i = 0; i < 3; i++) {
+      await passar(sis, 31);
+      await falhar();
+    }
+    expect((await reserva()).ligado).toBe(true);
+  });
+  it("vigia parado no meio também não soma: a falha de uma hora atrás não conta com as de agora", async () => {
+    await falhar();
+    await passar(sis, 3600);
+    expect(await falhar()).toMatchObject({ falhas: 1, fora: false });
+    await passar(sis, 30);
+    await falhar();
+    await passar(sis, 30);
+    expect(await falhar()).toMatchObject({ falhas: 3, fora: false }); // 60 segundos
+    expect((await reserva()).ligado).toBe(false);
+    await passar(sis, 31);
+    expect(await falhar()).toMatchObject({ fora: true, reserva_ligada: true });
+  });
+  it("numa queda que já era queda, o vigia parar não esquece que o time desligou a reserva", async () => {
+    await doTime(true);
+    await queda();
+    await doTime(false);
+    expect((await reserva()).ligado).toBe(false);
+    await passar(sis, 3600);
+    await sis.exec("update hub_reserva set encerrada_em = encerrada_em - interval '1 hour'");
+    expect(await falhar()).toMatchObject({ fora: true, reserva_ligada: false });
+    for (let i = 0; i < 4; i++) {
+      await passar(sis, 31);
+      await falhar();
+    }
+    expect((await reserva()).ligado).toBe(false);
+  });
+  it("a resposta do Hub conta há quanto tempo ele está de pé, uma falha recomeça, e ela não desliga a reserva", async () => {
+    await sis.exec("update hub_reserva set ligado = true, motivo = 'automatica', expira_em = now() + interval '3 hours'");
+    expect(await respondeu()).toBeLessThan(5);
+    await passar(sis, 100);
+    expect(await respondeu()).toBeGreaterThanOrEqual(100);
+    await falhar();
+    expect(await respondeu()).toBeLessThan(5);
+    expect((await reserva()).ligado).toBe(true);
+    expect(await um(sis, "select public.hub_respondeu($1)", [randomUUID()])).toBeNull(); // sem a vez, nada
+  });
   it("arma uma vez por queda: vencida, ou desligada pelo time, não liga de novo sozinha", async () => {
     for (let i = 0; i < 4; i++) {
       await falhar();
@@ -131,7 +192,7 @@ describe("a contagem de falhas e a reserva", () => {
     }
     expect(await reserva()).toEqual({ ligado: true, motivo: "automatica", horas: 12 });
   });
-  /** O que a página do sistema grava quando o time liga ou desliga a reserva. */
+  // O que a página do sistema grava quando o time liga ou desliga a reserva.
   const doTime = (ligado: boolean) => sis.query("update hub_reserva set ligado = $1, motivo = 'manual', expira_em = case when $1 then now() + interval '1 hour' end", [ligado]);
   const queda = async () => {
     for (let i = 0; i < 4; i++) {
@@ -265,7 +326,7 @@ describe("o vigia de fora e as portas", () => {
       const chave = await um<string>(db, "select public.vigia_nova_chave()");
       expect(chave).toMatch(/^[0-9a-f]{64}$/);
       expect(await um(db, "select chave_de_fora <> $1 from hub_vigia", [chave])).toBe(true); // guardada só em resumo
-      for (const f of ["vigia_sinal($1)", "vigia_de_fora($1, '[]', '[]')", "vigia_de_fora_avisou($1, '[]', true)", "vigia_de_fora_dia($1)"]) {
+      for (const f of ["vigia_sinal($1)", "vigia_de_fora($1, '[]', '[]')", "vigia_de_fora_avisou($1, '[]', true)", "vigia_de_fora_dia($1)", "vigia_de_fora_esquecer($1, '[]')"]) {
         await expect(um(db, `select public.${f}`, [velha]), f).rejects.toThrow(/chave do vigia de fora/);
         expect((await como(db, "anon", {}, `select public.${f}`, [chave])).erro, f).toBeNull();
       }
@@ -325,6 +386,10 @@ describe("o que o Hub mede", () => {
   });
   it("o sinal exige a chave do próprio sistema, conta a idade do vigia do Hub, e um número absurdo não quebra", async () => {
     await expect(um(hub, "select public.sinal_do_vigia('a', 'chave-b', 1)")).rejects.toThrow(/chave do sistema/);
+    await hub.exec("update sistemas set ativo = false where id = 'a'");
+    await expect(um(hub, "select public.sinal_do_vigia('a', 'chave-a', 1)")).rejects.toThrow(/desativado/); // só com a chave certa
+    await expect(um(hub, "select public.sinal_do_vigia('a', 'chave-b', 1)")).rejects.toThrow(/chave do sistema/);
+    await hub.exec("update sistemas set ativo = true where id = 'a'");
     expect(Number((await sinal("a", null)).vigia_do_hub_idade_s)).toBeLessThan(5); // nunca deu, mas ninguém o esperava
     await passar(hub, 130);
     expect(Number((await sinal("a", null)).vigia_do_hub_idade_s)).toBeGreaterThanOrEqual(130);

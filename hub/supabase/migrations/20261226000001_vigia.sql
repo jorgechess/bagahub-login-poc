@@ -14,7 +14,8 @@ create table public.hub_vigia (
   ultimo_sinal timestamptz,
   voltas       bigint not null default 0,
   chave_de_fora text,          -- resumo da chave do vigia de fora; nulo = ninguém de fora pergunta
-  dia_certo    date            -- o último dia em que o vigia de fora mandou o recado diário
+  dia_certo    date,           -- o último dia em que o vigia de fora mandou o recado diário
+  fora_em      timestamptz     -- a última vez que o vigia de fora contou a este banco o que viu
 );
 insert into public.hub_vigia (id) values (true);
 
@@ -136,11 +137,28 @@ begin
   return (select jsonb_build_object('idade_s', vigia_idade_s(), 'dia_feito', coalesce(dia_certo >= vigia_dia(), false)) from hub_vigia where id);
 end $$;
 
+-- Cada item leva também "anterior_s": há quantos segundos o vigia de fora tinha falado com ESTE banco pela última vez
+-- (nulo = nunca). É o que lhe diz qual banco ficou de fora por um tempo e guarda uma lembrança velha.
 create function public.vigia_de_fora(p_chave text, p_medidos jsonb, p_problemas jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  s     numeric;
+  itens jsonb;
+begin
+  perform vigia_exigir_chave(p_chave);
+  itens := vigia_problemas('fora', p_medidos, p_problemas);   -- trava a linha: uma conferência por vez
+  select round(extract(epoch from now() - fora_em)::numeric, 1) into s from hub_vigia where id;
+  update hub_vigia set fora_em = now() where id;
+  return (select coalesce(jsonb_agg(x || jsonb_build_object('anterior_s', s)), '[]'::jsonb) from jsonb_array_elements(itens) x);
+end $$;
+
+-- Este banco acha que o time já sabe, mas o que ele lembra é de outra vez: o problema acabou e voltou enquanto ele estava
+-- fora do ar. Volta a contar como não avisado até a mensagem sair, e fica reservado para quem chamou, que vai mandá-la.
+create function public.vigia_de_fora_esquecer(p_chave text, p_chaves jsonb) returns void
 language plpgsql security definer set search_path = public as $$
 begin
   perform vigia_exigir_chave(p_chave);
-  return vigia_problemas('fora', p_medidos, p_problemas);
+  update hub_vigia_problema set avisado_em = null, enviando_ate = now() + interval '50 seconds', desde = now() where dono = 'fora' and p_chaves ? chave;
 end $$;
 
 create function public.vigia_de_fora_avisou(p_chave text, p_chaves jsonb, p_certo boolean) returns void
@@ -176,11 +194,11 @@ end $$;
 revoke execute on function public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
   public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean), public.vigia_exigir_chave(text), public.vigia_dia(),
   public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
-  public.vigia_de_fora_dia(text, boolean), public.vigia_nova_chave() from public, anon, authenticated, service_role;
+  public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb), public.vigia_nova_chave() from public, anon, authenticated, service_role;
 grant execute on function public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
   public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean) to service_role;
 grant execute on function public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
-  public.vigia_de_fora_dia(text, boolean) to anon, authenticated, service_role;
+  public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb) to anon, authenticated, service_role;
 
 -- <<< FIM DA PARTE COMUM -----------------------------------------------------------------------------------------
 
@@ -202,6 +220,10 @@ declare
   d timestamptz;
 begin
   if not chave_confere(p_sistema, p_chave) then
+    -- Só quem tem a chave certa ouve que o motivo é outro.
+    if exists (select 1 from sistemas where id = p_sistema and not ativo and chave_hash = encode(sha256(convert_to(coalesce(p_chave, ''), 'UTF8')), 'hex')) then
+      raise exception 'sistema desativado no Hub' using errcode = '28000';
+    end if;
     raise exception 'chave do sistema invalida' using errcode = '28000';
   end if;
   insert into hub_vigia_dos_sistemas as v (sistema_id, ultimo_sinal)

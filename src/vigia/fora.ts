@@ -13,6 +13,7 @@
 // próximas, mas não garante: nesse caso extremo o mesmo aviso pode se repetir.
 // Duas execuções ao mesmo tempo são esperadas (a que ficou olhando cruza com a seguinte, e a Vercel pode chamar em dobro).
 // Quem reserva um aviso no PRIMEIRO banco da lista que respondeu é quem manda; a outra se cala.
+import { exigirHttps } from "../lib/formatos.ts";
 import { Dados } from "../lib/supabase.ts";
 import { Medidas, SEM_SINAL_S, mandar, minutos, montar, type Destino, type Item, type Ler } from "./aviso.ts";
 
@@ -30,6 +31,8 @@ const QUEM = "vigia de fora";
 /** Sinal até esta idade pode esperar a próxima chamada, que vem em menos de 120 segundos. */
 const SINAL_NOVO_S = 40;
 const OLHAR_DE_NOVO_S = 10;
+/** Um banco cuja última conversa com o vigia de fora é mais velha que a de outro por mais que isto ficou de fora um tempo. */
+const LEMBRANCA_VELHA_S = 30;
 /** Vezes que olha de novo: de 40 a 120 segundos são 8 passos, e um de folga. */
 const OLHADAS = 9;
 
@@ -46,10 +49,13 @@ export function vigiadosDoAmbiente(ler: Ler): Vigiado[] {
   const certo = Array.isArray(v) && v.length > 0 && v.every((x) => x && ["nome", "api", "anon", "chave"].every((k) => typeof (x as Record<string, unknown>)[k] === "string" && (x as Record<string, string>)[k]));
   if (!certo) throw new Error("VIGIADOS precisa ser uma lista de {nome, api, anon, chave}");
   if (new Set((v as Vigiado[]).map((x) => x.nome)).size !== (v as Vigiado[]).length) throw new Error("VIGIADOS tem dois itens com o mesmo nome");
+  for (const x of v as Vigiado[]) exigirHttps(`VIGIADOS: o endereço ${x.nome}`, x.api);
   return v as Vigiado[];
 }
 
 type Resposta = { sinal: { idade_s: number | null; dia_feito: boolean } } | { sinal: null; status: number };
+/** `anterior_s`: há quantos segundos este vigia tinha falado com o banco que respondeu (nulo = nunca). */
+type ItemDoBanco = Item & { anterior_s: number | null; banco: number };
 type Dia = "mandou" | "ja_feito" | "nao_saiu" | "sem_banco";
 
 /** `esperar`: os testes trocam a espera de verdade pelo relógio deles. */
@@ -88,8 +94,9 @@ export async function olharDeFora(
   for (let i = 0; i < OLHADAS && respostas.some(naDuvida); i++) {
     await esperar(OLHAR_DE_NOVO_S);
     const antes = respostas;
-    respostas = await Promise.all(bancos.map((b, k) => (naDuvida(antes[k]!) ? perguntar(b) : antes[k]!)));
-    if (respostas.some((x, k) => naDuvida(antes[k]!) && !naDuvida(x))) {
+    // A todos, e não só a quem estava na dúvida: em 90 segundos o que se sabia dos outros também mudou.
+    respostas = await Promise.all(bancos.map(perguntar));
+    if (respostas.some((x, k) => (naDuvida(antes[k]!) && !naDuvida(x)) || (x.sinal === null) !== (antes[k]!.sinal === null))) {
       r = await contar(respostas);
       mandados += r.mandados;
     }
@@ -114,26 +121,47 @@ export async function olharDeFora(
     });
     const parados = m.problemas.map((p) => p.chave);
     const vivos = bancos.filter((_, i) => respostas[i]!.sinal !== null);
-    const emTodos = (funcao: string, args: Record<string, unknown>) => Promise.all(vivos.map(({ v, banco }) => banco.rpc(funcao, { p_chave: v.chave, ...args }).catch(() => null)));
+    const em = ({ v, banco }: Banco, funcao: string, args: Record<string, unknown>) => banco.rpc(funcao, { p_chave: v.chave, ...args }).catch(() => null);
+    const emTodos = (funcao: string, args: Record<string, unknown>) => Promise.all(vivos.map((b) => em(b, funcao, args)));
 
     // O que cada banco lembra sobre o que já foi dito, na ordem da lista.
-    const memorias = (await emTodos("vigia_de_fora", { p_medidos: [...m.medidos], p_problemas: m.problemas })).filter((x) => x?.ok && Array.isArray(x.corpo)).map((x) => x!.corpo as Item[]);
+    const memorias = (await emTodos("vigia_de_fora", { p_medidos: [...m.medidos], p_problemas: m.problemas })).flatMap((x, banco) => (x?.ok && Array.isArray(x.corpo) ? [(x.corpo as Omit<ItemDoBanco, "banco">[]).map((i) => ({ ...i, banco }))] : []));
 
     const novo = (chave: string, texto: string, tipo: Item["tipo"]): Item => ({ chave, texto, tipo, situacao: "enviar", presente: tipo !== "normalizou" });
     const mandarItens: Item[] = [];
-    const soMarcar: string[] = [];
+    /** O time já sabe, e só falta estes bancos saberem. */
+    const soMarcar = new Map<number, string[]>();
+    const marcar = (i: ItemDoBanco) => soMarcar.set(i.banco, [...(soMarcar.get(i.banco) ?? []), i.chave]);
+    const lembrados: string[] = [];
     if (memorias.length === 0) {
       for (const p of m.problemas) if (!lembranca.has(p.chave)) mandarItens.push(novo(p.chave, p.texto, "problema"));
     } else {
-      const porChave = new Map<string, Item[]>();
+      const porChave = new Map<string, ItemDoBanco[]>();
       for (const i of memorias.flat()) porChave.set(i.chave, [...(porChave.get(i.chave) ?? []), i]);
       for (const [chave, itens] of porChave) {
         const semSaber = itens.filter((i) => i.tipo === "problema");
-        // Quem decide quem manda é sempre o primeiro banco que tem o assunto. Se cada execução valesse pelo que reservou
-        // em bancos diferentes, as duas se calariam.
-        const primeiro = itens.find((i) => i.tipo === "normalizou") ?? itens[0]!;
-        if (semSaber.length > 0 && (semSaber.length < itens.length || lembranca.has(chave))) soMarcar.push(chave); // um banco que acabou de voltar não sabe o que os outros já sabem
-        else if (primeiro.tipo !== null && primeiro.situacao === "enviar") mandarItens.push(primeiro);
+        let sabem = itens.filter((i) => i.tipo !== "problema");
+        if (semSaber.length > 0 && sabem.length > 0) {
+          // Um diz que é novo, outro que o time já sabe. Quem acompanhou por último é que está certo: se foi o que diz
+          // "novo", o problema acabou e voltou, e o outro ficou fora do ar no meio e guarda a lembrança da vez passada.
+          const idade = (i: ItemDoBanco) => i.anterior_s ?? Infinity;
+          const maisNovo = Math.min(...semSaber.map(idade));
+          const velhos = sabem.filter((i) => i.presente && idade(i) - maisNovo > LEMBRANCA_VELHA_S);
+          // Esquece ANTES de mandar: se a mensagem não sair, na próxima execução os dois dizem que é novo.
+          for (const i of velhos) await em(vivos[i.banco]!, "vigia_de_fora_esquecer", { p_chaves: [chave] });
+          sabem = sabem.filter((i) => !velhos.includes(i));
+        }
+        if (semSaber.length > 0 && sabem.length === 0 && lembranca.has(chave)) {
+          semSaber.forEach(marcar);
+          lembrados.push(chave);
+          continue;
+        }
+        // Quem decide quem manda é sempre o primeiro banco que sabe do assunto (ou o primeiro de todos, se nenhum sabe). Se
+        // cada execução valesse pelo que reservou em bancos diferentes, as duas se calariam.
+        const quem = sabem.length > 0 ? sabem : semSaber;
+        const primeiro = quem.find((i) => i.tipo === "normalizou") ?? quem[0]!;
+        if (primeiro.tipo !== null && primeiro.situacao === "enviar") mandarItens.push(primeiro); // o lembrete de 24 horas também passa por aqui
+        else if (sabem.length > 0) semSaber.forEach(marcar); // um banco que acabou de voltar não sabe o que os outros já sabem
       }
       // Dito quando nenhum banco respondia, e já resolvido.
       for (const [chave, texto] of lembranca) if (m.medidos.has(chave) && !parados.includes(chave) && !porChave.has(chave)) mandarItens.push(novo(chave, texto, "normalizou"));
@@ -148,8 +176,9 @@ export async function olharDeFora(
     const naoDitas = mandarItens.filter((i) => !ditos.includes(i)).map((i) => i.chave);
     if (memorias.length === 0) for (const i of ditos) lembranca.set(i.chave, i.texto);
     else {
-      for (const c of [...lembranca.keys()]) if (chavesDitas.includes(c) || soMarcar.includes(c)) lembranca.delete(c);
-      if (chavesDitas.length + soMarcar.length > 0) await emTodos("vigia_de_fora_avisou", { p_chaves: [...chavesDitas, ...soMarcar], p_certo: true });
+      for (const c of [...lembranca.keys()]) if (chavesDitas.includes(c) || lembrados.includes(c)) lembranca.delete(c);
+      if (chavesDitas.length > 0) await emTodos("vigia_de_fora_avisou", { p_chaves: chavesDitas, p_certo: true });
+      await Promise.all([...soMarcar].map(([banco, p_chaves]) => em(vivos[banco]!, "vigia_de_fora_avisou", { p_chaves, p_certo: true })));
       if (naoDitas.length > 0) await emTodos("vigia_de_fora_avisou", { p_chaves: naoDitas, p_certo: false });
     }
     return { parados, mandados: ditos.length };

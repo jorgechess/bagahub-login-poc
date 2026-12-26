@@ -179,7 +179,7 @@ describe("um sistema ligado mal-intencionado", () => {
     expect((await db.query("select sistema_id from senhas_nos_sistemas")).rows).toEqual([{ sistema_id: "a" }]);
     expect(await dizer(ana, v + 1000)).toBe(false); // um número que o Hub não deu não vale
     expect(await senhaDe(ana)).toBe(NOVA);
-    for (const f of ["trocar_senha(gen_random_uuid(),'x','y',gen_random_uuid())", "senha_para_o_sistema(gen_random_uuid(),'a')", "senha_para_conferir(gen_random_uuid())", "anotar_senha(gen_random_uuid(),'a',1,'valendo')", "gravar_senha(gen_random_uuid(),'x',true,null)"]) {
+    for (const f of ["trocar_senha(gen_random_uuid(),'x','y',gen_random_uuid())", "senha_para_o_sistema(gen_random_uuid(),'a')", "senha_para_conferir(gen_random_uuid(),gen_random_uuid())", "baixar_senha_sem_envio(1)", "segunda_etapa_em_dia(gen_random_uuid(),gen_random_uuid())", "aparelho_da_pessoa(gen_random_uuid())", "anotar_senha(gen_random_uuid(),'a',1,'valendo')", "gravar_senha(gen_random_uuid(),'x',true,null)"]) {
       for (const papel of ["anon", "authenticated"] as const) expect((await como(db, papel, { sub: ana }, `select public.${f}`)).erro, f).toMatch(/permission denied/);
     }
   });
@@ -222,7 +222,7 @@ describe("o time manda trocar", () => {
     const cid = await um<string>("select client_id from sistemas where id = 'a'");
     expect((await gancho(db, evento(ana, { client_id: cid }))).mensagem).toMatch(/Troque a senha/);
     await exigir(daEquipe, ana, emb("Z")); // mandou de novo: a proibida continua sendo a dela
-    expect(await um("select public.senha_para_conferir($1)", [ana])).toEqual({ atual: emb("Z"), proibida: NOVA });
+    expect(await um("select public.senha_para_conferir($1, gen_random_uuid())", [ana])).toEqual({ atual: emb("Z"), proibida: NOVA, falta_etapa: false });
     expect(await trocar(ana, emb("K"), emb("Z"))).toBe("trocada");
     expect((await para(ana))!.senha).toBe(emb("K"));
   });
@@ -274,7 +274,8 @@ describe("a segunda etapa do time", () => {
 });
 
 describe("só um dono dá papel", () => {
-  const mudar = (c: Claims, p: string, papel: string) => comToken<{ papel: string; segunda_etapa_ligada_em: string | null }>(c, "select public.mudar_papel($1,$2)", [p, papel]);
+  const mudar = async (c: Claims, p: string, papel: string) => comToken<{ papel: string; segunda_etapa_ligada_em: string | null }>(c, "select public.mudar_papel($1,$2,$3)", [p, papel, papel === "nenhum" ? null : ((await conferir(c, p)).fator_id ?? null)]);
+  const conferir = (c: Claims, p: string) => comToken<{ fator_id?: string; segunda_etapa_ligada_em?: string; papel?: string }>(c, "select public.conferir_aparelho($1)", [p]);
   it("equipe não cria equipe nem dono, nem para si; dono cria, só para quem ligou a segunda etapa", async () => {
     const daEquipe = await sessaoDaEquipe(db, time);
     const doDono = await sessaoDaEquipe(db, dono);
@@ -288,6 +289,48 @@ describe("só um dono dá papel", () => {
     await mudar(doDono, ana, "nenhum");
     expect(await papelEmVigor(daAna)).toBe("nenhum");
     await expect(mudar(doDono, dono, "nenhum")).rejects.toThrow(/Outro dono/); // e assim sempre sobra um
+  });
+  it("a hora do aparelho vem antes do papel: sem dizer qual foi visto, ou se a pessoa ligou outro no meio, ninguém é promovido", async () => {
+    const doDono = await sessaoDaEquipe(db, dono);
+    const ligar = () => um<string>("insert into auth.mfa_factors (user_id, status, created_at) values ($1,'verified', now() - interval '2 days') returning id", [ana]);
+    const primeiro = await ligar();
+    const visto = await conferir(doDono, ana);
+    expect(visto).toMatchObject({ fator_id: primeiro, papel: "nenhum" });
+    expect(Date.now() - Date.parse(visto.segunda_etapa_ligada_em!)).toBeGreaterThan(47 * 3600_000);
+    const papel = () => um("select papel_hub from pessoas where id = $1", [ana]);
+    const pedir = (fator: string | null) => comToken(doDono, "select public.mudar_papel($1,'dono',$2)", [ana, fator]);
+    await expect(pedir(null)).rejects.toThrow(/confira antes/);
+    await expect(comToken(doDono, "select public.mudar_papel($1,'dono')", [ana])).rejects.toThrow(/confira antes/);
+    await db.query("delete from auth.mfa_factors where id = $1", [primeiro]);
+    await ligar(); // outro aparelho, entre a conferência e o papel
+    await expect(pedir(primeiro)).rejects.toThrow(/confira antes/);
+    expect(await papel()).toBe("nenhum");
+    await expect(comToken(await sessaoDaEquipe(db, time), "select public.conferir_aparelho($1)", [ana])).rejects.toThrow(/Só um dono/);
+    await mudar(doDono, ana, "dono");
+    expect(await papel()).toBe("dono");
+  });
+  it("a senha de quem tem aparelho conferido só muda na sessão que passou por ele; quem confere é o banco", async () => {
+    const comum = await sessao(time);
+    const c = await sessaoDaEquipe(db, time);
+    expect(await trocar(time, NOVA, ANTIGA, comum)).toBe("falta_etapa");
+    const outroAparelho = await um<string>("insert into auth.mfa_factors (user_id, status) values ($1,'verified') returning id", [time]);
+    const s = await um<string>("insert into auth.sessions (user_id, aal, factor_id) values ($1,'aal2',$2) returning id", [time, outroAparelho]);
+    expect(await trocar(time, NOVA, ANTIGA, s)).toBe("falta_etapa");
+    expect(await senhaDe(time)).toBe(ANTIGA);
+    expect(await trocar(time, NOVA, ANTIGA, c.session_id as string)).toBe("trocada");
+    expect(await trocar(ana)).toBe("trocada"); // jogador: só a senha
+  });
+  it("a auditoria só cresce: nem a chave do servidor muda ou apaga uma linha", async () => {
+    await trocar(ana);
+    for (const sql of ["delete from public.auditoria", "update public.auditoria set quem = null", "truncate public.auditoria"]) {
+      await expect(db.transaction(async (tx) => {
+        await tx.exec("set local role service_role");
+        await tx.exec(sql);
+      }), sql).rejects.toThrow(/permission denied/);
+    }
+    for (const papel of ["anon", "authenticated"] as const) expect((await como(db, papel, { sub: ana }, "select * from public.ler_auditoria()")).erro).toMatch(/permission denied|Só o time/);
+    expect((await como(db, "authenticated", { sub: ana, client_id: "x" }, "select * from public.historico_da_minha_senha()")).linhas).toEqual([]); // token de um sistema não lê
+    expect((await como(db, "authenticated", { sub: ana }, "select * from public.historico_da_minha_senha()")).linhas).toHaveLength(1); // controle
   });
   it("nem a chave do servidor muda papel, cria dono ou se autoriza", async () => {
     const comServico = (sql: string, p: unknown[] = []) =>

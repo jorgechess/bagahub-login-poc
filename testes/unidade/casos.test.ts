@@ -6,13 +6,14 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { GRUPOS, MSG_H4_INATIVA, julgarBarreira, lerSequencia, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
+import { GRUPOS, MSG_H4_INATIVA, gruposDoModo, julgarBarreira, lerSequencia, semear, vereditoDoCodigoGuardado, vereditoDoDireto, type Sequencia } from "../../src/prova/casos.ts";
 import { codigoTotp, linksNoCorpo } from "../../src/prova/mundo.ts";
-import { ehEmbaralhado, ehUuid, embaralhar, problemaDaSenha, senhaConfere } from "../../src/lib/regras.ts";
+import { ehEmbaralhado, ehUuid, embaralhar, embaralharCom, problemaDaSenha, segredoAleatorio, senhaConfere, temperoDe } from "../../src/lib/regras.ts";
+import { exigirHttps } from "../../src/lib/formatos.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { DISCORD, IDENTIDADES, criarFalso } from "../../src/falso/servidor.ts";
 import { criarHub } from "../../src/web/hub.ts";
-import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_NAO_LIBERADA, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
+import { MSG_CREDENCIAL, MSG_H4_TROCAR_SENHA, MSG_S2_SEM_PROTECAO, MSG_GATILHO_DESLIGAR, MSG_GATILHO_IDENTIDADE, MSG_S2_IDENTIDADE, MSG_S2_NAO_LIBERADA, MSG_S2_SEM_CONFIRMACAO, MSG_S2_SESSAO_ENCERRADA, MSG_S2_SUSPENSA, RAIZ } from "../../src/config.ts";
 
 const ler = (...partes: string[]) => readFileSync(join(RAIZ, ...partes), "utf8").replace(/\r\n/g, "\n");
 const previstos = GRUPOS.flatMap((g) => g.previstos);
@@ -21,6 +22,17 @@ describe("lista de casos", () => {
   it("nenhum identificador se repete", () => {
     const ids = previstos.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+  it("ninguém é cadastrado duas vezes na mesma execução: o nick repetido derrubaria o grupo inteiro", () => {
+    for (const modo of ["com-gatilho", "sem-gatilho"] as const) {
+      const codigo = [semear.toString(), ...gruposDoModo(modo).map((g) => g.rodar!.toString())].join("\n");
+      const noHub = [...codigo.matchAll(/(?:semearPessoa\(|cadastrar\(m,\s*)"([a-z0-9_.]+)"/g)].map((m) => m[1]!);
+      const soNoSistema = [...codigo.matchAll(/contaNoSistema\((?:s|"[ab]"),\s*"([a-z0-9_.]+)"/g)].map((m) => m[1]!);
+      for (const lista of [noHub, soNoSistema]) {
+        expect(lista.length, modo).toBeGreaterThan(3);
+        expect(lista.filter((n, i) => lista.indexOf(n) !== i), modo).toEqual([]);
+      }
+    }
   });
   it("todo grupo está montado: não sobra caso 'previsto e ainda não montado'", () => {
     expect(GRUPOS.filter((g) => !g.rodar).map((g) => g.nome)).toEqual([]);
@@ -52,7 +64,27 @@ describe("a senha e os identificadores, antes de chegarem ao banco", () => {
   });
   it("senha curta, longa demais para o bcrypt (em bytes, não em letras) ou com caractere nulo não serve", () => {
     for (const ruim of ["1234567", "ã".repeat(37), "boa-senha\0fim"]) expect(problemaDaSenha(ruim), ruim).toBeTruthy();
-    for (const boa of ["12345678", "ã".repeat(36), "com espaço no meio"]) expect(problemaDaSenha(boa), boa).toBeNull();
+    for (const boa of ["Zq7mKw2x", "ãéçõúîñâêôüà".repeat(3), "com espaço no meio"]) expect(problemaDaSenha(boa), boa).toBeNull();
+  });
+  it("senha comum, sequência, só números ou o próprio nick não serve, com os disfarces de sempre; senha de verdade passa", () => {
+    const ruins = ["password", "senha123", "Senha@2024", "S3nh4!2024", "s3nh4123", "minhasenha", "minha-senha-1", "senhasenha", "12345678", "87654321", "01012000", "11999998888", "aaaaaaaa", "abcabcabc", "12121212", "abcdefgh", "qwerty123", "1q2w3e4r", "1qaz2wsx", "zxcvbnm1", "Flamengo81", "FLAMENGO2019!", "corinthi@ns", "te amo muito", "deus é fiel", "poker2024", "p0k3rst4rs", "123maria123", "João Pedro 1", "iloveyou", "letmein1", "trustno1", "ana12345", "2024abcd"];
+    for (const x of ruins) expect(problemaDaSenha(x), x).toMatch(/fácil de adivinhar/);
+    for (const x of ["ana_teste", "Ana.Teste2024", "4n4t3st3!", "anateste99"]) {
+      expect(problemaDaSenha(x, "ana_teste"), x).toMatch(/fácil de adivinhar/);
+    }
+    for (const x of ["ana.teste-de-outra", "barco verde lento", "Zq7mKw2x", "guarda-chuva-roxo-9", "correiopaposonecaneta", "vento&trilho&77"]) expect(problemaDaSenha(x, "ana_teste"), x).toBeNull();
+    for (let i = 0; i < 500; i++) expect(problemaDaSenha(segredoAleatorio(18), "ana_teste")).toBeNull(); // as da prova são sorteadas
+  });
+  it("comparar pelo tempero: dá igual só para a mesma senha, e um tempero estranho ou caro demais é recusado", async () => {
+    const antiga = await embaralhar("barco-verde-22");
+    expect(temperoDe(antiga)).toHaveLength(29);
+    expect(await embaralharCom("barco-verde-22", temperoDe(antiga))).toBe(antiga);
+    expect(await embaralharCom("barco-verde-23", temperoDe(antiga))).not.toBe(antiga);
+    for (const x of [undefined, null, 7, "", antiga, temperoDe(antiga).replace("$10$", "$31$"), "$1$abc"]) expect(await embaralharCom("x", x)).toBeNull();
+  });
+  it("endereço que leva chave ou senha: https, ou este computador, e mais nada", () => {
+    for (const x of ["https://a.invalid", "http://127.0.0.1:3100", "http://localhost:1", "http://[::1]:1"]) expect(() => exigirHttps("X", x), x).not.toThrow();
+    for (const x of ["http://a.invalid", "http://127.0.0.1.a.invalid", "http://localhost.invalid", "http://10.0.0.5", "ftp://127.0.0.1", "", undefined, "a.invalid"]) expect(() => exigirHttps("X", x), x).toThrow(/^X precisa começar por https/);
   });
   it("a senha embaralhada confere só com ela mesma, e um valor que não é bcrypt nunca confere", async () => {
     const h = await embaralhar("uma-senha-boa");
@@ -133,7 +165,7 @@ describe("provedor falso: o segundo provedor ('Discord')", () => {
 
 describe("Hub: portas do segundo provedor e configuração de que os casos novos dependem", () => {
   it("as páginas do Discord falso usam o provedor embutido gitlab, com PKCE", async () => {
-    const hub = criarHub({ api: "http://supabase.invalid", web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: "http://127.0.0.1:1", b: "http://127.0.0.1:1" }, modoTeste: false });
+    const hub = criarHub({ api: "https://supabase.invalid", web: "http://hub.invalid", anon: "anon", servico: "servico", hubParaSistema: { a: "x", b: "y" }, webDoSistema: { a: "http://127.0.0.1:1", b: "http://127.0.0.1:1" }, modoTeste: false });
     await new Promise<void>((ok) => hub.servidor.listen(0, "127.0.0.1", () => ok()));
     const web = `http://127.0.0.1:${(hub.servidor.address() as AddressInfo).port}`;
     try {
@@ -183,7 +215,7 @@ describe("as mensagens que os casos procuram são as que o banco do sistema devo
 
 describe("os casos dos vigias", () => {
   it("estão na lista, e o canal de mentira guarda o que chega", async () => {
-    for (const id of ["agenda", "dupla", "sistema", "hub", "protecao", "senha", "fora"]) expect(previstos.find((p) => p.id === `6.vigia.${id}`), id).toMatchObject({ pergunta: 6, nucleo: false });
+    for (const id of ["agenda", "dupla", "sistema", "hub", "protecao", "senha", "recusa", "fora"]) expect(previstos.find((p) => p.id === `6.vigia.${id}`), id).toMatchObject({ pergunta: 6, nucleo: false });
     const falso = criarFalso("c", "s");
     await new Promise<void>((ok) => falso.listen(0, "127.0.0.1", () => ok()));
     const base = `http://127.0.0.1:${(falso.address() as AddressInfo).port}/avisos`;
@@ -194,6 +226,38 @@ describe("os casos dos vigias", () => {
     } finally {
       falso.close();
     }
+  });
+});
+
+describe("os casos da senha e da segunda etapa que só o Auth prova", () => {
+  it("estão na lista, como casos de segurança, e a mensagem do gancho que um deles procura é a do banco", () => {
+    for (const id of ["senha.provisoria", "senha.restaurada", "senha.criada", "senha.igual", "equipe.senha", "equipe.celular", "equipe.sistema", "equipe.limite"]) expect(previstos.find((p) => p.id === `3.${id}`), id).toMatchObject({ pergunta: 3, nucleo: false });
+    expect(ler("hub", "supabase", "migrations", "20261224000001_hub.sql")).toContain(MSG_H4_TROCAR_SENHA);
+  });
+  it("o Hub e os dois sistemas têm a segunda etapa ligada no Auth deles", () => {
+    for (const pasta of ["hub", "sistema-a", "sistema-b"]) {
+      const secao = (ler(pasta, "supabase", "config.toml").split("[auth.mfa.totp]")[1] ?? "").split("\n[")[0]!;
+      expect(secao, pasta).toMatch(/^enroll_enabled = true$/m);
+      expect(secao, pasta).toMatch(/^verify_enabled = true$/m);
+    }
+  });
+  it("todo caso previsto está explicado no README", () => {
+    const readme = ler("README.md");
+    for (const p of previstos.filter((x) => /^(3\.(senha|equipe|convive)|6\.vigia)\./.test(x.id))) expect(readme.includes(`| ${p.id} |`), p.id).toBe(true);
+  });
+});
+
+describe("os roteiros do time", () => {
+  it("toda rota e toda função que eles mandam usar existe", () => {
+    const texto = ler("roteiros", "equipe.md");
+    const [hub, sistema] = [ler("src", "web", "hub.ts"), ler("src", "web", "sistema.ts")];
+    const rotas = [...texto.matchAll(/`(?:GET|POST) (\/[a-z/-]+)/g)].map((m) => m[1]!);
+    expect(rotas.length).toBeGreaterThan(8);
+    for (const r of rotas) expect((r.startsWith("/local/") ? sistema : hub).includes(`"${r}"`), r).toBe(true);
+    const sql = ["hub", "sistema-a"].map((p) => ler(p, "supabase", "migrations", p === "hub" ? "20261225000001_senha_e_equipe.sql" : "20261225000001_convivencia.sql")).join();
+    const funcoes = [...texto.matchAll(/public\.([a-z_]+)\(/g)].map((m) => m[1]!);
+    expect(funcoes.length).toBeGreaterThan(2);
+    for (const f of funcoes) expect(sql, f).toContain(`function public.${f}(`);
   });
 });
 

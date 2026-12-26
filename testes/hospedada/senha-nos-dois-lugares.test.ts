@@ -17,7 +17,7 @@ import { SupabaseLocal, abrir, codigoDaChave, ponte } from "./servidores.ts";
 
 type Obj = Record<string, unknown>;
 const VELHA = "velha-senha-1";
-const NOVA = "nova-senha-22";
+const NOVA = "barco-verde-22";
 const OUTRA = "outra-senha-333";
 
 describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
@@ -508,7 +508,8 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     for (const [f, corpo] of [
       ["trocar_senha", { p_pessoa: p.id, p_vista: await noHub(p), p_hash: await noHub(p), p_sessao: p.id }],
       ["senha_para_o_sistema", { p_pessoa: p.id, p_sistema: "b" }],
-      ["senha_para_conferir", { p_pessoa: p.id }],
+      ["senha_para_conferir", { p_pessoa: p.id, p_sessao: p.id }],
+      ["baixar_senha_sem_envio", { p_aviso: 1 }],
       ["exigir_troca_de_senha", { p_pessoa: p.id }],
     ] as const) expect((await doA(f, corpo)).status, f).toBe(403);
     // Uma resposta fora da lista não vira situação, nem para na tela do time.
@@ -609,7 +610,15 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     await loginNoHub(nav, "novo_teste", VELHA);
     await trocar(nav, NOVA);
     await ligarCelular(nav);
-    const deu = await pedir(dono.nav, "/equipe/papel", { pessoa_id: id, papel: "equipe" });
+    expect((await pedir(equipe.nav, `/equipe/papel?pessoa_id=${id}`)).status).toBe(403);
+    // A hora do aparelho vem ANTES: sem dizer qual aparelho viu, o dono não promove ninguém.
+    const antes = await pedir(dono.nav, "/equipe/papel", { pessoa_id: id, papel: "equipe" });
+    expect(antes.status).toBe(409);
+    expect(antes.corpo.erro).toContain("confira antes");
+    expect(await um(H.db, "select papel_hub from pessoas where id = $1", [id])).toBe("nenhum");
+    const visto = await pedir(dono.nav, `/equipe/papel?pessoa_id=${id}`);
+    expect(visto.corpo).toMatchObject({ papel: "nenhum", segunda_etapa_ligada_em: expect.any(String), fator_id: expect.any(String), confira: expect.stringContaining("por outro meio") });
+    const deu = await pedir(dono.nav, "/equipe/papel", { pessoa_id: id, papel: "equipe", fator_id: visto.corpo.fator_id });
     expect(deu.status, JSON.stringify(deu.corpo)).toBe(200);
     expect(deu.corpo.segunda_etapa_ligada_em).toBeTruthy();
     expect((await pedir(nav, "/equipe/senhas")).status).toBe(200);
@@ -624,7 +633,8 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     await loginNoHub(novo, p.nick, VELHA);
     await ligarCelular(novo);
     expect((await pedir(novo, "/equipe/senhas")).status).toBe(403); // o celular novo, sozinho, não abre
-    expect((await pedir(dono.nav, "/equipe/papel", { pessoa_id: p.id, papel: "equipe" })).status).toBe(200);
+    const { fator_id } = (await pedir(dono.nav, `/equipe/papel?pessoa_id=${p.id}`)).corpo;
+    expect((await pedir(dono.nav, "/equipe/papel", { pessoa_id: p.id, papel: "equipe", fator_id })).status).toBe(200);
     expect((await pedir(novo, "/equipe/senhas")).status).toBe(200);
   });
 
@@ -633,7 +643,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     const p = await pessoa("ana_teste", ["a"]);
     const nav = await virar(p);
     expect((await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "curta" })).status).toBe(400);
-    const r = await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "provisoria-1" });
+    const r = await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "chuva-de-prata-1" });
     expect(r).toEqual({ status: 200, corpo: { exigida: true } });
     expect((await nav.ir(`${web.hub}/`)).texto).toContain("sem sessão");
     // O sistema fica sabendo pelo aviso, sem receber a provisória.
@@ -645,13 +655,182 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     const lista = (await pedir(equipe.nav, "/equipe/senhas")).corpo.diferentes as Obj[];
     expect(lista).toEqual([expect.objectContaining({ nick: p.nick, sistema_id: "a", ordem: expect.stringContaining("ainda não escolheu a nova") })]);
     const volta = new Navegador();
-    const v = await entrar(volta, p, "provisoria-1");
+    const v = await entrar(volta, p, "chuva-de-prata-1");
     expect(new URL(v.url).pathname).toBe("/trocar-senha");
     expect((await trocar(volta, NOVA, { next: nextDe(v) })).texto).toContain("diferente da anterior");
-    expect((await trocar(volta, "provisoria-1", { next: nextDe(v) })).texto).toContain("diferente da anterior");
+    expect((await trocar(volta, "chuva-de-prata-1", { next: nextDe(v) })).texto).toContain("diferente da anterior");
     expect(leu(await trocar(volta, OUTRA, { next: nextDe(v) }), p)).toBe(true);
     expect(await vale(p)).toEqual({ hub: OUTRA, sistema: OUTRA });
     expect(leu(await deSempre(p, OUTRA), p)).toBe(true);
+  });
+
+  it("a pessoa vê, ao entrar, que alguém da equipe pôs uma provisória, e continua vendo depois; o dono lê quem foi", async () => {
+    const equipe = await doTime("time_teste", "equipe");
+    const dono = await doTime("dono_teste", "dono");
+    const p = await pessoa("ana_teste");
+    const q = await pessoa("bia_teste", []);
+    await virar(p);
+    expect((await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "chuva-de-prata-2" })).status).toBe(200);
+    // Quem sabe a provisória entra no lugar dela e troca: não consegue apagar o rastro.
+    const outro = new Navegador();
+    const v = await loginNoHub(outro, p.nick, "chuva-de-prata-2");
+    expect(new URL(v.url).pathname).toBe("/trocar-senha");
+    expect(v.texto).toContain("alguém da equipe pôs uma senha provisória");
+    await trocar(outro, OUTRA);
+    // A dona de verdade fica de fora, pede outra, e vê as DUAS.
+    await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "chuva-de-prata-3" });
+    const dela = new Navegador();
+    const w = await loginNoHub(dela, p.nick, "chuva-de-prata-3");
+    expect(w.texto.match(/pôs uma senha provisória/g)).toHaveLength(2);
+    await trocar(dela, "guarda-chuva-roxo-9");
+    expect((await ir(dela, `${web.hub}/`)).texto).toContain("pôs uma senha provisória"); // e segue ali
+    expect((await ir(dela, `${web.hub}/conta`)).texto).toMatch(/a senha foi trocada nesta conta/);
+    const navQ = new Navegador();
+    expect((await loginNoHub(navQ, q.nick, VELHA)).texto).not.toContain("provisória"); // a de outra pessoa, ninguém vê
+    // A auditoria, para gente ler.
+    const linhas = (await pedir(dono.nav, "/equipe/auditoria")).corpo.linhas as { frase: string }[];
+    expect(linhas.filter((l) => /· time_teste PÔS UMA SENHA PROVISÓRIA na conta de ana_teste$/.test(l.frase))).toHaveLength(2);
+    expect(JSON.stringify(linhas)).not.toMatch(/chuva-de-prata|\$2[aby]/);
+    expect((await pedir(dela, "/equipe/auditoria")).status).toBe(403);
+    await H.db.exec("update auditoria set em = em - interval '31 days'");
+    expect((await ir(dela, `${web.hub}/`)).texto).not.toContain("provisória"); // sai depois de 30 dias
+  });
+
+  it("trocar a senha de alguém do time pede o código do celular, também quando um dono mandou trocar; sem ele, nada muda", async () => {
+    const dono = await doTime("dono_teste", "dono");
+    const { p, chave } = await doTime("time_teste", "equipe");
+    const soSenha = new Navegador();
+    await loginNoHub(soSenha, p.nick, VELHA);
+    const nao = await trocar(soSenha, NOVA, { atual: VELHA });
+    expect(nao.status).toBe(403);
+    expect(nao.texto).toContain("código do celular");
+    expect(bcrypt.compareSync(VELHA, await noHub(p))).toBe(true);
+    // Com o código, sim; e a sessão que o deu continua.
+    await duasEtapas(soSenha, "/confirmar", { codigo: codigoDaChave(chave) });
+    expect((await trocar(soSenha, NOVA, { atual: VELHA })).texto).toContain("já vale no Hub");
+    // Com ordem de trocar, ela fica sem papel até trocar, e mesmo assim consegue: ninguém fica preso.
+    expect((await pedir(dono.nav, "/equipe/senha", { pessoa_id: p.id, senha: "chuva-de-prata-4" })).status).toBe(200);
+    const nav = new Navegador();
+    await loginNoHub(nav, p.nick, "chuva-de-prata-4");
+    expect((await trocar(nav, OUTRA)).status).toBe(403);
+    await duasEtapas(nav, "/confirmar", { codigo: codigoDaChave(chave) });
+    expect((await trocar(nav, OUTRA)).texto).toContain("já vale no Hub");
+    expect((await pedir(nav, "/equipe/senhas")).status).toBe(200);
+    // Perdeu o celular: um dono tira, e aí basta a senha, porque ela já não manda em nada.
+    await pedir(dono.nav, "/equipe/duas-etapas/tirar", { pessoa_id: p.id });
+    const semCelular = new Navegador();
+    await loginNoHub(semCelular, p.nick, OUTRA);
+    expect((await trocar(semCelular, "guarda-chuva-roxo-9", { atual: OUTRA })).texto).toContain("já vale no Hub");
+  });
+
+  it("senha comum não passa em lugar nenhum onde uma senha é escolhida no Hub", async () => {
+    const equipe = await doTime("time_teste", "equipe");
+    const p = await pessoa("ana_teste");
+    const nav = new Navegador();
+    await entrar(nav, p, VELHA);
+    for (const ruim of ["senha123", "Flamengo2024", "ana_teste1"]) expect((await trocar(nav, ruim)).texto, ruim).toContain("fácil de adivinhar");
+    expect((await pedir(equipe.nav, "/equipe/senha", { pessoa_id: p.id, senha: "provisoria1" })).status).toBe(400);
+    expect((await pedir(equipe.nav, "/equipe/pessoas", { nick: "novo_teste", senha: "12345678" })).status).toBe(400);
+    expect((await vale(p)).hub).toBe(VELHA);
+  });
+
+  it("a senha nova não pode ser a que a pessoa já usa num dos sistemas, e nem ela nem o embaralhado de lá viajam para saber", async () => {
+    const p = await pessoa("ana_teste", ["a", "b"]);
+    const noB = bcrypt.hashSync(OUTRA, 4); // no B ela usava outra senha, que o Hub nunca viu
+    await S.b.db.query("update auth.users set encrypted_password = $2 where id = $1", [p.conta.b, noB]);
+    const nav = new Navegador();
+    await entrar(nav, p, VELHA);
+    const visto: string[] = [];
+    const real = globalThis.fetch;
+    const espiao = vi.spyOn(globalThis, "fetch").mockImplementation(async (u, i) => {
+      const r = await real(u, i);
+      if (String(u).includes("/api/hub/senha/antes")) visto.push(String(i?.body), await r.clone().text());
+      return r;
+    });
+    let r: Visita;
+    try {
+      r = await trocar(nav, OUTRA);
+    } finally {
+      espiao.mockRestore();
+    }
+    expect(r.status).toBe(400);
+    expect(r.texto).toContain("já usa no sistema B");
+    expect((await vale(p)).hub).toBe(VELHA);
+    expect(visto.length).toBeGreaterThanOrEqual(6);
+    const respostas = visto.filter((_, i) => i % 2 === 1).join();
+    expect(respostas).not.toContain(noB);
+    expect(visto.join()).not.toContain(OUTRA);
+    // Um sistema mudo não segura a troca: não há como saber.
+    cfgHub.webDoSistema.b = "http://127.0.0.1:1";
+    expect((await trocar(nav, OUTRA)).texto).toContain("já vale no Hub");
+    // Depois da virada a pergunta não responde nada; sem o segredo do Hub, nem antes.
+    const perguntar = (corpo: Obj, segredo = "do-hub-a") => new Navegador().ir(`${web.a}/api/hub/senha/antes`, { metodo: "POST", json: corpo, cabecalhos: { authorization: `Bearer ${segredo}` } });
+    expect((await perguntar({ hub_sub: p.id }, "chave-a")).status).toBe(401);
+    expect((await perguntar({ hub_sub: p.id })).texto).toContain("tempero");
+    expect(leu(await entrar(new Navegador(), p, OUTRA), p)).toBe(true);
+    expect((await perguntar({ hub_sub: p.id })).texto).toBe("{}");
+  });
+
+  it("aviso de senha sem nada a mandar: se ela é criada nesse instante, o aviso não é baixado, e a senha vai", async () => {
+    const p = await pessoa("ana_teste");
+    await virar(p);
+    // O time mandou trocar com o envio da senha ainda na fila: por ora não há o que mandar.
+    await H.db.query("update senhas set propria = false where pessoa_id = $1", [p.id]);
+    await H.db.query("insert into fila_avisos (sistema_id, pessoa_id, tipo) values ('a', $1, 'senha')", [p.id]);
+    const id = await um<number>(H.db, "select max(id)::int from fila_avisos");
+    let vezes = 0;
+    H.tropeco = async (c) => {
+      if (!c.includes("baixar_senha_sem_envio") || vezes++ > 0) return null;
+      // Ela cria a senha entre o "não há nada" e a baixa. A fila aproveita o aviso que já está lá.
+      await H.db.query("select public.gravar_senha($1, $2, true, null), public.enfileirar_senha($1)", [p.id, bcrypt.hashSync(OUTRA, 4)]);
+      return null;
+    };
+    expect(await ate(async () => vezes > 0)).toBe(true);
+    expect(await um(H.db, "select count(*)::int from fila_avisos where pessoa_id = $1 and tipo = 'senha' and id > $2", [p.id, id])).toBe(0);
+    expect(await ate(async () => (await vale(p)).sistema === OUTRA)).toBe(true);
+    // Sem nada a mandar de verdade, a baixa acontece.
+    await H.db.query("update senhas set propria = false where pessoa_id = $1", [p.id]);
+    await H.db.query("insert into fila_avisos (sistema_id, pessoa_id, tipo) values ('a', $1, 'senha')", [p.id]);
+    expect(await ate(async () => (await um<number>(H.db, "select count(*)::int from fila_avisos where tipo = 'senha' and entregue_em is null")) === 0)).toBe(true);
+  });
+
+  it("roteiro · senha vencida com o Hub fora do ar: o time do sistema devolve a entrada só com o que há nele, e ela volta ao Hub depois", async () => {
+    const p = await pessoa("ana_teste");
+    const nav = await virar(p);
+    // Trocou no Hub, a nova não chegou, o sistema soube que há uma mais nova, e o Hub caiu.
+    cfgHub.webDoSistema.a = "http://127.0.0.1:1";
+    await trocar(nav, OUTRA, { atual: NOVA });
+    await aviso("a", p.id);
+    H.noAr = false;
+    await reserva("a", true);
+    for (const x of [NOVA, OUTRA]) expect((await deSempre(p, x)).status).toBe(401); // o problema
+
+    const colega = await um<string>(S.a.db, "insert into auth.users (email, encrypted_password) values ('time@exemplo.test', $1) returning id", [bcrypt.hashSync(VELHA, 4)]);
+    const navT = new Navegador();
+    await ir(navT, `${web.a}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "time@exemplo.test", senha: VELHA } });
+    const chave = /id="chave">([^<]+)</.exec((await ir(navT, `${web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+    await ir(navT, `${web.a}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoDaChave(chave) } });
+    await S.a.db.query("select public.autorizar_time_pelo_painel($1, (public.autorizar_time_pelo_painel($1) ->> 'fator_id')::uuid)", [colega]);
+    const local = async (rota: string, extra: Obj = {}) => {
+      const v = await navT.ir(`${web.a}/local/${rota}`, { metodo: "POST", json: { user_id: p.conta.a, ...extra } });
+      return { status: v.status, corpo: JSON.parse(v.texto) as Obj };
+    };
+    // Os quatro passos do roteiro (roteiros/equipe.md), na ordem.
+    expect((await local("senha", { senha: "guarda-chuva-roxo-9" })).corpo.resultado).toBe("troque_no_hub"); // pular os dois primeiros não adianta
+    expect((await local("grupo/tirar")).corpo.resultado).toBe("espera_conferencia");
+    expect((await local("liberar")).status).toBe(409); // "defina uma senha"
+    expect((await local("senha", { senha: "guarda-chuva-roxo-9" })).corpo.resultado).toBe("definida");
+    expect((await deSempre(p, NOVA)).status).toBe(401);
+    await reserva("a", false); // nem precisa da reserva: ela voltou ao login de sempre
+    expect(leu(await deSempre(p, "guarda-chuva-roxo-9"), p)).toBe(true);
+
+    // O Hub voltou: o time libera de novo, e ela vira de novo com a senha do Hub.
+    H.noAr = true;
+    cfgHub.webDoSistema.a = web.a;
+    expect((await local("grupo/liberar")).status).toBe(200);
+    await S.a.db.exec("update hub_quarentena set ate = now() - interval '1 second'"); // os 90 segundos
+    expect(leu(await entrar(new Navegador(), p, OUTRA), p)).toBe(true);
+    expect(await vale(p)).toEqual({ hub: OUTRA, sistema: OUTRA });
   });
 
   it("identificador fora do formato não chega ao banco, em rota nenhuma do time", async () => {

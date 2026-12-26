@@ -52,6 +52,11 @@ double_confirm_changes = true
 # sem servidor de e-mail próprio, a ferramenta local fixa esse limite bem alto e ignora auth.rate_limit.
 max_frequency = "1s"
 
+# A segunda etapa do time DESTE sistema: código de um aplicativo no celular. Não depende do Hub.
+[auth.mfa.totp]
+enroll_enabled = true
+verify_enabled = true
+
 [auth.hook.custom_access_token]
 enabled = true
 uri = "pg-functions://postgres/public/gancho_token"

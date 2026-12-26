@@ -51,10 +51,26 @@ create table public.hub_senha (
 
 -- O time deste sistema: quem retira, libera e liga a reserva aqui. Entra com o login de sempre, para poder agir com o
 -- Hub fora do ar; por isso uma conta do time não vira, e uma que virou não entra no time. Quem escreve nesta tabela é
--- só quem administra o banco: nem a chave do servidor consegue.
+-- só quem administra o banco: nem a chave do servidor consegue. (O servidor só troca o aparelho de quem já está na lista.)
+-- Estar na lista não basta: vale a sessão que passou pela segunda etapa com o aparelho conferido. Ela mora no Auth DESTE
+-- sistema, então funciona com o Hub fora do ar.
 create table public.hub_time (
-  user_id uuid primary key references auth.users (id) on delete cascade,
-  desde   timestamptz not null default now()
+  user_id  uuid primary key references auth.users (id) on delete cascade,
+  fator_id uuid,          -- nulo = na lista, mas sem aparelho conferido: ainda não faz nada
+  desde    timestamptz not null default now()
+);
+
+-- O que o time fez por este sistema. A linha nasce ANTES do ato, e ganha o resultado depois: linha sem resultado é ato
+-- que ninguém sabe se terminou. Nunca leva senha, nem embaralhada. Fica depois da desinstalação. Ninguém a corrige.
+create table public.hub_auditoria (
+  id          bigserial primary key,
+  quem        uuid,       -- nulo = o painel do banco
+  o_que       text not null,
+  alvo        uuid,       -- a conta com quem foi feito
+  detalhe     jsonb not null default '{}',
+  em          timestamptz not null default now(),
+  resultado   text,
+  terminou_em timestamptz
 );
 
 -- O bloqueio que NÓS pusemos na conta do Auth. É o que permite tirar só o nosso.
@@ -80,9 +96,11 @@ alter table public.hub_bloqueio       enable row level security;
 alter table public.hub_aviso_guardado enable row level security;
 alter table public.hub_senha          enable row level security;
 alter table public.hub_time           enable row level security;
+alter table public.hub_auditoria      enable row level security;
 -- Sem política: só o servidor e as funções do banco. Ninguém logado lê nem muda a própria situação.
 revoke all on public.hub_convivencia, public.hub_virada, public.hub_bloqueio, public.hub_aviso_guardado, public.hub_senha from anon, authenticated;
-revoke all on public.hub_time from anon, authenticated, service_role;
+revoke all on public.hub_time, public.hub_auditoria from anon, authenticated, service_role;
+revoke all on sequence public.hub_auditoria_id_seq from anon, authenticated, service_role;
 
 -- 2. A situação da conta ---------------------------------------------------------------------------------
 
@@ -570,6 +588,7 @@ begin
   end if;
   if situacao_das_protecoes() <> 'de_pe' then return 'sem_protecao'; end if;
   select * into v from hub_virada where user_id = p_user for update;
+  delete from hub_virada where user_id = p_user and confirmada_em <= now() - interval '15 minutes';   -- vencida não fica guardada
   if v.senha_hash is null or v.hub_sub <> p_sub or v.confirmada_em <= now() - interval '15 minutes'
      or (p_versao is not null and v.versao is distinct from p_versao) then
     return 'espera_senha';
@@ -865,6 +884,26 @@ begin
   return false;
 end $$;
 
+-- A senha guardada para a virada vale 15 minutos, e some quando eles vencem. Quem chama é o vigia, a cada volta.
+create function public.apagar_viradas_vencidas() returns int
+language plpgsql security definer set search_path = public as $$
+declare
+  n int;
+begin
+  delete from hub_virada where confirmada_em <= now() - interval '15 minutes';
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+-- A senha que a conta desta pessoa ainda usa no login de sempre, embaralhada, para o SERVIDOR DAQUI comparar com a que
+-- ela está criando no Hub. Não sai deste servidor. Nulo = já virou (a dela é a do Hub), ou não há o que comparar.
+create function public.senha_de_sempre(p_sub uuid) returns text
+language sql stable security definer set search_path = public as $$
+  select u.encrypted_password from auth.users u
+    where u.id = coalesce((select user_id from hub_estado where hub_sub = p_sub), (select user_id from hub_ligacao_pendente where hub_sub = p_sub))
+      and situacao_da_conta(u.id) in ('nao_liberado', 'liberado');
+$$;
+
 -- 10c. Tirar a entrada social própria do sistema ------------------------------------------------------------
 -- É o que a resposta 'entrada_social' manda o time fazer. Nunca deixa a conta sem forma de entrar:
 --   'tirada'               saíram as ligações listadas em "tiradas"; as sessões abertas acabaram
@@ -906,9 +945,88 @@ end $$;
 -- Quem pergunta é o servidor, com o token da própria pessoa: a assinatura e o prazo quem confere é a API de dados.
 create function public.eh_do_time() returns boolean
 language sql stable security definer set search_path = public as $$
-  select exists (select 1 from hub_time t where t.user_id = auth.uid())
-     and exists (select 1 from auth.sessions s where s.user_id = auth.uid() and s.id::text = auth.jwt() ->> 'session_id')
+  select exists (select 1 from hub_time t
+                   join auth.sessions s on s.user_id = t.user_id and s.factor_id = t.fator_id
+                   join auth.mfa_factors m on m.id = t.fator_id and m.user_id = t.user_id
+                   where t.user_id = auth.uid() and s.id::text = auth.jwt() ->> 'session_id' and s.aal::text = 'aal2'
+                     and auth.jwt() ->> 'aal' = 'aal2' and m.status::text = 'verified')
      and situacao_da_conta(auth.uid()) = 'nao_liberado' and acesso_valido();
+$$;
+
+-- Quem está na lista, e o aparelho que cada um tem ligado agora. É o que se confere com a pessoa ANTES de autorizar.
+-- ligado_em nulo = não tem aparelho, ou tem mais de um.
+create function public.quem_e_do_time() returns table (user_id uuid, email text, autorizado boolean, fator_id uuid, ligado_em timestamptz)
+language sql stable security definer set search_path = public as $$
+  select t.user_id, u.email::text, coalesce(t.fator_id = f.id, false), f.id, f.em
+    from hub_time t join auth.users u on u.id = t.user_id
+    left join lateral (select (array_agg(m.id))[1] as id, min(m.created_at) as em from auth.mfa_factors m
+                       where m.user_id = t.user_id and m.status::text = 'verified' having count(*) = 1) f on true
+    order by t.desde;
+$$;
+
+-- Alguém do time autoriza o aparelho de um colega que já está na lista. p_fator: o que quem_e_do_time mostrou.
+--   'autorizado' | 'nao_e_do_time' | 'a_propria' | 'confira' (não é o aparelho de agora, ou ele não tem um só)
+create function public.autorizar_aparelho(p_quem uuid, p_user uuid, p_fator uuid) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_user = p_quem then return 'a_propria'; end if;
+  if not exists (select 1 from quem_e_do_time() q where q.user_id = p_user) then return 'nao_e_do_time'; end if;
+  if p_fator is null or not exists (select 1 from quem_e_do_time() q where q.user_id = p_user and q.fator_id = p_fator) then return 'confira'; end if;
+  update hub_time set fator_id = p_fator where user_id = p_user;
+  return 'autorizado';
+end $$;
+
+-- Um colega perdeu o celular. O aparelho deixa de valer, as sessões dele acabam, e ele continua na lista: entra com a
+-- senha, liga o novo, e um colega (ou o painel) o autoriza depois de conferir a hora. Devolve os aparelhos que o servidor
+-- tem de tirar no Auth, ou nulo se não é do time.
+create function public.tirar_aparelho(p_quem uuid, p_user uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_user = p_quem or not exists (select 1 from hub_time where user_id = p_user) then return null; end if;
+  update hub_time set fator_id = null where user_id = p_user;
+  delete from auth.sessions where user_id = p_user;
+  return (select coalesce(jsonb_agg(id), '[]'::jsonb) from auth.mfa_factors where user_id = p_user);
+end $$;
+
+-- O primeiro do time, ou quem ficou sozinho e perdeu o celular. Só no painel do banco DESTE sistema: não passa pelo Hub.
+-- Duas chamadas: sem p_fator, põe a pessoa na lista e mostra o aparelho e a hora em que foi ligado; com ele, autoriza.
+create function public.autorizar_time_pelo_painel(p_user uuid, p_fator uuid default null) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  q record;
+begin
+  insert into hub_time (user_id) values (p_user) on conflict (user_id) do nothing;
+  select * into q from quem_e_do_time() t where t.user_id = p_user;
+  if q.fator_id is null then return jsonb_build_object('autorizado', false, 'falta', 'a pessoa ligar um aparelho, e um só'); end if;
+  if p_fator is distinct from q.fator_id then
+    return jsonb_build_object('autorizado', q.autorizado, 'fator_id', q.fator_id, 'ligado_em', q.ligado_em, 'falta', 'confirmar com a pessoa que foi ela quem o ligou nessa hora, e chamar de novo com fator_id');
+  end if;
+  update hub_time set fator_id = p_fator where user_id = p_user;
+  insert into hub_auditoria (o_que, alvo, resultado, terminou_em) values ('aparelho_pelo_painel', p_user, 'autorizado', now());
+  return jsonb_build_object('autorizado', true);
+end $$;
+
+-- A anotação do que o time vai fazer. Sem ela, o servidor não faz.
+create function public.anotar_do_time(p_quem uuid, p_o_que text, p_alvo uuid default null, p_detalhe jsonb default '{}') returns bigint
+language plpgsql security definer set search_path = public as $$
+declare
+  n bigint;
+begin
+  if not exists (select 1 from hub_time where user_id = p_quem and fator_id is not null) then
+    raise exception 'Só o time deste sistema.' using errcode = 'PT403';
+  end if;
+  insert into hub_auditoria (quem, o_que, alvo, detalhe) values (p_quem, p_o_que, p_alvo, coalesce(p_detalhe, '{}'::jsonb)) returning id into n;
+  return n;
+end $$;
+create function public.concluir_anotacao(p_id bigint, p_resultado text) returns void
+language sql security definer set search_path = public as $$
+  update hub_auditoria set resultado = left(p_resultado, 200), terminou_em = now() where id = p_id and resultado is null;
+$$;
+create function public.ler_auditoria(p_limite int default 200) returns table (em timestamptz, quem text, o_que text, alvo text, detalhe jsonb, resultado text)
+language sql stable security definer set search_path = public as $$
+  select a.em, coalesce(q.email::text, a.quem::text, 'painel do banco'), a.o_que, coalesce(p.email::text, a.alvo::text), a.detalhe, a.resultado
+    from hub_auditoria a left join auth.users q on q.id = a.quem left join auth.users p on p.id = a.alvo
+    order by a.id desc limit least(greatest(coalesce(p_limite, 200), 1), 1000);
 $$;
 
 create function public.time_fora_do_hub() returns trigger
@@ -1121,8 +1239,11 @@ revoke execute on function public.situacao_da_conta(uuid), public.marcar_no_auth
   public.pessoas_no_grupo(), public.pessoas_a_conferir(), public.conferir_desligamento(interval),
   public.identidade_social(uuid), public.retirada_de_novo(uuid), public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid),
   public.senha_nao_vale(uuid), public.definir_senha(uuid, text), public.receber_senha_do_hub(uuid, text, bigint),
-  public.senha_anunciada(uuid, uuid, bigint, uuid), public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub()
+  public.senha_anunciada(uuid, uuid, bigint, uuid), public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub(),
+  public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
+  public.autorizar_time_pelo_painel(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int)
   from public, anon, authenticated;
+revoke execute on function public.autorizar_time_pelo_painel(uuid, uuid) from service_role;
 
 grant execute on function public.gancho_token(jsonb) to supabase_auth_admin;
 grant execute on function public.eh_do_time() to authenticated;   -- responde só sobre quem pergunta
@@ -1131,4 +1252,5 @@ grant execute on function public.situacao_da_conta(uuid), public.conferir_bloque
   public.tirar_do_grupo(uuid, text), public.pessoas_no_grupo(), public.pessoas_a_conferir(),
   public.conferir_desligamento(interval), public.conta_da_pessoa(uuid), public.definir_senha(uuid, text),
   public.receber_senha_do_hub(uuid, text, bigint), public.senha_anunciada(uuid, uuid, bigint, uuid),
-  public.tirar_entrada_social(uuid, text) to service_role;
+  public.tirar_entrada_social(uuid, text), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid),
+  public.tirar_aparelho(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int) to service_role;

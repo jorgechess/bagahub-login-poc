@@ -2,7 +2,7 @@
 import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
 import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
 import { randomBytes } from "node:crypto";
-import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
+import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, embaralharCom, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
 import type { Destino } from "../vigia/aviso.ts";
 import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
@@ -63,6 +63,22 @@ const O_QUE_FALTA_NA_SENHA: Record<string, string> = {
   trocada_por_fora: "a senha do Hub foi mudada fora da página. Mande a pessoa trocar",
 };
 
+/** A auditoria em português, para o time. O que não está aqui aparece com o nome que tem no banco. */
+const O_QUE_FOI_FEITO: Record<string, (alvo: Record<string, unknown>) => string> = {
+  cadastro: () => "cadastrou",
+  ligacao: (a) => `${a.aCriar ? "mandou criar a conta de" : "confirmou a conta de"}`,
+  ligacao_recusada: () => "recusou a ligação de",
+  ligacao_apagada: () => "apagou a ligação de",
+  concessao: () => "deu acesso a",
+  retirada: () => "retirou o acesso de",
+  senha_trocada: () => "trocou a própria senha:",
+  troca_exigida: (a) => (a.provisoria ? "PÔS UMA SENHA PROVISÓRIA na conta de" : "mandou trocar a senha:"),
+  papel: (a) => (a.papel === "nenhum" ? "tirou do time" : `deu o papel "${String(a.papel)}" a`),
+  segunda_etapa_tirada: () => "tirou a segunda etapa (e o papel) de",
+  dono_pelo_painel: () => "nomeou dono, pelo painel do banco,",
+};
+const quando = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" });
+
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   const app = criarApp("sid_hub", cfg.web.startsWith("https://"));
   const auth = new Auth(cfg.api, cfg.anon);
@@ -101,6 +117,17 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       return null;
     }
     return p;
+  }
+  /**
+   * O que aconteceu com a senha da própria pessoa nos últimos 30 dias, pelo token dela. Aparece ao entrar e na conta, e não
+   * há como dispensar: quem usasse uma provisória no lugar dela apagaria o rastro. Falhou a leitura, a tela diz.
+   */
+  async function avisoDaSenha(c: Ctx, tudo = false): Promise<string> {
+    const r = await comoAPessoa(c).rpc<{ em: string; o_que: string }[]>("historico_da_minha_senha", {});
+    if (!r.ok || !Array.isArray(r.corpo)) return `<p id="aviso-senha">Não consegui ver as últimas mudanças da sua senha.</p>`;
+    const frase: Record<string, string> = { provisoria: "alguém da equipe pôs uma senha provisória na sua conta", exigida: "a equipe mandou trocar a sua senha", trocada: "a senha foi trocada nesta conta" };
+    const linhas = r.corpo.filter((l) => tudo || l.o_que === "provisoria").map((l) => `<li>${texto(quando(l.em))}: ${frase[l.o_que] ?? texto(l.o_que)}</li>`);
+    return linhas.length === 0 ? "" : `<div id="aviso-senha"><p>${tudo ? "A sua senha, nos últimos 30 dias:" : "Atenção:"}</p><ul>${linhas.join("")}</ul><p>Se você não pediu uma senha provisória, avise um dono do Hub: quem a pôs pode ter entrado como você.</p></div>`;
   }
   /** Identificadores de fora: pessoa é UUID, sistema é da lista. Responde 400 e devolve null se não forem. */
   function pessoaESistema(c: Ctx, f: Record<string, unknown>): { pessoaId: string; sistema: Sistema } | null {
@@ -146,7 +173,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   app.get("/", async (c) => {
     const p = await pessoaDaSessao(c);
     const time = p && p.papel_hub !== "nenhum" ? `<a href="/conta/duas-etapas">Entrar como time</a>` : "";
-    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p><a href="/trocar-senha">Trocar a senha</a>${time}` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
+    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p>${await avisoDaSenha(c)}<a href="/trocar-senha">Trocar a senha</a>${time}` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
   });
 
   app.get("/login", (c) => {
@@ -204,7 +231,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const p = await pessoaDaSessao(c);
     const next = destinoSeguro(c.url.searchParams.get("next"));
     if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(`/trocar-senha?next=${encodeURIComponent(next)}`)}`);
-    html(c.res, 200, "Criar a senha nova", `<p>Ela passa a valer no Hub e nos sistemas ligados a ele. Não pode ser a de agora.</p>
+    html(c.res, 200, "Criar a senha nova", `<p>Ela passa a valer no Hub e nos sistemas ligados a ele. Não pode ser a de agora.</p>${await avisoDaSenha(c)}
       <form method="post" action="/trocar-senha"><input type="hidden" name="next" value="${texto(next)}">
       ${precisaDaAtual(c, p) ? `<input name="atual" type="password" placeholder="senha atual">` : ""}
       <input name="senha" type="password" placeholder="senha nova"><input name="repetir" type="password" placeholder="senha nova, de novo"><button>Trocar</button></form>`);
@@ -216,15 +243,21 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const f = await c.corpo();
     const nao = (motivo: string, status = 400) => html(c.res, status, "Senha não trocada", `<p id="erro">${texto(motivo)}</p>`);
     const senha = f.senha ?? "";
-    const g = await banco.rpc<{ atual: string | null; proibida: string | null } | null>("senha_para_conferir", { p_pessoa: p.id });
+    const sessao = numeroDaSessao(c.sessao.tokens!.access_token);
+    const g = await banco.rpc<{ atual: string | null; proibida: string | null; falta_etapa?: boolean } | null>("senha_para_conferir", { p_pessoa: p.id, p_sessao: sessao });
     if (!g.ok || !g.corpo) return nao("Não consegui conferir a senha atual. Nada mudou; tente de novo.", 503);
+    // Quem é do time só muda a senha com o código do celular. Quem confere de novo, na hora de gravar, é o banco.
+    if (g.corpo.falta_etapa) return semEtapa(c);
     if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, "A senha atual não confere.", "Senha não trocada");
-    const problema = problemaDaSenha(senha);
+    const problema = problemaDaSenha(senha, p.nick);
     if (problema) return nao(problema);
     if (f.repetir !== undefined && f.repetir !== senha) return nao("As duas senhas novas não são iguais.");
     if ((await senhaConfere(senha, g.corpo.atual)) || (await senhaConfere(senha, g.corpo.proibida))) return nao("A senha nova precisa ser diferente da anterior.");
+    const igualEm = (await Promise.all(SISTEMAS.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null);
+    if (igualEm.length > 0) return nao(`Essa é a senha que você já usa no sistema ${igualEm.join(" e ").toUpperCase()}. Escolha uma que você não use em nenhum deles.`);
 
-    const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: numeroDaSessao(c.sessao.tokens!.access_token) });
+    const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: sessao });
+    if (r.ok && r.corpo === "falta_etapa") return semEtapa(c);
     if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return nao("Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", 409);
     if (!r.ok || r.corpo !== "trocada") return nao("Não consegui trocar. Tente entrar com a senha nova; se não der, a de antes continua valendo.", 500);
     c.sessao.errosDeSenha = 0;
@@ -235,6 +268,27 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const faltam = entregas.filter(({ e }) => !e.nada && !e.situacao).map(({ s }) => s.toUpperCase());
     html(c.res, 200, "Senha trocada", `<p id="feito">A senha nova já vale no Hub.</p>${faltam.length > 0 ? `<p id="falta">Ainda não chegou ao sistema ${faltam.join(" e ")}: chega sozinha assim que ele responder.</p>` : ""}<a href="/">Voltar</a>`);
   });
+
+  const semEtapa = (c: Ctx) => html(c.res, 403, "Falta o código do celular", `<p id="erro">Você é do time: para mudar a senha, confirme antes o código do celular. Perdeu o celular? Um dono tira a segunda etapa.</p><a href="/conta/duas-etapas">Confirmar o código</a>`);
+
+  /**
+   * A senha que a pessoa está criando é a que ela já usa no login de sempre de um sistema? O sistema manda só o tempero
+   * (o começo) do embaralhado dele; o Hub embaralha a nova com esse tempero e pergunta "é igual?". Nem a senha vai, nem o
+   * embaralhado de lá vem. Sistema mudo, ou conta que já virou: segue, porque não dá para saber (ou não há o que saber).
+   */
+  async function jaEraADoSistema(s: Sistema, pessoaId: string, senha: string): Promise<boolean> {
+    const perguntar = async (corpo: Record<string, unknown>) => {
+      const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/senha/antes`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` }, body: JSON.stringify({ hub_sub: pessoaId, ...corpo }), redirect: "error", signal: AbortSignal.timeout(3000) });
+      return r.ok ? ((await r.json()) as { tempero?: unknown; igual?: unknown }) : {};
+    };
+    try {
+      if (caminhoCortado[s]) return false;
+      const prova = await embaralharCom(senha, (await perguntar({})).tempero);
+      return prova !== null && (await perguntar({ prova })).igual === true;
+    } catch {
+      return false;
+    }
+  }
 
   app.post("/sair", async (c) => {
     if (c.sessao.tokens) await auth.sair(c.sessao.tokens.access_token);
@@ -255,7 +309,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       ligada
         ? `<form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código do celular"><button>Confirmar</button></form>`
         : `<form method="post" action="/conta/duas-etapas/ligar"><button>Ligar no meu celular</button></form>`
-    }`);
+    }<a href="/trocar-senha">Trocar a senha</a>`);
   });
 
   app.post("/conta/duas-etapas/ligar", async (c) => {
@@ -325,7 +379,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!p) return redirecionar(c.res, "/login?next=/conta");
     const u = await auth.usuario(c.sessao.tokens!.access_token);
     const provedores = (u.corpo.identities ?? []).map((i) => i.provider);
-    html(c.res, 200, "Minha conta", `<p id="quem">${texto(p.nick)}</p><ul>${provedores.map((x) => `<li class="identidade">${texto(x)}</li>`).join("")}</ul>
+    html(c.res, 200, "Minha conta", `<p id="quem">${texto(p.nick)}</p>${await avisoDaSenha(c, true)}<ul>${provedores.map((x) => `<li class="identidade">${texto(x)}</li>`).join("")}</ul>
       <a href="/conta/ligar/google">Ligar Google</a>`);
   });
 
@@ -370,6 +424,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[sistema]}` },
         body: JSON.stringify(exceto ? { nick, email, exceto } : { nick, email }),
+        redirect: "error",
         signal: AbortSignal.timeout(5000),
       });
       if (!r.ok) return null;
@@ -389,6 +444,10 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     // Ninguém nasce com papel: a pessoa liga a segunda etapa, e só então um dono o dá (/equipe/papel).
     if (f.papel_hub !== undefined && f.papel_hub !== "nenhum") return json(c.res, 400, { erro: "cadastre como jogador; o papel é dado depois, por um dono, com a segunda etapa ligada" });
     if (f.password_hash !== undefined && !ehEmbaralhado(f.password_hash)) return json(c.res, 400, { erro: "a senha trazida precisa estar embaralhada em bcrypt" });
+    if (f.password_hash === undefined) {
+      const problema = problemaDaSenha(String(f.senha ?? ""), nick);
+      if (problema) return json(c.res, 400, { erro: problema });
+    }
     const email = typeof f.email === "string" ? f.email.toLowerCase() : enderecoInterno(nick);
 
     const jaExiste = await banco.ler("pessoas", `select=id&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
@@ -520,17 +579,22 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // As três rotas abaixo rodam no banco com o token de quem pede: é ele que confere a segunda etapa e o papel.
 
-  // Um dono dá ou tira o papel de alguém. A resposta diz quando a pessoa ligou a segunda etapa, para ele conferir com ela.
+  // ANTES de dar o papel: quando a pessoa ligou a segunda etapa, para o dono conferir com ela. Não muda nada.
+  app.get("/equipe/papel", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const id = c.url.searchParams.get("pessoa_id");
+    if (!ehUuid(id)) return json(c.res, 400, { erro: "pessoa inválida" });
+    const r = await comoAPessoa(c).rpc<Record<string, unknown>>("conferir_aparelho", { p_pessoa: id });
+    responderDoBanco(c, r, { ...r.corpo, confira: "Confirme com a pessoa, por outro meio, que foi ela quem ligou a segunda etapa nessa hora. Só então dê o papel, mandando este fator_id." });
+  });
+
+  // Um dono dá ou tira o papel de alguém. Para dar, manda o fator_id que a rota acima mostrou: sem ele, nada muda.
   app.post("/equipe/papel", async (c) => {
     if (!(await exigirEquipe(c))) return;
     const f = await c.json();
     if (!ehUuid(f.pessoa_id) || !["nenhum", "equipe", "dono"].includes(f.papel as string)) return json(c.res, 400, { erro: "pessoa ou papel inválido" });
-    const r = await comoAPessoa(c).rpc<{ segunda_etapa_ligada_em?: string | null }>("mudar_papel", { p_pessoa: f.pessoa_id, p_papel: f.papel });
-    responderDoBanco(c, r, {
-      papel: f.papel,
-      segunda_etapa_ligada_em: r.ok ? (r.corpo.segunda_etapa_ligada_em ?? null) : null,
-      ...(f.papel === "nenhum" ? {} : { confira: "Confirme com a pessoa, por outro meio, que foi ela quem ligou a segunda etapa nessa hora. Se não foi, tire o papel e a segunda etapa." }),
-    });
+    const r = await comoAPessoa(c).rpc<{ segunda_etapa_ligada_em?: string | null }>("mudar_papel", { p_pessoa: f.pessoa_id, p_papel: f.papel, p_fator: ehUuid(f.fator_id) ? f.fator_id : null });
+    responderDoBanco(c, r, { papel: f.papel, segunda_etapa_ligada_em: r.ok ? (r.corpo.segunda_etapa_ligada_em ?? null) : null });
   });
 
   // Alguém do time perdeu o celular: a segunda etapa sai, e a pessoa sai do time até um dono devolver o papel.
@@ -557,6 +621,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const r = await comoAPessoa(c).rpc<string>("exigir_troca_de_senha", { p_pessoa: f.pessoa_id, p_hash: f.senha === undefined ? null : await embaralhar(f.senha as string) });
     if (r.ok) void entregarAvisos();
     responderDoBanco(c, r, { exigida: true });
+  });
+
+  // Quem fez o quê. É aqui que um dono vê se alguém da equipe anda pondo senha provisória sem ninguém pedir.
+  app.get("/equipe/auditoria", async (c) => {
+    if (!(await exigirEquipe(c))) return;
+    const r = await comoAPessoa(c).rpc<{ em: string; quem: string; o_que: string; com_quem: string | null; alvo: Record<string, unknown> }[]>("ler_auditoria", {});
+    const linhas = r.ok && Array.isArray(r.corpo) ? r.corpo : [];
+    responderDoBanco(c, r, { linhas: linhas.map((l) => ({ em: l.em, o_que: l.o_que, frase: `${quando(l.em)} · ${l.quem} ${O_QUE_FOI_FEITO[l.o_que]?.(l.alvo) ?? l.o_que} ${l.com_quem ?? ""}${l.alvo.sistema ? ` (sistema ${String(l.alvo.sistema)})` : ""}`.trim() })) });
   });
 
   // De quem a senha não é a mesma no Hub e num sistema, por quê, e o que fazer. Vazio = todas iguais.

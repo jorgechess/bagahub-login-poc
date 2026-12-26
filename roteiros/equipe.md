@@ -1,0 +1,66 @@
+# Roteiros do time
+
+Passo a passo para quem cuida do Hub e de um sistema ligado a ele. As rotas daqui respondem JSON: falta uma tela para elas. **O roteiro 2 tem teste em memória. Nada disto rodou ainda com gente de verdade.**
+
+As rotas `/local/...` são do **sistema**: a pessoa do time entra nele com o login de sempre e confirma o código do celular em `/conta/duas-etapas`. As `/equipe/...` são do **Hub**, com a segunda etapa de lá.
+
+## 1. Liberar um jogador por vez
+
+Quem souber a senha antiga de alguém pode chegar antes do dono da conta e fazer a mudança no lugar dele. O que protege é a ordem: um por vez, avisado, e conferido no fim. Não libere o próximo antes de fechar este.
+
+1. **Confira o e-mail da conta no sistema** (painel do Auth do sistema). É o da pessoa? Ela reconhece? E-mail trocado antes da mudança volta a servir para "esqueci a senha" se ela sair do grupo. Se não for dela, pare e resolva antes.
+2. **Veja se a conta tem outra entrada social.** `POST /local/grupo/liberar` recusa e diz o motivo; a saída é `POST /local/social/tirar`.
+3. **Avise a pessoa antes, por um canal em que você já fala com ela** (não pelo e-mail da conta): "vou abrir agora; entre pelo Hub nos próximos minutos, com a sua senha de hoje, e crie a nova. A nova não pode ser nenhuma que você já use."
+4. **Com ela esperando, libere:** `POST /local/grupo/liberar`.
+5. **Acompanhe:** em `GET /local/grupo`, a conta passa de `liberado` para `virou`.
+6. **Confirme com ela, pelo mesmo canal:** foi você quem entrou agora? Está vendo os seus dados? **Se a conta virou e não foi ela, trate como invasão:** `POST /local/retirar` no sistema, na hora; no Hub, `POST /equipe/senha` com uma provisória, dita a ela pelo canal de sempre; só devolva (`POST /local/liberar`) depois que ela criar a senha dela.
+7. Se ela não entrar em uns 15 minutos, tire do grupo (`POST /local/grupo/tirar`) e marque outra hora. O login de sempre dela não mudou.
+
+## 2. Senha vencida com o Hub fora do ar
+
+**O que se vê:** a pessoa trocou a senha no Hub, a nova não chegou ao sistema, e o Hub caiu. O sistema sabe que a senha guardada já não vale, então a reserva recusa as duas: "A senha desta conta mudou no Hub, e a nova ainda não chegou a este sistema". Só acontece com quem trocou pouco antes da queda.
+
+**Se der para esperar o Hub, espere:** quando ele volta, a senha chega sozinha. Se não der, quem resolve é o time do sistema, só com o que há nele:
+
+1. **Confirme que é a pessoa**, por um canal que não dependa da senha.
+2. `POST /local/grupo/tirar`. Responde `espera_conferencia`: a conta sai do Hub e fica bloqueada.
+3. `POST /local/liberar`. Responde que falta uma senha. É esperado.
+4. `POST /local/senha`, com uma senha nova. Responde `definida`. Diga a senha à pessoa: ela entra pelo **login de sempre** do sistema.
+
+Pular direto para o passo 4 não funciona: responde `troque_no_hub`, e nada muda.
+
+**Quando o Hub voltar:** `POST /local/grupo/liberar` e, passados uns 2 minutos, a pessoa entra pelo Hub com a senha **do Hub**. Ela passa a valer no sistema de novo.
+
+## 3. Ter dois donos no Hub, e dois no time de cada sistema
+
+Um dono sozinho que perde o celular só volta pelo painel do banco. Com dois, um resolve o do outro em um minuto. **Nomeie o segundo antes de abrir para qualquer jogador.**
+
+No Hub:
+
+1. A pessoa entra no Hub como jogador, com a senha dela já trocada, e liga o celular em `/conta/duas-etapas`.
+2. O dono vê a hora em que o aparelho foi ligado: `GET /equipe/papel?pessoa_id=...`.
+3. **Confirma com ela, por outro meio, que foi ela, naquela hora.** Se não foi, alguém tem a senha dela: não dê o papel; troque a senha dela em `POST /equipe/senha`.
+4. `POST /equipe/papel` com `papel: "dono"` e o `fator_id` que apareceu no passo 2. Sem ele, nada muda.
+5. O primeiro dono de todos nasce no painel do banco: `select public.aparelho_da_pessoa('<id>');` mostra a hora, e `select public.nomear_dono_pelo_painel('<id>');` nomeia.
+
+Em cada sistema:
+
+1. A pessoa entra no sistema com o login de sempre e liga o celular em `/conta/duas-etapas`.
+2. No painel do banco do sistema, `select public.autorizar_time_pelo_painel('<id>');` a põe na lista e mostra a hora do aparelho.
+3. Confirmada a hora com ela, `select public.autorizar_time_pelo_painel('<id>', '<fator_id>');`.
+
+## 4. Perdeu o celular
+
+**No Hub:** outro dono chama `POST /equipe/duas-etapas/tirar`. A pessoa sai do time, entra como jogador, liga o aparelho novo, e volta pelo roteiro 3, a partir do passo 2.
+
+**No sistema, inclusive com o Hub fora do ar:** um colega do time chama `POST /local/time/celular`. A pessoa entra com a senha, liga o novo, e o colega vê a hora em `GET /local/time`, confirma com ela, e chama `POST /local/time/autorizar` com o `fator_id`.
+
+**Ficou sozinho no time do sistema:** no painel do Auth **do sistema**, remova o aparelho perdido da conta; ligue o novo pela página; e use `select public.autorizar_time_pelo_painel(...)`, como no roteiro 3. O painel não depende do Hub. **Se nem isso der tempo e o Hub estiver fora,** ligue a reserva por SQL, no painel do banco do sistema:
+
+```sql
+update public.hub_reserva set ligado = true, motivo = 'manual', desde = now(), expira_em = now() + interval '12 hours';
+```
+
+## 5. Ler a auditoria
+
+Uma vez por semana, um dono abre `GET /equipe/auditoria` no Hub e procura **senha provisória** que ninguém pediu: quem a põe pode entrar no lugar do jogador. O jogador também vê isso na tela dele, por 30 dias. No sistema, `GET /local/auditoria` mostra quem retirou, devolveu, definiu senha ou mexeu na reserva.

@@ -12,7 +12,7 @@ name: Prova do login central
 on:
   workflow_dispatch:
     inputs:
-      # Um modo por execução: os dois juntos passariam do limite de 65 minutos.
+      # Um modo por execução: os dois juntos passariam do limite de 75 minutos.
       modo:
         description: "com-gatilho = o sistema como se instala. sem-gatilho = só para teste: exercita as defesas de trás"
         type: choice
@@ -34,9 +34,10 @@ jobs:
     # Modo com-gatilho: a última execução completa levou uns 20 minutos (a maior parte são as esperas da
     # reserva e da janela de 240 s do banco); os casos novos somam de 1 a 3. Modo sem-gatilho: só as perguntas 0 e 3,
     # mas cada identidade errada suspende a conta por 90 s; a conta é de 15 a 25. Os casos dos vigias, que esperam de
-    # verdade os 3 minutos de cada aviso, devem somar de 15 a 20 ao modo padrão. O limite tem folga para não cortar um
-    # caso no meio.
-    timeout-minutes: 65
+    # verdade os 3 minutos de cada aviso, devem somar de 15 a 20 ao modo padrão; a segunda leva da senha e da segunda
+    # etapa, com a recusa do Hub, de 6 a 8. Com a subida do ambiente, de 45 a 60 no total. É conta, não medida. O limite
+    # tem folga para não cortar um caso no meio.
+    timeout-minutes: 75
     env:
       POC_TESTE: "1"
       POC_MODO: ${{ inputs.modo }}

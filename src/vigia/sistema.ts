@@ -6,6 +6,7 @@
 // numa transação só (gravar_estado_do_hub, retirar_local, liberar_retirada_local, queda_falhou, queda_acabou). Erro de
 // leitura ou de gravação interrompe e é devolvido; nunca vira "pode gravar".
 import type { Sistema } from "../config.ts";
+import { exigirHttps } from "../lib/formatos.ts";
 import { Auth, Dados } from "../lib/supabase.ts";
 import { Medidas, SEM_SINAL_S, minutos, relatar, type Destino } from "./aviso.ts";
 
@@ -58,9 +59,29 @@ export const ATENCAO_BLOQUEADA = "já estava bloqueada no próprio sistema; para
 /** Quem não virou usa o login de sempre e não depende do Hub para nada. */
 export const naoVirou = (situacao: string) => situacao === "nao_liberado" || situacao === "liberado";
 
+/** O que veio da pergunta "o Hub está no ar?". Recusar é estar no ar: quem recusa respondeu. */
+type RespostaDoHub = { tipo: "fora" } | { tipo: "recusou"; causa: string } | { tipo: "respondeu"; idadeDoVigiaDoHub: number | null; minhaIdade: number | null };
+
+/**
+ * Por que o Hub recusou, para o time ler. Null = não é recusa: é falta de resposta (sem rede, erro do servidor, ou
+ * "agora não": 408, 425 e 429 passam sozinhos ou viram queda).
+ */
+export function causaDaRecusa(status: number, corpo: unknown): string | null {
+  if (status < 400 || status >= 500 || [408, 425, 429].includes(status)) return null;
+  const m = String((corpo as { message?: unknown } | null)?.message ?? "");
+  if (m.includes("sistema desativado")) return "este sistema está desativado no Hub";
+  if (m.includes("chave do sistema invalida")) return "a chave deste sistema no Hub não confere: ela foi trocada em um dos dois lados";
+  if (status === 404) return "a função que o vigia chama não existe no Hub: falta uma migração lá, ou o endereço do Hub está errado";
+  if (status === 401) return "a chave pública do Hub guardada neste sistema não vale mais";
+  return `ele respondeu ${status}`;
+}
+
 const motivoDe = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
+  // Por eles passam a chave de serviço deste sistema e a chave dele no Hub.
+  exigirHttps("o endereço deste sistema", cfg.api);
+  exigirHttps("o endereço do Hub", cfg.hubApi);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
   const hub = new Dados(cfg.hubApi, cfg.hubAnon);
@@ -230,15 +251,19 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     }
   }
 
-  /** O Hub responde? Conta a ele a idade do último sinal daqui e ouve a do vigia dele. null = não respondeu. */
-  async function falarComOHub(): Promise<{ idadeDoVigiaDoHub: number | null; minhaIdade: number | null } | null> {
-    if (cortado()) return null;
+  /** O Hub responde? Conta a ele a idade do último sinal daqui e ouve a do vigia dele. */
+  async function falarComOHub(): Promise<RespostaDoHub> {
+    // Fora do "try" de baixo: um tropeço do banco DAQUI não é queda do Hub.
+    const minha = await banco.rpc<number | null>("vigia_idade_s", {}).catch(() => null);
+    const minhaIdade = minha?.ok && typeof minha.corpo === "number" ? minha.corpo : null;
+    if (cortado()) return { tipo: "fora" };
     try {
-      const minha = await banco.rpc<number | null>("vigia_idade_s", {});
-      const r = await hub.rpc<{ vigia_do_hub_idade_s?: number | null } | null>("sinal_do_vigia", { ...chave, p_idade_s: minha.ok ? minha.corpo : null }, 4000);
-      return r.ok && r.corpo && typeof r.corpo === "object" && "vigia_do_hub_idade_s" in r.corpo ? { idadeDoVigiaDoHub: r.corpo.vigia_do_hub_idade_s ?? null, minhaIdade: minha.ok ? minha.corpo : null } : null;
+      const r = await hub.rpc<{ vigia_do_hub_idade_s?: number | null } | null>("sinal_do_vigia", { ...chave, p_idade_s: minhaIdade }, 4000);
+      if (r.ok && r.corpo && typeof r.corpo === "object" && "vigia_do_hub_idade_s" in r.corpo) return { tipo: "respondeu", idadeDoVigiaDoHub: r.corpo.vigia_do_hub_idade_s ?? null, minhaIdade };
+      const causa = causaDaRecusa(r.status, r.corpo);
+      return causa ? { tipo: "recusou", causa } : { tipo: "fora" };
     } catch {
-      return null;
+      return { tipo: "fora" };
     }
   }
 
@@ -308,19 +333,35 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
 
     // 2. O Hub.
     const h = await falarComOHub();
+    /** Há quantos segundos o Hub responde sem falhar. */
+    let respondeHaS = 0;
     try {
-      if (h) {
+      if (h.tipo !== "fora") {
+        const no = await banco.rpc<number | null>("hub_respondeu", { p_vez: vez });
+        if (!no.ok) falhou.push("a contagem de falhas do Hub");
+        if (no.ok && typeof no.corpo === "number") respondeHaS = no.corpo;
+        m.mediu("hub_recusa");
+        if (h.tipo === "recusou") {
+          // Não é queda: a reserva não liga sozinha, e a que uma queda ligou não desliga enquanto ele não atender.
+          const r = await banco.rpc<boolean>("reserva_ligada", {}).catch(() => null);
+          const ligada = r?.ok === true && r.corpo === true;
+          m.ha("hub_recusa", `O Hub está no ar, mas recusa o sistema ${S}: ${h.causa}. Isto não é queda, e a reserva não liga sozinha. ${ligada ? "Ela está ligada, e fica até vencer ou alguém a desligar." : "Quem entra pelo Hub pode parar de ler em até 4 minutos: acerte a causa, ou ligue a reserva à mão enquanto isso."}`);
+        }
+      }
+      if (h.tipo === "respondeu") {
         const idade = h.idadeDoVigiaDoHub;
         // Quem acaba de acordar de uma parada não julga o outro: ele pode estar acordando também. Na próxima volta, sim.
         const euParei = h.minhaIdade === null || h.minhaIdade > SEM_SINAL_S;
-        if (!euParei) m.mediu("vigia_hub");
-        if (!euParei && (idade === null || idade > SEM_SINAL_S)) m.ha("vigia_hub", `O vigia do Hub ${idade === null ? "nunca deu sinal" : `está há ${minutos(idade)} sem dar sinal`} ao sistema ${S}. Acesso novo e senha nova que não chegaram de primeira ficam parados até ele voltar.`);
+        // O mesmo vale para o Hub que acabou de voltar: o último sinal do vigia dele é de antes da queda.
+        const euJulgo = !euParei && respondeHaS > SEM_SINAL_S;
+        if (euJulgo) m.mediu("vigia_hub");
+        if (euJulgo && (idade === null || idade > SEM_SINAL_S)) m.ha("vigia_hub", `O vigia do Hub ${idade === null ? "nunca deu sinal" : `está há ${minutos(idade)} sem dar sinal`} ao sistema ${S}. Acesso novo e senha nova que não chegaram de primeira ficam parados até ele voltar.`);
         const q = await banco.rpc<boolean>("queda_aberta", {});
         if (q.ok && (q.corpo !== true || (await encerrarQueda(vez, fim)))) {
           m.mediu("hub_fora", "sem_reserva");
           await conferirQuemEstaFora(fim);
         }
-      } else {
+      } else if (h.tipo === "fora") {
         const q = await banco.rpc<{ fora: boolean; reserva_ligada: boolean } | null>("queda_falhou", { p_vez: vez });
         if (!q.ok) falhou.push("a contagem de falhas do Hub");
         if (q.ok && q.corpo?.fora) {
@@ -346,10 +387,10 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     if (falhou.length > 0) m.ha("conferencia", `O vigia do sistema ${S} roda, mas não conseguiu conferir: ${falhou.join(", ")}. Veja o registro dele.`);
 
     const minha = await banco.rpc<boolean>("vigia_continua", { p_vez: vez });
-    if (minha.corpo !== true) return { trabalhou: true, terminou: false, hub: h !== null };
+    if (minha.corpo !== true) return { trabalhou: true, terminou: false, hub: h.tipo === "respondeu" };
     const aviso = await relatar(banco, cfg.aviso ?? null, `vigia do sistema ${S}`, m);
     const t = await banco.rpc<boolean>("vigia_terminar", { p_vez: vez });
-    return { trabalhou: true, terminou: t.ok && t.corpo === true, hub: h !== null, ...aviso };
+    return { trabalhou: true, terminou: t.ok && t.corpo === true, hub: h.tipo === "respondeu", ...aviso };
   }
 
   return { estadoNoHub, dizerSenha, conferirSenha, situacaoDe, faxina, sincronizar, vigiar };

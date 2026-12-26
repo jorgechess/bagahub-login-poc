@@ -18,7 +18,7 @@
 -- segue bloqueado pela conta do Auth; quem virou para de ler em até 1 hora, até o gancho voltar ou o time
 -- tirá-lo do grupo. Não rode este arquivo numa emergência.
 --
--- O que fica depois: public.hub_bloqueio, com a lista de quem segue bloqueado e o bloqueio que cada um já tinha
+-- O que fica depois: public.hub_auditoria, com o que o time fez por este sistema, e public.hub_bloqueio, com a lista de quem segue bloqueado e o bloqueio que cada um já tinha
 -- por outro motivo. Sem as funções daqui, devolver o acesso é tirar o bloqueio (banned_until) no painel do Auth,
 -- ou pôr de volta o valor da coluna "antes", se houver. E ficam duas funções neutras no lugar dos ganchos: se
 -- alguém esquecer o gancho apontado para elas, ninguém fica do lado de fora.
@@ -72,7 +72,7 @@ drop function if exists
   public.vigia_comecar(uuid), public.vigia_continua(uuid), public.vigia_terminar(uuid), public.vigia_idade_s(),
   public.vigia_problemas(text, jsonb, jsonb), public.vigia_avisou(text, jsonb, boolean), public.vigia_exigir_chave(text), public.vigia_dia(),
   public.vigia_sinal(text), public.vigia_de_fora(text, jsonb, jsonb), public.vigia_de_fora_avisou(text, jsonb, boolean),
-  public.vigia_de_fora_dia(text, boolean), public.vigia_nova_chave(), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(),
+  public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb), public.vigia_nova_chave(), public.hub_respondeu(uuid), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(),
   public.queda_acertou(uuid, uuid), public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir();
 
 -- Os ganchos ficam neutros.
@@ -106,6 +106,8 @@ drop function
   public.conferir_desligamento(interval), public.identidade_social(uuid), public.retirada_de_novo(uuid),
   public.conta_da_pessoa(uuid), public.senha_e_de_outra(uuid), public.senha_nao_vale(uuid), public.definir_senha(uuid, text),
   public.receber_senha_do_hub(uuid, text, bigint), public.senha_anunciada(uuid, uuid, bigint, uuid),
-  public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub();
+  public.tirar_entrada_social(uuid, text), public.eh_do_time(), public.time_fora_do_hub(),
+  public.apagar_viradas_vencidas(), public.senha_de_sempre(uuid), public.quem_e_do_time(), public.autorizar_aparelho(uuid, uuid, uuid), public.tirar_aparelho(uuid, uuid),
+  public.autorizar_time_pelo_painel(uuid, uuid), public.anotar_do_time(uuid, text, uuid, jsonb), public.concluir_anotacao(bigint, text), public.ler_auditoria(int);
 
 commit;

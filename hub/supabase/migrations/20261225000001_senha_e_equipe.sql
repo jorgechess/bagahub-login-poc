@@ -111,17 +111,30 @@ begin
   return v;
 end $$;
 
--- Para o servidor comparar com o que a pessoa digitou. Só a chave de serviço chama.
-create function public.senha_para_conferir(p_pessoa uuid) returns jsonb
+-- Esta sessão pode mudar a senha da conta? Quem é do time (tem aparelho conferido por um dono) precisa ter passado pela
+-- segunda etapa com ele. Quem não tem aparelho conferido não manda em nada no Hub, e só precisa da senha: é também o que
+-- deixa o primeiro dono e quem perdeu o celular criarem a senha nova.
+-- Não usa papel_em_vigor de propósito: quem recebeu ordem de trocar a senha está sem papel até trocar.
+create function public.segunda_etapa_em_dia(p_pessoa uuid, p_sessao uuid) returns boolean
 language sql stable security definer set search_path = public as $$
-  select jsonb_build_object('atual', u.encrypted_password, 'proibida', s.proibida)
+  select not exists (select 1 from fatores_da_equipe where pessoa_id = p_pessoa)
+      or exists (select 1 from fatores_da_equipe f
+                   join auth.sessions s on s.user_id = f.pessoa_id and s.factor_id = f.fator_id
+                   join auth.mfa_factors m on m.id = f.fator_id and m.user_id = f.pessoa_id
+                   where f.pessoa_id = p_pessoa and s.id = p_sessao and s.aal::text = 'aal2' and m.status::text = 'verified');
+$$;
+
+-- Para o servidor comparar com o que a pessoa digitou. Só a chave de serviço chama.
+create function public.senha_para_conferir(p_pessoa uuid, p_sessao uuid) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('atual', u.encrypted_password, 'proibida', s.proibida, 'falta_etapa', not segunda_etapa_em_dia(p_pessoa, p_sessao))
     from auth.users u left join senhas s on s.pessoa_id = u.id where u.id = p_pessoa;
 $$;
 
 -- A PESSOA troca a própria senha. O servidor já conferiu a atual e já viu que a nova é outra.
 --   p_vista   o embaralhado com que ele conferiu: se mudou no meio (outra troca, ou o time mandou trocar), nada muda
 --   p_sessao  a sessão que pede: tem de existir ainda, e é a única que sobra
---   'trocada' | 'mudou' | 'sem_sessao' | 'inativa'
+--   'trocada' | 'mudou' | 'sem_sessao' | 'inativa' | 'falta_etapa' (é do time, e a sessão não passou pela segunda etapa)
 create function public.trocar_senha(p_pessoa uuid, p_vista text, p_hash text, p_sessao uuid) returns text
 language plpgsql security definer set search_path = public as $$
 declare
@@ -133,6 +146,7 @@ begin
   select encrypted_password into atual from auth.users where id = p_pessoa for update;
   if atual is distinct from p_vista then return 'mudou'; end if;
   if not exists (select 1 from auth.sessions where id = p_sessao and user_id = p_pessoa) then return 'sem_sessao'; end if;
+  if not segunda_etapa_em_dia(p_pessoa, p_sessao) then return 'falta_etapa'; end if;
   perform gravar_senha(p_pessoa, p_hash, true, null);
   delete from auth.sessions where user_id = p_pessoa and id <> p_sessao;
   perform enfileirar_senha(p_pessoa);
@@ -161,6 +175,22 @@ begin
     on conflict (pessoa_id, sistema_id) do update set versao = excluded.versao, situacao = excluded.situacao, em = now();
   update fila_avisos set entregue_em = now(), ultimo_erro = null
     where pessoa_id = p_pessoa and sistema_id = p_sistema and tipo = 'senha' and entregue_em is null;
+  return true;
+end $$;
+
+-- O vigia ia mandar a senha deste aviso e não achou o que mandar (a pessoa ainda não escolheu a dela, ou não tem acesso
+-- lá). Dá baixa só se isso ainda for verdade AGORA: entre uma coisa e outra ela pode ter criado a senha, que usa este
+-- mesmo aviso para ir. A trava na pessoa é a mesma que trocar_senha pega. Falso = há o que mandar, e o aviso continua.
+create function public.baixar_senha_sem_envio(p_aviso bigint) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  a fila_avisos%rowtype;
+begin
+  select * into a from fila_avisos where id = p_aviso and tipo = 'senha' and entregue_em is null;
+  if not found then return true; end if;
+  perform 1 from pessoas where id = a.pessoa_id for update;
+  if senha_para_o_sistema(a.pessoa_id, a.sistema_id) is not null then return false; end if;
+  update fila_avisos set entregue_em = now(), ultimo_erro = null where id = p_aviso and entregue_em is null;
   return true;
 end $$;
 
@@ -306,13 +336,12 @@ begin
   perform set_config('hub.mudando_papel', '', true);
 end $$;
 
--- Confere quem vai entrar no time e guarda o aparelho dela. Uma segunda etapa só, para não haver dúvida de qual.
-create function public.autorizar_fator(p_pessoa uuid, p_por uuid) returns timestamptz
-language plpgsql security definer set search_path = public as $$
+-- O aparelho de quem vai entrar no time, e quando foi ligado. Um só, para não haver dúvida de qual. Não muda nada: no
+-- painel, serve para ver a hora antes de nomear_dono_pelo_painel.
+create function public.aparelho_da_pessoa(p_pessoa uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
 declare
-  f  uuid;
-  em timestamptz;
-  n  int;
+  n int;
 begin
   if not exists (select 1 from pessoas where id = p_pessoa and ativo and not trocar_senha) then
     raise exception 'A pessoa está inativa ou ainda não trocou a senha provisória.' using errcode = 'PT409';
@@ -321,18 +350,35 @@ begin
   if n <> 1 then
     raise exception 'A pessoa precisa ter uma segunda etapa ligada, e só uma (tem %).', n using errcode = 'PT409';
   end if;
-  select id, created_at into f, em from auth.mfa_factors where user_id = p_pessoa and status::text = 'verified';
-  insert into fatores_da_equipe (pessoa_id, fator_id, autorizado_por) values (p_pessoa, f, p_por)
-    on conflict (pessoa_id) do update set fator_id = excluded.fator_id, autorizado_por = excluded.autorizado_por, em = now();
-  return em;
+  return (select jsonb_build_object('fator_id', id, 'segunda_etapa_ligada_em', created_at) from auth.mfa_factors where user_id = p_pessoa and status::text = 'verified');
 end $$;
 
--- Só um dono, na sessão dele. Devolve quando a pessoa ligou a segunda etapa: o dono confere com ela, por outro meio, que
--- foi ela. Quem tivesse só a senha dela poderia ter ligado o próprio aparelho antes.
-create function public.mudar_papel(p_pessoa uuid, p_papel text) returns jsonb
+create function public.autorizar_fator(p_pessoa uuid, p_por uuid) returns timestamptz
+language plpgsql security definer set search_path = public as $$
+declare
+  a jsonb := aparelho_da_pessoa(p_pessoa);
+begin
+  insert into fatores_da_equipe (pessoa_id, fator_id, autorizado_por) values (p_pessoa, (a ->> 'fator_id')::uuid, p_por)
+    on conflict (pessoa_id) do update set fator_id = excluded.fator_id, autorizado_por = excluded.autorizado_por, em = now();
+  return (a ->> 'segunda_etapa_ligada_em')::timestamptz;
+end $$;
+
+-- ANTES de dar o papel, o dono vê quando a pessoa ligou a segunda etapa, e confere com ela, por outro meio, que foi ela.
+-- Quem tivesse só a senha dela poderia ter ligado o próprio aparelho antes.
+create function public.conferir_aparelho(p_pessoa uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not eh_dono() then raise exception 'Só um dono dá ou tira papel no Hub.' using errcode = 'PT403'; end if;
+  return aparelho_da_pessoa(p_pessoa) || (select jsonb_build_object('papel', papel_hub) from pessoas where id = p_pessoa);
+end $$;
+
+-- Só um dono, na sessão dele. p_fator: o aparelho que conferir_aparelho mostrou. Sem ele, ou se a pessoa ligou outro no
+-- meio, ninguém é promovido.
+create function public.mudar_papel(p_pessoa uuid, p_papel text, p_fator uuid default null) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
   em timestamptz;
+  a  jsonb;
 begin
   if not eh_dono() then raise exception 'Só um dono dá ou tira papel no Hub.' using errcode = 'PT403'; end if;
   if p_pessoa = auth.uid() then raise exception 'Outro dono muda o seu papel.' using errcode = 'PT409'; end if;
@@ -340,7 +386,13 @@ begin
   perform 1 from pessoas where id = p_pessoa for update;
   if not found then raise exception 'Pessoa não encontrada.' using errcode = 'PT404'; end if;
   if p_papel = 'nenhum' then delete from fatores_da_equipe where pessoa_id = p_pessoa;
-  else em := autorizar_fator(p_pessoa, auth.uid()); end if;
+  else
+    a := aparelho_da_pessoa(p_pessoa);
+    if p_fator is distinct from (a ->> 'fator_id')::uuid then
+      raise exception 'Nada mudou: confira antes com a pessoa quando ela ligou a segunda etapa.' using errcode = 'PT409';
+    end if;
+    em := autorizar_fator(p_pessoa, auth.uid());
+  end if;
   perform por_papel(p_pessoa, p_papel);
   insert into auditoria (quem, o_que, alvo) values (auth.uid(), 'papel', jsonb_build_object('pessoa', p_pessoa, 'papel', p_papel));
   return jsonb_build_object('papel', p_papel, 'segunda_etapa_ligada_em', em);
@@ -396,20 +448,46 @@ begin
   return 'exigida';
 end $$;
 
+-- 2b. A auditoria, para gente ler ---------------------------------------------------------------------------------
+
+-- Quem escreve não apaga nem corrige: nem a chave do servidor.
+revoke update, delete, truncate on public.auditoria from service_role;
+
+-- Para o time, na sessão dele: quem fez o quê, com quem. Os nicks são os de agora; de quem saiu do Hub fica o número.
+create function public.ler_auditoria(p_limite int default 200) returns table (em timestamptz, quem text, o_que text, com_quem text, alvo jsonb)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not eh_equipe() then raise exception 'Só o time.' using errcode = 'PT403'; end if;
+  return query select a.em, coalesce(q.nick, a.quem::text, 'painel do banco'), a.o_que, coalesce(p.nick, a.alvo ->> 'nick', a.alvo ->> 'pessoa'), a.alvo
+    from auditoria a left join pessoas q on q.id = a.quem left join pessoas p on p.id::text = a.alvo ->> 'pessoa'
+    order by a.id desc limit least(greatest(coalesce(p_limite, 200), 1), 1000);
+end $$;
+
+-- Para a PRÓPRIA pessoa: o que aconteceu com a senha dela nos últimos 30 dias. É como ela descobre que alguém da equipe
+-- pôs uma provisória que ela não pediu. Ninguém dispensa o aviso: quem entrasse no lugar dela o faria sumir.
+create function public.historico_da_minha_senha() returns table (em timestamptz, o_que text)
+language sql stable security definer set search_path = public as $$
+  select a.em, case when a.o_que = 'senha_trocada' then 'trocada' when (a.alvo ->> 'provisoria')::boolean then 'provisoria' else 'exigida' end
+    from auditoria a
+    where sem_cliente() and a.o_que in ('senha_trocada', 'troca_exigida') and a.alvo ->> 'pessoa' = auth.uid()::text and a.em > now() - interval '30 days'
+    order by a.id desc limit 20;
+$$;
+
 -- 3. Quem executa o quê ----------------------------------------------------------------------------------------
 
 revoke execute on function public.marca_da_senha(text), public.guardar_senha(), public.enfileirar_senha(uuid, text),
-  public.gravar_senha(uuid, text, boolean, text), public.senha_para_conferir(uuid), public.trocar_senha(uuid, text, text, uuid),
-  public.senha_para_o_sistema(uuid, text), public.anotar_senha(uuid, text, bigint, text), public.dizer_senha(text, text, uuid, bigint),
+  public.gravar_senha(uuid, text, boolean, text), public.segunda_etapa_em_dia(uuid, uuid), public.senha_para_conferir(uuid, uuid), public.trocar_senha(uuid, text, text, uuid),
+  public.senha_para_o_sistema(uuid, text), public.anotar_senha(uuid, text, bigint, text), public.baixar_senha_sem_envio(bigint), public.dizer_senha(text, text, uuid, bigint),
   public.ligacao_mudou_a_senha(), public.senhas_diferentes(), public.papel_em_vigor(), public.eh_dono(), public.guardar_papel(),
-  public.por_papel(uuid, text), public.autorizar_fator(uuid, uuid), public.mudar_papel(uuid, text), public.tirar_segunda_etapa(uuid),
-  public.nomear_dono_pelo_painel(uuid), public.exigir_troca_de_senha(uuid, text)
+  public.por_papel(uuid, text), public.aparelho_da_pessoa(uuid), public.autorizar_fator(uuid, uuid), public.conferir_aparelho(uuid),
+  public.mudar_papel(uuid, text, uuid), public.tirar_segunda_etapa(uuid), public.nomear_dono_pelo_painel(uuid), public.exigir_troca_de_senha(uuid, text),
+  public.ler_auditoria(int), public.historico_da_minha_senha()
   from public, anon, authenticated, service_role;
 
 -- Com o token da própria pessoa: cada uma confere, por dentro, a segunda etapa e o papel.
-grant execute on function public.papel_em_vigor(), public.eh_dono(), public.mudar_papel(uuid, text), public.tirar_segunda_etapa(uuid),
-  public.exigir_troca_de_senha(uuid, text) to authenticated;
-grant execute on function public.senha_para_conferir(uuid), public.trocar_senha(uuid, text, text, uuid), public.senha_para_o_sistema(uuid, text),
-  public.anotar_senha(uuid, text, bigint, text), public.senhas_diferentes() to service_role;
+grant execute on function public.papel_em_vigor(), public.eh_dono(), public.conferir_aparelho(uuid), public.mudar_papel(uuid, text, uuid),
+  public.tirar_segunda_etapa(uuid), public.exigir_troca_de_senha(uuid, text), public.ler_auditoria(int), public.historico_da_minha_senha() to authenticated;
+grant execute on function public.senha_para_conferir(uuid, uuid), public.trocar_senha(uuid, text, text, uuid), public.senha_para_o_sistema(uuid, text),
+  public.anotar_senha(uuid, text, bigint, text), public.baixar_senha_sem_envio(bigint), public.senhas_diferentes() to service_role;
 -- A porta dos sistemas não exige sessão; exige a chave do sistema.
 grant execute on function public.dizer_senha(text, text, uuid, bigint) to anon, authenticated, service_role;

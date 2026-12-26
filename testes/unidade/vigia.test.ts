@@ -10,6 +10,8 @@ import { RAIZ } from "../../src/config.ts";
 import { Auth, Dados, buscarUsuario, contarUsuarios } from "../../src/lib/supabase.ts";
 import { destinoDoAmbiente, mandar, montar, semSegredo, type Item } from "../../src/vigia/aviso.ts";
 import { vigiadosDoAmbiente } from "../../src/vigia/fora.ts";
+import { criarVigiaDoHub } from "../../src/vigia/hub.ts";
+import { causaDaRecusa, criarVigiaDoSistema } from "../../src/vigia/sistema.ts";
 import { atender, atenderPedido, chaveDeServico, confere } from "../../src/vigia/pedido.ts";
 
 const ler = (...p: string[]) => readFileSync(join(RAIZ, ...p), "utf8").replace(/\r\n/g, "\n");
@@ -118,6 +120,24 @@ describe("a porta e a configuração", () => {
     const v = { nome: "do Hub", api: "https://h.invalid", anon: "p", chave: "c" };
     expect(vigiadosDoAmbiente(de({ VIGIADOS: JSON.stringify([v]) }))).toEqual([v]);
     for (const ruim of ["", "[]", "{}", JSON.stringify([{ ...v, chave: "" }]), JSON.stringify([v, v])]) expect(() => vigiadosDoAmbiente(de({ VIGIADOS: ruim })), ruim).toThrow("VIGIADOS");
+  });
+  it("endereço sem https não é aceito: nem o de um sistema, nem o do Hub, nem o de quem o vigia de fora olha", () => {
+    const hub = (a: string) => () => criarVigiaDoHub({ api: "https://h.invalid", servico: "s", hubParaSistema: { a: "x" }, webDoSistema: { a } });
+    expect(hub("https://a.invalid")).not.toThrow();
+    expect(hub("http://127.0.0.1:3101")).not.toThrow();
+    expect(hub("http://a.invalid")).toThrow("o endereço do sistema A precisa começar por https://");
+    const sis = (hubApi: string, api = "https://p.invalid") => () => criarVigiaDoSistema({ sistema: "a", api, servico: "s", hubApi, hubAnon: "p", chaveSistema: "c" });
+    expect(sis("https://h.invalid")).not.toThrow();
+    expect(sis("http://h.invalid")).toThrow("o endereço do Hub");
+    expect(sis("https://h.invalid", "http://p.invalid")).toThrow("o endereço deste sistema");
+    expect(() => vigiadosDoAmbiente(de({ VIGIADOS: JSON.stringify([{ nome: "do Hub", api: "http://h.invalid", anon: "p", chave: "segredo-x" }]) }))).toThrow(/^VIGIADOS: o endereço do Hub precisa começar por https:\/\/$/);
+  });
+  it("o que é recusa e o que é falta de resposta", () => {
+    for (const s of [0, 408, 425, 429, 500, 502, 503, 540]) expect(causaDaRecusa(s, {}), String(s)).toBeNull();
+    for (const s of [400, 401, 403, 404, 410]) expect(causaDaRecusa(s, null), String(s)).toBeTruthy();
+    expect(causaDaRecusa(403, { message: "chave do sistema invalida" })).toContain("chave deste sistema");
+    expect(causaDaRecusa(403, { message: "sistema desativado no Hub" })).toContain("desativado");
+    expect(causaDaRecusa(200, "<html>")).toBeNull(); // uma página no lugar da resposta: conta como fora
   });
   it("na Vercel, sem CRON_SECRET no ambiente ou sem o cabeçalho certo, não roda", async () => {
     vi.stubEnv("CRON_SECRET", "");

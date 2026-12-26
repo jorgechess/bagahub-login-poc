@@ -14,7 +14,7 @@ import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
 import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { modoMedido, type Modo } from "./modo.ts";
-import { Mundo, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
+import { Mundo, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador } from "./navegador.ts";
 
 export interface Parcial {
@@ -1675,6 +1675,198 @@ export const GRUPOS: Grupo[] = [
     },
   },
 
+  // ---------------------------------------------------------------- a senha e a segunda etapa, no que só o Auth prova
+  {
+    // Só no modo padrão, no Sistema A. Os casos usam o que o Auth de verdade grava e responde: o nível da sessão, o
+    // aparelho, a API de administrador que o tira, o formato do embaralhado, e o limite de tentativas dele.
+    nome: "3 · a senha e a segunda etapa, segunda leva",
+    precisaProvedor: true,
+    previstos: [
+      c("3.senha.provisoria", 3, false, "O time põe uma provisória: ela só abre a troca, a pessoa é avisada na tela, e a nova chega ao sistema"),
+      c("3.senha.restaurada", 3, false, "O sistema volta de uma cópia com a senha de antes: ele percebe, e a do Hub volta sozinha"),
+      c("3.senha.criada", 3, false, "A senha escolhida no Hub chega à conta que o Hub mandou criar, e passa a abrir a reserva"),
+      c("3.senha.igual", 3, false, "A senha nova não pode ser a que a pessoa já usa no login de sempre do sistema"),
+      c("3.equipe.senha", 3, false, "Quem é do time só troca a própria senha com o código do celular; e só ganha papel depois de o dono ver o aparelho"),
+      c("3.equipe.celular", 3, false, "Perda do celular: o aparelho sai da conta pela API do Auth, a pessoa sai do time, e o novo só vale autorizado"),
+      c("3.equipe.sistema", 3, false, "No sistema, o time só age com o código do celular; só com a senha, não age nem liga outro aparelho"),
+      c("3.equipe.limite", 3, false, "Chutar o código do celular direto na API do Auth esbarra no limite de tentativas dele"),
+    ],
+    async rodar(m, reg) {
+      const s = "a" as const;
+      const auth = m.sis.a.auth;
+      const hubWeb = urlWeb("hub");
+      const paginaDaSenha = (nav: Navegador, p: PessoaTeste, nova: string) => nav.ir(`${hubWeb}/trocar-senha`, { metodo: "POST", formulario: { atual: p.senha, senha: nova, repetir: nova, next: "/" } });
+      const iguaisEm = (p: PessoaTeste, limiteS: number) => m.esperar(() => m.mesmaSenhaNosDois(p, s), limiteS, 2);
+
+      const z = await m.semearPessoa("zelia_teste", { a: "existente" });
+      {
+        const deAntes = z.senha;
+        const provisoria = segredoAleatorio(18);
+        const pos = await m.time("/equipe/senha", { pessoa_id: z.hubId, senha: provisoria });
+        const login = { antiga: (await m.hub.auth.senha(z.email, deAntes)).status, provisoria: (await m.hub.auth.senha(z.email, provisoria)).status };
+        z.senha = provisoria;
+        const direto = await m.codigoDiretoPelaApi(await acessoDoHub(m, z), s); // sem a página, quem segura é o gancho
+        const token = direto.codigo ? await m.trocarNoHub(s, direto.codigo, direto.verificador) : null;
+        const gancho = token ? recusaDoGancho(token.status, token.texto, MSG_H4_TROCAR_SENHA) : "erro";
+        const nav = new Navegador();
+        const tela = await m.entrarNoHub(nav, z.nick, provisoria);
+        const avisada = tela.texto.includes("alguém da equipe pôs uma senha provisória");
+        const trocou = await m.trocarSenhaNoHub(nav, z, segredoAleatorio(18));
+        const chegouEmS = trocou ? await iguaisEm(z, 60) : null;
+        const entrou = m.entrouNoSistema(await m.entrarPeloHub(nav, z, s), s);
+        const evidencia = { pos: pos.status, login, tokenComAProvisoria: gancho, avisadaNaTela: avisada, trocou, chegouEmS, entrou };
+        if (pos.status !== 200 || !trocou) reg("3.senha.provisoria", { estado: "erro", evidencia, motivo: "o preparo falhou: a provisória não foi posta, ou a pessoa não conseguiu trocá-la" });
+        else reg("3.senha.provisoria", veredito(login.antiga === 400 && login.provisoria === 200 && gancho === "recusou" && avisada && chegouEmS !== null && entrou, evidencia, "a de antes ainda entrou, a provisória abriu um sistema, a pessoa não foi avisada, ou a nova não chegou"));
+      }
+
+      {
+        const conta = Mundo.uuid(z.conta.a!.id);
+        const { nav } = await m.sessaoNoSistema(z, s);
+        // A cópia fica no próprio banco: o embaralhado não passa pela prova.
+        m.sql(s, `create table public.prova_copia as select u.encrypted_password as h, x.versao as v from auth.users u join public.hub_senha x on x.user_id = u.id where u.id = ${conta}; revoke all on public.prova_copia from anon, authenticated, service_role`);
+        const navHub = new Navegador();
+        await m.entrarNoHub(navHub, z.nick, z.senha);
+        const trocou = await m.trocarSenhaNoHub(navHub, z, segredoAleatorio(18));
+        const antesDaCopia = await iguaisEm(z, 60);
+        m.sql(s, `begin; select set_config('hub.trocando_senha', '1', true); update auth.users set encrypted_password = (select h from public.prova_copia) where id = ${conta}; commit`);
+        m.sql(s, `update public.hub_senha set versao = (select v from public.prova_copia), esperada = (select v from public.prova_copia) where user_id = ${conta}; drop table public.prova_copia; update public.hub_estado set conferido_em = now() - interval '61 seconds' where user_id = ${conta}`);
+        const voltouAtras = !m.mesmaSenhaNosDois(z, s);
+        // O Hub não repete um envio feito há menos de 1 minuto: o teste envelhece o último.
+        m.sql("hub", `update public.fila_avisos set entregue_em = entregue_em - interval '2 minutes' where pessoa_id = ${Mundo.uuid(z.hubId)} and tipo = 'senha'`);
+        await nav.ir(`${urlWeb(s)}/api/dados`); // uma página qualquer consulta o Hub
+        const alcancouEmS = await iguaisEm(z, 90);
+        const evidencia = { trocou, iguaisAntesEmS: antesDaCopia, aCopiaDeixouDiferentes: voltouAtras, alcancouEmS };
+        if (!trocou || antesDaCopia === null || !voltouAtras) reg("3.senha.restaurada", { estado: "erro", evidencia, motivo: "o preparo falhou: a cópia não deixou o sistema com a senha de antes" });
+        else reg("3.senha.restaurada", veredito(alcancouEmS !== null, evidencia, "o sistema restaurado continuou com a senha de antes"));
+      }
+
+      {
+        const y = await m.semearPessoa("yuri_teste", { a: "a_criar" });
+        const nasceu = await m.esperar(() => m.sql("hub", `select estado from public.contas_ligadas where pessoa_id = ${Mundo.uuid(y.hubId)}`)[0]?.[0] === "confirmada", 20);
+        const id = m.sql(s, `select id from auth.users where email = ${Mundo.lit(y.email)}`)[0]?.[0];
+        if (nasceu === null || !id) reg("3.senha.criada", { estado: "erro", evidencia: { nasceu }, motivo: "o preparo falhou: a conta não foi criada" });
+        else {
+          y.conta.a = { id, email: y.email, senha: "" };
+          const nav = new Navegador();
+          await m.entrarNoHub(nav, y.nick, y.senha);
+          const provisoria = y.senha;
+          const trocou = await m.trocarSenhaNoHub(nav, y, segredoAleatorio(18));
+          const chegouEmS = await iguaisEm(y, 60);
+          const entrou = m.entrouNoSistema(await m.entrarPeloHub(nav, y, s), s);
+          await m.local(s, "/local/reserva", { ligado: true, horas: 1 });
+          let reserva = { nova: 0, doCadastro: 0 };
+          try {
+            reserva = { nova: (await auth.senha(y.email, y.senha)).status, doCadastro: (await auth.senha(y.email, provisoria)).status };
+          } finally {
+            await m.local(s, "/local/reserva", { ligado: false });
+          }
+          const evidencia = { trocou, chegouEmS, entrou, reserva };
+          if (!trocou || !entrou) reg("3.senha.criada", { estado: "erro", evidencia, motivo: "o preparo falhou: a senha não foi trocada, ou a pessoa não entrou pelo Hub" });
+          else reg("3.senha.criada", veredito(chegouEmS !== null && reserva.nova === 200 && reserva.doCadastro === 400, evidencia, "a senha não chegou à conta criada, ou a reserva não abriu só com ela"));
+        }
+      }
+
+      {
+        const u = await m.semearPessoa("ursula_teste", { a: "existente" }, { naoVirou: true });
+        const nav = new Navegador();
+        await m.entrarNoHub(nav, u.nick, u.senha);
+        const recusa = await paginaDaSenha(nav, u, u.conta.a!.senha);
+        const outra = await m.trocarSenhaNoHub(nav, u, segredoAleatorio(18)); // controle
+        const evidencia = { status: recusa.status, motivo: motivoDaPagina(recusa.texto), controleOutraSenha: outra };
+        if (!outra) reg("3.senha.igual", { estado: "erro", evidencia, motivo: "o controle falhou: nem uma senha diferente passou" });
+        else reg("3.senha.igual", veredito(recusa.status === 400 && recusa.texto.includes("já usa no sistema A"), evidencia, "o Hub aceitou como nova a senha que a pessoa já usa no sistema"));
+      }
+
+      // Alguém entra no time, troca a senha, perde o celular e volta.
+      {
+        const q = await m.semearPessoa("quico_teste", {});
+        const nav = new Navegador();
+        await m.entrarNoHub(nav, q.nick, q.senha);
+        const primeiro = await m.ligarSegundaEtapa(nav);
+        const conferir = async () => JSON.parse((await m.equipe.ir(`${hubWeb}/equipe/papel?pessoa_id=${q.hubId}`)).texto) as { fator_id?: string; segunda_etapa_ligada_em?: string };
+        const semVer = (await m.time("/equipe/papel", { pessoa_id: q.hubId, papel: "equipe" })).status;
+        const visto = await conferir();
+        const deu = (await m.time("/equipe/papel", { pessoa_id: q.hubId, papel: "equipe", fator_id: visto.fator_id })).status;
+        const rota = async (n: Navegador) => (await n.ir(`${hubWeb}/equipe/senhas`)).status;
+        const agia = await rota(nav);
+
+        const soSenha = new Navegador();
+        await m.entrarNoHub(soSenha, q.nick, q.senha);
+        const semCodigo = await paginaDaSenha(soSenha, q, segredoAleatorio(18));
+        if (primeiro.chave) await m.confirmarSegundaEtapa(soSenha, primeiro.chave);
+        const comCodigo = await m.trocarSenhaNoHub(soSenha, q, segredoAleatorio(18));
+        const evSenha = { papelSemVerOAparelho: semVer, aparelhoVisto: visto.segunda_etapa_ligada_em ?? null, papel: deu, agia, trocaSoComASenha: { status: semCodigo.status, motivo: motivoDaPagina(semCodigo.texto) }, trocaComOCodigo: comCodigo };
+        if (deu !== 200 || agia !== 200 || !comCodigo) reg("3.equipe.senha", { estado: "erro", evidencia: evSenha, motivo: "um controle falhou: a pessoa não entrou no time, ou nem com o código trocou a senha" });
+        else reg("3.equipe.senha", veredito(semVer === 409 && semCodigo.status === 403, evSenha, "o papel foi dado sem o dono ver o aparelho, ou a senha de alguém do time mudou só com a senha"));
+
+        const tirou = await m.time<{ tirada?: boolean }>("/equipe/duas-etapas/tirar", { pessoa_id: q.hubId });
+        const sobraram = Number(m.sql("hub", `select count(*) from auth.mfa_factors where user_id = ${Mundo.uuid(q.hubId)}`)[0]![0]);
+        const antigaSessao = await rota(soSenha);
+        const depois = new Navegador();
+        await m.entrarNoHub(depois, q.nick, q.senha);
+        const novo = await m.ligarSegundaEtapa(depois);
+        const semAutorizar = await rota(depois);
+        const devolveu = (await m.time("/equipe/papel", { pessoa_id: q.hubId, papel: "equipe", fator_id: (await conferir()).fator_id })).status;
+        const evCelular = { tirou: tirou.corpo.tirada ?? tirou.status, aparelhosQueSobraram: sobraram, sessaoDeAntes: antigaSessao, ligouONovo: novo.chave !== null && novo.status === 200, novoSemAutorizar: semAutorizar, devolveu, depoisDeDevolver: await rota(depois) };
+        if (deu !== 200 || !evCelular.ligouONovo) reg("3.equipe.celular", { estado: "erro", evidencia: evCelular, motivo: "o preparo falhou: a pessoa não estava no time, ou não conseguiu ligar o aparelho novo" });
+        else reg("3.equipe.celular", veredito(tirou.corpo.tirada === true && sobraram === 0 && antigaSessao === 403 && semAutorizar === 403 && devolveu === 200 && evCelular.depoisDeDevolver === 200, evCelular, "o aparelho perdido não saiu da conta, ou alguém agiu como time sem um dono autorizar o novo"));
+      }
+
+      {
+        const nav = new Navegador();
+        await m.entrarComoTimeDoSistema(nav, s);
+        const rota = async () => (await nav.ir(`${urlWeb(s)}/local/time`)).status;
+        const soSenha = await rota();
+        const outro = await m.ligarSegundaEtapa(nav, s);
+        await m.confirmarSegundaEtapa(nav, m.doTimeDoSistema[s].chave, s);
+        const comCodigo = await rota();
+        const evidencia = { soComASenha: soSenha, outroAparelhoSoComASenha: outro.chave === null ? outro.status : "o sistema deu a chave", comOCodigo: comCodigo };
+        if (comCodigo !== 200) reg("3.equipe.sistema", { estado: "erro", evidencia, motivo: "o controle falhou: com o código, a mesma pessoa também não agiu" });
+        else reg("3.equipe.sistema", veredito(soSenha === 401 && outro.chave === null, evidencia, "o time do sistema agiu só com a senha, ou ligou outro aparelho sem o primeiro"));
+      }
+
+      // Por último: o limite é por endereço de rede, e os outros casos saem do mesmo.
+      {
+        const x = await cadastrar(m, "xico_teste");
+        const fatorDe = async () => {
+          const l = await m.hub.auth.senha(x.email, x.senha);
+          if (!l.ok) throw new Error(`a pessoa do caso não entrou (${l.status})`);
+          return l.corpo.access_token;
+        };
+        const primeira = await fatorDe();
+        const f = await m.hub.auth.ligarFator(primeira, "prova");
+        const [id, chave] = [f.corpo.id ?? "", f.corpo.totp?.secret ?? ""];
+        const certo = async (acesso: string) => {
+          const d = await m.hub.auth.desafiarFator(acesso, id);
+          return d.ok ? (await m.hub.auth.conferirFator(acesso, id, d.corpo.id!, codigoTotp(chave))).status : d.status;
+        };
+        const ligou = f.ok ? await certo(primeira) : f.status;
+        // Quem só tem a senha: um desafio, e quarenta chutes nele. Nenhum é o código de agora, nem os vizinhos.
+        const acesso = await fatorDe();
+        const d = await m.hub.auth.desafiarFator(acesso, id);
+        const vizinhos = new Set([-2, -1, 0, 1, 2, 3, 4].map((n) => codigoTotp(chave, Date.now() + n * 30_000)));
+        const chutes: Record<string, number> = {};
+        let primeiroLimite: number | null = null;
+        for (let i = 0, n = 0; d.ok && i < 40; n++) {
+          const chute = String(n).padStart(6, "0");
+          if (vizinhos.has(chute)) continue;
+          const r = await m.hub.auth.conferirFator(acesso, id, d.corpo.id!, chute);
+          chutes[r.status] = (chutes[r.status] ?? 0) + 1;
+          if (r.status === 429 && primeiroLimite === null) primeiroLimite = i + 1;
+          i++;
+        }
+        if (primeiroLimite !== null) await dormir(65);
+        const depois = await certo(acesso); // controle: passado o minuto, o código certo entra
+        const evidencia = { ligou, respostas: chutes, limiteNoChute: primeiroLimite, codigoCertoDepois: depois };
+        const estranhas = Object.keys(chutes).filter((k) => !["422", "429"].includes(k));
+        if (ligou !== 200 || !d.ok || depois !== 200 || estranhas.some((k) => k !== "200")) reg("3.equipe.limite", { estado: "erro", evidencia, motivo: "um controle falhou, ou o Auth respondeu algo que não é recusa do código nem limite" });
+        else if (estranhas.length > 0) reg("3.equipe.limite", { estado: "falhou", evidencia, motivo: "um código errado foi aceito" });
+        else if (primeiroLimite !== null) reg("3.equipe.limite", { estado: "passou", evidencia });
+        else reg("3.equipe.limite", { estado: "parcial", evidencia, motivo: "nenhum código errado entrou, mas o Auth local não limitou 40 tentativas seguidas; o limite do hospedado (15 por minuto, por endereço) precisa ser medido lá" });
+      }
+    },
+  },
+
   // -------------------------------------------------------------------------------------------- teste 5
   {
     nome: "5 · tirar e devolver o acesso",
@@ -2024,14 +2216,16 @@ export const GRUPOS: Grupo[] = [
       c("6.vigia.hub", 6, false, "O vigia do Hub para: os sistemas avisam; o aviso perdido espera por ele, e a consulta cobre a retirada"),
       c("6.vigia.protecao", 6, false, "A proteção do banco de um sistema cai: o time é avisado em até 3 minutos"),
       c("6.vigia.senha", 6, false, "Senha nova que não chega a um sistema: o time é avisado, sem nada da senha na mensagem"),
+      c("6.vigia.recusa", 6, false, "O Hub está no ar e recusa o sistema: a reserva não liga sozinha, e o time ouve a causa certa"),
       c("6.vigia.fora", 6, false, "Os três de dentro param juntos: o de fora avisa, uma vez, e manda um recado por dia"),
     ],
     async rodar(m, reg) {
+      await m.renovarSessoesDoTime();
       const papeis = ["hub", "a", "b"] as const;
       const s = "a" as const;
       const disseram = async (frase: RegExp, desde: number) => (await m.avisosDoTime()).filter((x) => Date.parse(x.em) >= desde && frase.test(x.texto)).length;
       const ouvir = (frase: RegExp, desde: number, limiteS: number) => m.esperar(async () => (await disseram(frase, desde)) > 0, limiteS, 5);
-      const p = await m.semearPessoa("wanda_teste", { a: "existente" });
+      const p = await m.semearPessoa("wilma_teste", { a: "existente" });
       const sessao = await m.sessaoNoSistema(p, s);
       const navHub = new Navegador();
       await m.entrarNoHub(navHub, p.nick, p.senha);
@@ -2133,6 +2327,28 @@ export const GRUPOS: Grupo[] = [
           const evidencia = { trocou, adiantouORelogio: "5 minutos", avisouEmS, chegouQuandoOCaminhoVoltouEmS: chegouEmS, dadosNaMensagem: vazou };
           if (!trocou) reg("6.vigia.senha", { estado: "erro", evidencia, motivo: "o preparo falhou: a página do Hub não trocou a senha" });
           else reg("6.vigia.senha", veredito(avisouEmS !== null && chegouEmS !== null && vazou === 0, evidencia, "o time não foi avisado, a senha não chegou depois, ou a mensagem levou dado de alguém"));
+        }
+
+        {
+          const t0 = Date.now();
+          let avisouEmS: number | null = null;
+          let resposta: { status: number; corpo: string } | null = null;
+          let ligou = true;
+          m.sql("hub", "update public.sistemas set ativo = false where id = 'a'");
+          try {
+            // O que a API de dados de verdade responde: é dela que o vigia tira que isto é recusa, e não queda.
+            const r = await new Dados(urlApi("hub"), m.amb.chaves.hub.anon).rpc("sinal_do_vigia", { p_sistema: "a", p_chave: m.seg.chaveSistema.a, p_idade_s: 1 });
+            resposta = { status: r.status, corpo: JSON.stringify(r.corpo).slice(0, 200) };
+            avisouEmS = await ouvir(/PROBLEMA: O Hub está no ar, mas recusa o sistema A: este sistema está desativado/, t0, 90);
+            await dormir(Math.max(0, 135 - (Date.now() - t0) / 1000)); // 3 falhas em 90 segundos ligariam a reserva até aqui
+            ligou = m.reservaLigada(s);
+          } finally {
+            m.sql("hub", "update public.sistemas set ativo = true where id = 'a'");
+          }
+          const erradas = await disseram(/O Hub não responde ao sistema A/, t0);
+          const voltouEmS = await ouvir(/VOLTOU AO NORMAL[^\n]*recusa o sistema A/, t0, 330);
+          const evidencia = { respostaDoHub: resposta, avisouEmS, reservaLigou: ligou, avisosDeQueda: erradas, voltouEmS };
+          reg("6.vigia.recusa", veredito(avisouEmS !== null && !ligou && erradas === 0 && voltouEmS !== null, evidencia, "a recusa foi tratada como queda, ou o time não ouviu a causa certa"));
         }
 
         {
