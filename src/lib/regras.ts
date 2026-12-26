@@ -25,7 +25,8 @@ export const escaparIlike = (valor: string) => valor.replace(/[%_\\]/g, "\\$&");
 
 /**
  * Destino depois do login: só caminho interno. Qualquer coisa com esquema, "//", barra invertida
- * ou caractere de controle volta para "/".
+ * ou caractere de controle volta para "/". O resultado é conferido depois de montado: "/.//fora" e "/%2e//fora" só viram
+ * "//fora", que o navegador lê como outro site, quando os pontos são resolvidos.
  */
 export function destinoSeguro(next: string | null | undefined): string {
   if (!next) return "/";
@@ -35,7 +36,8 @@ export function destinoSeguro(next: string | null | undefined): string {
   try {
     const u = new URL(next, "http://interno.invalid");
     if (u.origin !== "http://interno.invalid") return "/";
-    return u.pathname + u.search;
+    const destino = u.pathname + u.search;
+    return destino.startsWith("//") ? "/" : destino;
   } catch {
     return "/";
   }

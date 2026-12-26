@@ -459,7 +459,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
           expect(v.texto).not.toMatch(/suspensa|0800|inventado|native code/);
         }
         const v = await new Navegador().ir(`${base}/auth/retorno?${new URLSearchParams({ error: "access_denied", error_code: "signup_disabled", error_description: GOLPE })}`);
-        expect(lido(v)).toContain("Essa conta de fora não está ligada a nenhuma conta daqui. [signup_disabled]");
+        expect(lido(v)).toContain("Essa conta do Google ou do Discord não está ligada a nenhuma conta daqui. [signup_disabled]");
         expect(v.texto).not.toContain("0800");
       }
       expect(registros.filter((r) => r.includes("0800")).length).toBeGreaterThanOrEqual(8);
@@ -498,6 +498,12 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
         expect(f, k).toContain(config[k]);
         expect(f, k).not.toContain("0800");
       }
+      // Toda recusa que o gancho do sistema escreve é reconhecida: nenhuma sai como "Comece de novo".
+      const sql = ["20261224000001_sistema.sql", "20261225000001_convivencia.sql"].map((a) => readFileSync(join(RAIZ, "sistema-a", "supabase", "migrations", a), "utf8")).join("\n");
+      const doGancho = [...sql.matchAll(/(?:nega\('|'message', ')([^']+)'/g)].map((x) => x[1]!).filter((x) => !/^(Entre pelo Hub|Cadastro só|Sessão sem identificação)/.test(x));
+      expect(doGancho.length).toBeGreaterThanOrEqual(12);
+      for (const msg of doGancho) expect(recusaNaResposta({ code: 403, msg }), msg).not.toMatch(/Comece de novo/);
+      expect(recusaNaResposta({ error_code: "unexpected_failure" })).toMatch(/Se continuar, fale com o time\. \[unexpected_failure\]$/);
       for (const nada of [null, "texto", [], { msg: 7 }, { error_code: {} }]) expect(recusaNaResposta(nada)).toBe("Não deu para entrar agora. Comece de novo.");
     });
     it("o registro não ganha linha falsa, nem token", () => {

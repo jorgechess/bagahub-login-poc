@@ -39,6 +39,22 @@ describe("destino depois do login: só caminho interno", () => {
       expect(destinoSeguro(ruim), String(ruim)).toBe("/");
     }
   });
+  it("nenhuma forma de escrever leva o navegador para outro site: pontos, codificado, barra invertida, controle", () => {
+    const pedacos = ["/", "//", ".", "..", "%2e", "%2E%2e", "%2f", "\\", "%5c", "\t", "%09", "\n", "\u007f", "\u2028", "@", "x"];
+    let vistos = 0;
+    for (const a of pedacos) for (const b of pedacos) for (const c of pedacos) for (const d of pedacos) {
+      const escrito = `/${a}${b}${c}${d}/fora.test`;
+      const destino = destinoSeguro(escrito);
+      // O que o navegador faz com o Location: resolve contra a página em que está.
+      if (new URL(destino, "https://hub.test/login").origin !== "https://hub.test") throw new Error(`${JSON.stringify(escrito)} leva a ${destino}`);
+      // E passar de novo pela conferência não muda nada: o destino guardado é o mesmo que será usado.
+      if (destinoSeguro(destino) !== destino) throw new Error(`${JSON.stringify(escrito)} muda na segunda conferência`);
+      vistos++;
+    }
+    expect(vistos).toBe(pedacos.length ** 4);
+    for (const ruim of ["/.//fora.test", "/%2e//fora.test", "/x/..//fora.test", "/././/fora.test?a=1"]) expect(destinoSeguro(ruim), ruim).toBe("/");
+    expect(destinoSeguro("/conta?volta=//x")).toBe("/conta?volta=//x"); // na consulta não é endereço
+  });
 });
 
 describe("PKCE e chave do sistema", () => {
