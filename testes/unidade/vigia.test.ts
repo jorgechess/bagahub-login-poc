@@ -3,7 +3,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GET } from "../../api/vigia-de-fora.ts";
+import { configuracao } from "../../src/vercel/montar.ts";
+import { GET } from "../../src/vercel/vigia-de-fora.ts";
 import { configurar as configurarHub } from "../../hub/supabase/functions/vigia/index.ts";
 import { configurar as configurarSistema } from "../../sistema-a/supabase/functions/vigia/index.ts";
 import { RAIZ } from "../../src/config.ts";
@@ -176,13 +177,15 @@ describe("a forma do que vai para o ar", () => {
       expect(lista.some((c) => c.startsWith("src/vigia/"))).toBe(true);
       for (const c of lista) expect(c).not.toMatch(/src\/(web|prova|config)/);
     }
-    carregados(join(RAIZ, "api", "vigia-de-fora.ts"));
+    carregados(join(RAIZ, "src", "vercel", "vigia-de-fora.ts"));
     expect(ler("sistema-a", "supabase", "functions", "vigia", "index.ts")).toBe(ler("sistema-b", "supabase", "functions", "vigia", "index.ts"));
   });
   it("a Vercel chama a rota que existe, uma vez por minuto", () => {
-    const { crons } = JSON.parse(ler("vercel.json")) as { crons: { path: string; schedule: string }[] };
+    const { crons, routes } = configuracao(true);
     expect(crons).toEqual([{ path: "/api/vigia-de-fora", schedule: "* * * * *" }]);
-    expect(existsSync(join(RAIZ, `${crons[0]!.path}.ts`))).toBe(true);
+    expect(routes[0]).toMatchObject({ src: "^/api/vigia-de-fora$", dest: "/vigia-de-fora" });
+    // Sem vigiados não há agenda: no plano sem custo, uma de um minuto faria a publicação falhar.
+    expect(configuracao(false).crons).toBeUndefined();
   });
   it("a tarefa do Supabase: 30 segundos, segredos só do cofre, para se faltarem, e a desinstalação a tira", () => {
     const sql = ler("agendar", "vigia.sql");

@@ -13,6 +13,8 @@
     "tunel": "tsx src/prova/tunel.ts",
     "preparar": "tsx src/prova/preparar.ts",
     "web": "tsx src/web/servidor.ts",
+    "marca": "tsx src/vercel/marca.ts",
+    "montar-vercel": "tsx src/vercel/montar.ts",
     "falso": "tsx src/falso/servidor.ts",
     "agenda": "tsx src/prova/conferir-agenda.ts",
     "prova": "tsx src/prova/rodar.ts",

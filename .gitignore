@@ -1,6 +1,7 @@
 node_modules/
 .segredos/
 resultados/
+.vercel/
 # Documento interno de trabalho: não faz parte do repositório.
 docs/
 # Lista local de termos que não podem aparecer nos arquivos públicos (usada por "npm run busca").

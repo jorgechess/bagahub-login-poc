@@ -75,6 +75,14 @@ drop function if exists
   public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb), public.vigia_nova_chave(), public.hub_respondeu(uuid), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(),
   public.queda_acertou(uuid, uuid), public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir();
 
+-- As sessões das páginas. Quem estava dentro entra de novo.
+drop table if exists public.paginas_guardados, public.paginas_sessoes, public.paginas_vezes;
+drop function if exists
+  public.paginas_limpar(), public.sessao_ler(text), public.sessao_criar(text, text, int, text), public.sessao_gravar(text, text, int),
+  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.guardado_por(text, text, text, int, int),
+  public.guardado_ver(text, text), public.guardado_tirar(text, text), public.guardado_comecar(text, text), public.guardado_terminar(text, text, text),
+  public.paginas_de_vez_em_quando(text, int);
+
 -- Os ganchos ficam neutros.
 create or replace function public.gancho_token(event jsonb) returns jsonb
 language sql immutable as $$ select jsonb_build_object('claims', event -> 'claims') $$;

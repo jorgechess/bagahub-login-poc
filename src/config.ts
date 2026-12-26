@@ -74,6 +74,8 @@ export interface Segredos {
   hubParaSistema: Record<Sistema, string>;
   /** Com ele a tarefa agendada acorda o vigia. */
   vigia: string;
+  /** Com ela cada servidor de páginas cifra as sessões que guarda no banco. Uma por servidor. */
+  sessao: Record<Papel, string>;
   segredoGoogleFalso: string;
   senhaDono: string;
 }

@@ -1,5 +1,5 @@
 // Páginas e servidor do Hub: login, troca de senha, consentimento, ligar Google, equipe e entrega de avisos.
-import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
+import { Auth, Dados, buscarUsuario, type Tokens } from "../lib/supabase.ts";
 import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
 import { randomBytes } from "node:crypto";
 import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, embaralharCom, escaparIlike, nickValido, novoPkce, nivelDaSessao, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
@@ -7,6 +7,7 @@ import type { Destino } from "../vigia/aviso.ts";
 import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
+import { Guarda, armarioNoBanco } from "./guarda.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
 import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, copiar, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, paginaDeErro, placa, quandoFoi, recado, responder, secao, segredo, semEspacos, solto, type Html } from "./pagina.ts";
@@ -20,9 +21,15 @@ export interface ConfigHub {
   web: string;
   anon: string;
   servico: string;
-  /** Segredo que o Hub apresenta a cada sistema (checagem de colisão e avisos). */
-  hubParaSistema: Record<Sistema, string>;
-  webDoSistema: Record<Sistema, string>;
+  /** Segredo que o Hub apresenta a cada sistema (checagem de colisão e avisos). Só os sistemas que existem. */
+  hubParaSistema: Partial<Record<Sistema, string>>;
+  webDoSistema: Partial<Record<Sistema, string>>;
+  /** Para onde o Auth de cada sistema volta depois da entrada. Sem isto, os endereços fixos da prova local. */
+  voltaDoSistema?: Partial<Record<Sistema, string>>;
+  /** Com ela, a sessão mora no banco e vale em todas as cópias. Sem ela, na memória deste processo: só para teste. */
+  chaveDaSessao?: Buffer;
+  /** Roda na Vercel: sem relógios, e o trabalho de depois da resposta termina antes dela. */
+  semProcesso?: boolean;
   /** Para onde vão os avisos ao time. */
   aviso?: Destino;
   /** O segredo com que a tarefa agendada acorda o vigia por aqui (POST /vigia). Sem ele, a rota recusa tudo. */
@@ -41,6 +48,8 @@ export interface Pessoa {
 
 const SISTEMAS = ["a", "b"] as const satisfies readonly Sistema[];
 const ehSistema = (v: unknown): v is Sistema => (SISTEMAS as readonly unknown[]).includes(v);
+/** Quanto uma entrega de avisos pedida por uma página pode durar. O que não couber fica na fila, para o vigia. */
+const TEMPO_DA_ENTREGA_MS = 4_000;
 /** O que um ato da equipe responde: a rota JSON o devolve como está, e a página o põe em palavras. */
 export interface Saida {
   status: number;
@@ -97,10 +106,12 @@ const quando = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone
 
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   exigirMarca(cfg.modoTeste);
-  const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro() });
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
+  const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(), terminarAntes: cfg.semProcesso, guarda: cfg.chaveDaSessao && new Guarda(armarioNoBanco(banco), cfg.chaveDaSessao) });
+  /** Os sistemas ligados a este Hub, dos que ele conhece. */
+  const ligados = SISTEMAS.filter((s) => cfg.hubParaSistema[s] !== undefined);
   const caminhoCortado: Record<Sistema, boolean> = { a: false, b: false };
   /** A entrega de avisos e senhas mora em src/vigia/hub.ts: a tarefa agendada usa a mesma, sem este servidor. */
   const { entregarSenha, entregarAvisos, vigiar } = criarVigiaDoHub({ api: cfg.api, servico: cfg.servico, hubParaSistema: cfg.hubParaSistema, webDoSistema: cfg.webDoSistema, aviso: cfg.aviso, cortado: (s) => caminhoCortado[s] });
@@ -307,14 +318,27 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const s = doBanco(r, certo);
     json(c.res, s.status, s.corpo);
   };
-  /** Conta um erro de senha ou de código nesta sessão. Passou do limite, a sessão acaba, aqui e no Auth. */
-  async function errou(c: Ctx, next: string, mostrar: () => Promise<void> | void): Promise<void> {
-    c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
-    if (c.sessao.errosDeSenha < ERROS_ATE_SAIR) return mostrar();
+  /**
+   * Confere uma senha ou um código, contando a tentativa ANTES: muitos pedidos ao mesmo tempo, em cópias diferentes, não passam
+   * do limite. Passou, a sessão acaba, aqui e no Auth. Falso: não conferiu, e a pessoa já tem a resposta.
+   */
+  async function conferiu(c: Ctx, next: string, confere: () => Promise<boolean>, mostrarErro: () => Promise<void> | void): Promise<boolean> {
+    const vez = await c.tentar();
+    if (vez !== null && vez <= ERROS_ATE_SAIR && (await confere())) {
+      await c.acertou();
+      return true;
+    }
+    if (vez !== null && vez < ERROS_ATE_SAIR) {
+      await mostrarErro();
+      return false;
+    }
     if (c.sessao.tokens) await auth.sairDaqui(c.sessao.tokens.access_token);
     c.trocarSessao();
     await telaDeEntrar(c, 401, { next, erro: "Erros demais. Entre de novo." });
+    return false;
   }
+  /** Leva aos sistemas o que acabou de mudar, sem segurar a pessoa por isso. */
+  const avisarSistemas = (c: Ctx) => c.depois(() => entregarAvisos(Date.now() + TEMPO_DA_ENTREGA_MS));
 
   /** Nick -> e-mail interno da conta. Nick inválido, inexistente ou inativo vira endereço que não existe. */
   async function enderecoDoLogin(identificador: string): Promise<string> {
@@ -400,7 +424,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!g.ok || !g.corpo) return nao(null, "Não consegui conferir a sua senha. Nada mudou; tente de novo.", 503);
     // Quem é do time só muda a senha com o código do celular. Quem confere de novo, na hora de gravar, é o banco.
     if (g.corpo.falta_etapa) return semEtapa(c, next);
-    if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, next, () => nao("atual", "A senha atual não confere."));
+    const atual = g.corpo.atual;
+    if (precisaDaAtual(c, p) && !(await conferiu(c, next, () => senhaConfere(f.atual ?? "", atual), () => nao("atual", "A senha atual não confere.")))) return;
     const problema = problemaDaSenha(senha, p.nick);
     if (problema) return nao("nova", problema);
     if (f.repetir !== undefined && f.repetir !== senha) return nao("repetir", "As duas senhas novas não são iguais. Digite as duas de novo.");
@@ -408,7 +433,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     // Cinco comparações por dia que não dão igual. Daí em diante a troca segue sem comparar, e a resposta não conta nada a
     // quem estiver chutando a senha do sistema.
     const comparar = await banco.rpc<boolean>("pode_comparar_senha", { p_pessoa: p.id });
-    const igualEm = comparar.ok && comparar.corpo === true ? (await Promise.all(SISTEMAS.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null) : [];
+    const igualEm = comparar.ok && comparar.corpo === true ? (await Promise.all(ligados.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null) : [];
     if (igualEm.length > 0) await banco.rpc("pode_comparar_senha", { p_pessoa: p.id, p_devolve: true });
     if (igualEm.length > 0) {
       const sistemas = await cadastro().catch(() => []);
@@ -419,9 +444,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (r.ok && r.corpo === "falta_etapa") return semEtapa(c, next);
     if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return aviso(c, 409, "Senha não trocada", "Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
     if (!r.ok || r.corpo !== "trocada") return aviso(c, 500, "Não consegui trocar", "Tente entrar com a senha nova. Se não der, a de antes continua valendo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
-    c.sessao.errosDeSenha = 0;
+    await c.acertou(true);
     // Já vale no Hub. Tenta entregar a todos agora; quem não responder recebe pela fila.
-    const entregas = await Promise.all(SISTEMAS.map(async (s) => ({ s, e: await entregarSenha(s, p.id) })));
+    const entregas = await Promise.all(ligados.map(async (s) => ({ s, e: await entregarSenha(s, p.id) })));
     if (next !== "/") return redirecionar(c.res, next);
     const faltam = entregas.filter(({ e }) => !e.nada && !e.situacao).map(({ s }) => s);
     const sistemas = faltam.length > 0 ? await cadastro().catch(() => []) : [];
@@ -530,14 +555,20 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const acesso = c.sessao.tokens!.access_token;
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
     if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", etapaPara(next)));
-    const errado = (texto: string) => errou(c, etapaPara(next), () => telaDoCodigo(c, 400, next, `${texto} Com ${ERROS_ATE_SAIR} erros, você precisa entrar outra vez.`));
     const codigo = semEspacos(f.codigo);
-    if (!/^\d{6}$/.test(codigo)) return errado("O código tem 6 números.");
-    const d = await auth.desafiarFator(acesso, fator);
-    const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
-    if (!r?.ok || !r.corpo.access_token) return errado("O código não confere. Espere o próximo aparecer no aplicativo e digite de novo.");
+    const inteiro = /^\d{6}$/.test(codigo);
+    let tokens: Tokens | null = null;
+    const confere = async () => {
+      if (!inteiro) return false;
+      const d = await auth.desafiarFator(acesso, fator);
+      const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
+      if (r?.ok && r.corpo.access_token) tokens = r.corpo;
+      return tokens !== null;
+    };
+    const erro = inteiro ? "O código não confere. Espere o próximo aparecer no aplicativo e digite de novo." : "O código tem 6 números.";
+    if (!(await conferiu(c, etapaPara(next), confere, () => telaDoCodigo(c, 400, next, `${erro} Com ${ERROS_ATE_SAIR} erros, você precisa entrar outra vez.`)))) return;
     // O Auth sobe esta sessão de nível e encerra as outras. O número do cookie também troca.
-    c.trocarSessao({ tokens: r.corpo, provouSenha: c.sessao.provouSenha });
+    c.trocarSessao({ tokens: tokens!, provouSenha: c.sessao.provouSenha });
     redirecionar(c.res, etapaPara(next));
   });
 
@@ -556,7 +587,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const sistemas = await cadastro();
     let sistema: Sistema | undefined;
     if (d.corpo.client?.id) sistema = sistemas.find((s) => s.client_id === d.corpo.client!.id)?.id;
-    else if (d.corpo.redirect_url) sistema = (["a", "b"] as const).find((s) => d.corpo.redirect_url!.startsWith(retornoDoSistema(s)));
+    else if (d.corpo.redirect_url) sistema = ligados.find((s) => d.corpo.redirect_url!.startsWith(`${cfg.voltaDoSistema?.[s] ?? retornoDoSistema(s)}?`));
 
     const temAcesso =
       p.ativo &&
@@ -744,7 +775,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     }
     const r = await comoAPessoa(c).rpc<boolean>("ligar_conta", { p_pessoa: pessoaId, p_sistema: sistema, p_conta: aCriar ? null : f.conta_ref });
     if (!r.ok) return naoGravou(r, "ligação não gravada");
-    void entregarAvisos(); // a mudança na ligação gera aviso no banco (gatilho em contas_ligadas)
+    avisarSistemas(c); // a mudança na ligação gera aviso no banco (gatilho em contas_ligadas)
     return { status: 201, corpo: { ok: true } };
   };
   rotaDaEquipe("/equipe/ligacoes", ligarConta);
@@ -754,7 +785,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!idsDe(f)) return IDS_RUINS;
     const r = await comoAPessoa(c).rpc<boolean>("recusar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
     if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não recusada");
-    void entregarAvisos();
+    avisarSistemas(c);
     return { status: 200, corpo: { ok: true } };
   });
 
@@ -764,7 +795,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!idsDe(f)) return IDS_RUINS;
     const r = await comoAPessoa(c).rpc<boolean>("apagar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
     if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não apagada");
-    void entregarAvisos();
+    avisarSistemas(c);
     return { status: 200, corpo: { ok: true } };
   });
 
@@ -775,7 +806,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!PAPEIS_NO_SISTEMA.includes(papel as string) || !["undefined", "string"].includes(typeof (f.nivel ?? undefined))) return { status: 400, corpo: { erro: "papel ou nível inválido" } };
     const r = await comoAPessoa(c).rpc<boolean>("dar_acesso", { p_pessoa: f.pessoa_id, p_sistema: f.sistema, p_papel: papel, p_nivel: f.nivel ?? null, p_so_se_faltar: f.so_se_faltar === true });
     if (!r.ok) return naoGravou(r, "acesso não gravado");
-    void entregarAvisos();
+    avisarSistemas(c);
     return { status: 201, corpo: { ok: true } };
   };
   rotaDaEquipe("/equipe/acessos", darAcesso);
@@ -785,7 +816,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!idsDe(f)) return IDS_RUINS;
     const r = await comoAPessoa(c).rpc<number>("retirar_acesso", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
     if (!r.ok) return naoGravou(r, "acesso não retirado");
-    void entregarAvisos();
+    avisarSistemas(c);
     return { status: 200, corpo: { retirados: r.corpo } };
   };
   rotaDaEquipe("/equipe/acessos/retirar", retirarAcesso);
@@ -831,7 +862,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       if (problema) return { status: 400, corpo: { erro: problema } };
     }
     const r = await comoAPessoa(c).rpc<string>("exigir_troca_de_senha", { p_pessoa: f.pessoa_id, p_hash: f.senha === undefined ? null : await embaralhar(f.senha as string) });
-    if (r.ok) void entregarAvisos();
+    if (r.ok) avisarSistemas(c);
     return doBanco(r, { exigida: true });
   };
   rotaDaEquipe("/equipe/senha", exigirTroca);
@@ -917,7 +948,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, r.status, r.corpo);
   });
   let relogiosParados = false;
-  const relogios = [
+  const relogios = cfg.semProcesso ? [] : [
     setInterval(() => void (relogiosParados || entregarAvisos()), 2000),
     setInterval(() => void (relogiosParados || vigiar().catch((e: unknown) => console.error("[hub] o vigia não terminou a volta:", e instanceof Error ? e.message : e))), 30_000),
   ];
@@ -945,7 +976,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       const f = await c.json();
       if (!pessoaESistema(c, f)) return;
       const r = await banco.mudar("fila_avisos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}&tipo=eq.concessao`, { entregue_em: null, desistiu_em: null, proxima_em: new Date().toISOString() });
-      void entregarAvisos();
+      avisarSistemas(c);
       json(c.res, 200, { reabertos: r.corpo.length });
     });
   }

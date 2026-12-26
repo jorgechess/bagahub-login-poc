@@ -341,6 +341,8 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     const l = await banco.rpc<number | null>("vigia_limpeza", {}).catch(() => null);
     if (!l?.ok || l.corpo === -1) console.error(`[sistema ${cfg.sistema}] limpeza das sessões antigas não rodou (${l?.status ?? "sem resposta"})`);
 
+    await banco.rpc("paginas_limpar", {}).catch(() => null); // sessões vencidas das páginas, se essa migração existe aqui
+
     // 2. O Hub.
     const h = await falarComOHub();
     /** Há quantos segundos o Hub responde sem falhar. */

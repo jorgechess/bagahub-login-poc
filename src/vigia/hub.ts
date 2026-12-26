@@ -100,17 +100,20 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
   // Aviso é só um toque ("olhe esta pessoa"): o sistema lê o Hub na hora, então a ordem de entrega não importa, entregar
   // duas vezes não muda nada, e toda mudança nova no Hub gera um aviso novo. É isso que torna seguro desistir de um que
   // não dá certo, e que o vigia e o servidor das páginas entreguem ao mesmo tempo.
-  async function entregarDoSistema(s: Sistema, fim: number): Promise<void> {
+  /** Devolve se entregou algum: entregar pode fazer nascer outro (o sistema cria a conta, e a ligação muda aqui). */
+  async function entregarDoSistema(s: Sistema, fim: number): Promise<boolean> {
+    let entregou = false;
     const fila = await banco.ler<{ id: number; pessoa_id: string; tipo: string; tentativas: number }>(
       "fila_avisos",
       `select=id,pessoa_id,tipo,tentativas&sistema_id=eq.${s}&entregue_em=is.null&desistiu_em=is.null&proxima_em=lte.${encodeURIComponent(new Date().toISOString())}&order=proxima_em,id&limit=50`,
     );
-    if (!fila.ok) return;
+    if (!fila.ok) return false;
     for (const aviso of fila.corpo) {
-      if (Date.now() > fim) return; // o resto fica para a próxima volta
+      if (Date.now() > fim) return entregou; // o resto fica para a próxima volta
       if (aviso.tipo === "senha") {
         // Entregue, quem dá baixa é o banco (anotar_senha), e só se ela ainda for a que vale.
         const e = await entregarSenha(s, aviso.pessoa_id);
+        entregou ||= Boolean(e.situacao);
         if (e.situacao) continue;
         if (e.nada) {
           // Também aqui quem dá baixa é o banco, e só se ainda não houver o que mandar: a pessoa pode ter criado a senha
@@ -119,7 +122,7 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
           continue;
         }
         await anotar(aviso.id, depoisDaTentativa(e.status, e.status === 0 ? "o sistema não respondeu" : `o sistema respondeu ${e.status}`, aviso.tentativas + 1, new Date()));
-        if (e.status === 0) return;
+        if (e.status === 0) return entregou;
         continue;
       }
       let erro: string | null = null;
@@ -143,10 +146,13 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
       // Entregue, mas o sistema pediu a atenção do time: a frase fica no aviso, e a página a mostra.
       const mudanca = depoisDaTentativa(status, erro, aviso.tentativas + 1, new Date());
       await anotar(aviso.id, erro === null && atencao ? { ...mudanca, ultimo_erro: atencao.slice(0, 200) } : mudanca);
-      if (status === 0) return; // sem resposta: os outros avisos dele esperam a próxima volta
+      entregou ||= erro === null;
+      if (status === 0) return entregou; // sem resposta: os outros avisos dele esperam a próxima volta
     }
+    return entregou;
   }
 
+  // Só poupa trabalho dentro desta cópia do servidor. Entre cópias, duas entregas do mesmo aviso não fazem mal (acima).
   let entregando = false;
   /** Pediram outra entrega no meio desta: o aviso novo pode ter nascido depois de a fila ser lida. */
   let deNovo = false;
@@ -156,11 +162,13 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
       return;
     }
     entregando = true;
+    let extras = 3; // se a baixa falhar, o mesmo aviso não pode rodar para sempre
     try {
       do {
         deNovo = false;
         // O Hub pode estar parado durante o teste da reserva: a falha de um não derruba o outro nem a volta.
-        await Promise.allSettled(sistemas.map((s) => entregarDoSistema(s, fim)));
+        const voltas = await Promise.allSettled(sistemas.map((s) => entregarDoSistema(s, fim)));
+        deNovo ||= extras-- > 0 && voltas.some((v) => v.status === "fulfilled" && v.value);
       } while (deNovo && Date.now() <= fim);
     } finally {
       entregando = false;
@@ -182,6 +190,8 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
     const euParei = !minha.ok || minha.corpo === null || minha.corpo > SEM_SINAL_S;
 
     await entregarAvisos(Date.now() + duracaoMs);
+    // Sessões vencidas das páginas. Num Hub sem essa migração a função não existe, e não há o que limpar.
+    await banco.rpc("paginas_limpar", {}).catch(() => null);
 
     const m = new Medidas();
     const r = await banco.rpc<{ grupo: string; alvo: string | null; quantos: number }[]>("vigia_medir", {});

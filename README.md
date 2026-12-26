@@ -17,7 +17,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `src/web/pagina.ts`, `src/web/recursos/` | As peças das telas (cabeçalho, bloco creme, campo, botão, aviso), o estilo, as letras (Anton e Figtree, licença SIL OPEN FONT 1.1, ao lado) e uma marca de exemplo |
 | `src/vigia/` | O que anda sozinho: o vigia do Hub, o de cada sistema, o de fora, e o aviso ao time |
 | `hub/supabase/functions/`, `sistema-*/supabase/functions/` | O vigia como função do Supabase. **Ainda não publicada nem rodada** |
-| `api/`, `vercel.json` | O vigia de fora como rota agendada da Vercel. **Ainda não publicado nem rodado** |
+| `src/vercel/`, `vercel.json` | O que vai para a Vercel: as páginas do Hub ou de um sistema, com o mesmo código do servidor local, e o vigia de fora como rota agendada. `npm run montar-vercel` monta o pacote em `.vercel/output`. **Ainda não publicado nem rodado lá** |
 | `agendar/` | O SQL que agenda o vigia de dentro, e o passo a passo para ligar e desligar todos. Fora das migrações de propósito |
 | `src/falso/` | Provedor falso, no papel do Google e do Discord, e o canal de avisos de mentira |
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
@@ -50,8 +50,9 @@ As telas do jogador e da equipe são HTML do servidor e funcionam **sem JavaScri
 - **"Entrando".** Depois da senha, a ida ao sistema passa por uma página que segue sozinha. Redirecionar direto do formulário para outro endereço seria barrado pela política da página.
 - **As da equipe** (`src/web/equipe.ts`) são a lista, o cadastro, a página de cada um, liberar, retirar e a senha provisória. Cada página e cada envio perguntam de novo ao banco se aquela sessão manda na equipe. Os atos são os mesmos das rotas JSON `/equipe/...`.
 - **Só um dono mexe no acesso, nas ligações e na senha de quem é da equipe, e ninguém no próprio acesso.** Quem segura é o banco (migração `20261228000001_trava_da_equipe.sql`): os atos são funções dele, chamadas com o token de quem pede, e a chave do servidor não grava mais nessas tabelas. A mesma migração só deixa entrar o número da conta na forma padrão: escrito de outro jeito, ele passaria por outra conta, e a regra "uma conta, uma pessoa" não a seguraria.
-- **A senha provisória é sorteada** (`src/lib/sorteio.ts`): quatro palavras de uma lista de mais de 1.600, uma entre mais de 7 trilhões. Fica só na memória do servidor, na sessão de quem sorteou, por até meia hora, e aparece uma vez. Com mais de uma cópia do servidor no ar, essa memória precisa ser comum a todas.
+- **A senha provisória é sorteada** (`src/lib/sorteio.ts`): quatro palavras de uma lista de mais de 1.600, uma entre mais de 7 trilhões. Fica guardada, cifrada, na sessão de quem sorteou, por até meia hora, e aparece uma vez.
 - **O Hub faz duas perguntas novas a cada sistema**, com o segredo dele e só de leitura: a situação das contas que ele já conhece (`/api/hub/situacoes`) e a conta de um nick inteiro (`/api/hub/conta`). Um sistema que não responde não derruba a lista.
+- **A sessão mora no banco do próprio lado** (`src/web/guarda.ts`, migração `20261229000001_sessoes_das_paginas.sql`): a do Hub no Hub, a do sistema no sistema. Assim as páginas podem rodar em várias cópias, e reiniciar uma não desconecta ninguém. O número do cookie vai só como resumo, e o conteúdo, cifrado com uma chave que só o servidor das páginas tem: quem lê o banco não vê token nem senha, nem monta um cookie. Os erros de senha e de código e o uso único da senha sorteada são contados no banco, antes de conferir: dois pedidos ao mesmo tempo, em cópias diferentes, não passam do limite. Um cookie cifrado, sem banco, seria mais simples, mas quem guardasse um antigo voltaria a contagem atrás e continuaria dentro depois de sair. Com o banco fora do ar a página pede para tentar de novo, e ninguém é desconectado.
 - **Para abrir num navegador, sem Docker:** `testes/hospedada/mundo-das-telas.ts` sobe o Hub e os dois sistemas sobre bancos em memória, com um Auth de mentira.
 
 ## O endereço temporário do Hub
@@ -347,7 +348,7 @@ Quem prova o resto é a execução com os três Supabase.
 
 ## Limites desta prova
 
-- O servidor web é mínimo (`node:http`, sessão em memória) e as chamadas ao Supabase são HTTP puro. Serve para o teste, não para uso.
+- O servidor web é mínimo (`node:http`) e as chamadas ao Supabase são HTTP puro. Serve para o teste, não para uso.
 - Um sistema ligado recebe o embaralhado da senha de cada pessoa que tem acesso a ele, e ela é a mesma do Hub. Quem roubar o banco de um sistema pode tentar adivinhar senhas fracas fora do ar e usá-las no Hub. Ligar um sistema de terceiro pede essa conversa antes.
 - As rotas do time respondem JSON: falta uma tela para elas, no Hub e no sistema.
 - O endereço de cada sistema, o do Hub e os que o vigia de fora olha têm de ser `https://`; só `localhost` e `127.0.0.1` escapam. Endereço errado para o servidor na subida, com o nome do que está errado.

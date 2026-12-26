@@ -1,6 +1,7 @@
 // A senha nova nos dois lugares e a segunda etapa do time, de ponta a ponta: o servidor do Hub, o do Sistema A e o do B,
 // de verdade, cada um sobre o banco de verdade dele. Só o Auth é de mentira (servidores.ts). Cada teste anda pelas
 // páginas, como a pessoa, e confere nos bancos o que vale em cada lugar.
+import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import bcrypt from "bcryptjs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +27,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
   let H: SupabaseLocal;
   const S = {} as Record<Sistema, SupabaseLocal>;
   const web = { hub: "", a: "", b: "" };
-  const cfgHub = { api: "", web: "", anon: "sb_p", servico: "sb_s", hubParaSistema: { a: "do-hub-a", b: "do-hub-b" }, webDoSistema: { a: "", b: "" }, modoTeste: true };
+  const cfgHub = { api: "", web: "", anon: "sb_p", servico: "sb_s", hubParaSistema: { a: "do-hub-a", b: "do-hub-b" }, webDoSistema: { a: "", b: "" }, modoTeste: true, chaveDaSessao: randomBytes(32) };
   let registros: string[] = [];
 
   beforeAll(async () => {
@@ -42,7 +43,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     for (const s of ["a", "b"] as const) {
       const cliente = (await h.query<{ c: string }>("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $3, gen_random_uuid(), $2) returning client_id c", [s, hashDaChave(`chave-${s}`), `Sistema ${s.toUpperCase()}`])).rows[0]!.c;
       S[s].hub = { auth: H, cliente, volta: retornoDoSistema(s) };
-      const cfg = { sistema: s, api: S[s].api, web: "", anon: "sb_p", servico: "sb_s", hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}`, segredoDoHub: `do-hub-${s}`, modoTeste: true, vigiaS: 3600 };
+      const cfg = { sistema: s, api: S[s].api, web: "", anon: "sb_p", servico: "sb_s", hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}`, segredoDoHub: `do-hub-${s}`, modoTeste: true, vigiaS: 3600, chaveDaSessao: randomBytes(32) };
       const app = criarSistema(cfg);
       servidores.push(app.servidor);
       parar.push(app.parar);
@@ -531,7 +532,9 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
         if (base === web.hub) return { "/conta": true, "/login": false }[r.headers.get("location") ?? ""];
         return t.includes("logado: ") ? true : t.includes("<h1>Entrar no Sistema A</h1>") ? false : undefined;
       };
-      const plantado = de(await pedir("/", ""));
+      expect(de(await pedir("/", ""))).toBe(""); // só olhar não cria sessão
+      const plantado = de(await pedir(base === web.hub ? "/login/google" : "/entrar", ""));
+      expect(plantado).toMatch(/^sid_\w+=.{32}$/);
       const dentro = de(await pedir(rota, plantado, form));
       expect(dentro).not.toBe("");
       expect(dentro).not.toBe(plantado);
@@ -542,7 +545,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
       expect(await entrou(dentro)).toBe(false);
     }
     const seguro = criarApp("sid_x", true);
-    seguro.get("/", (c) => void c.res.end());
+    seguro.get("/", (c) => void (c.sessao.fluxo = "entrar"));
     servidores.push(seguro.servidor);
     expect((await fetch(await abrir(seguro.servidor))).headers.getSetCookie()[0]).toMatch(/; HttpOnly; SameSite=Lax; Secure$/);
   });

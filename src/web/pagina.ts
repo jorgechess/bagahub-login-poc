@@ -2,9 +2,8 @@
 //
 // Texto e HTML não se misturam: tudo o que entra num h`...` é escapado, menos o que já saiu de outro h`...`. Nenhuma peça
 // aceita HTML em texto comum, então o que a pessoa digitou não tem por onde virar marcação.
-import type { ServerResponse } from "node:http";
 import { marca } from "./marca.ts";
-import type { ErroGeral } from "./mini.ts";
+import type { ErroGeral, Resposta } from "./mini.ts";
 
 const escapar = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
@@ -128,7 +127,7 @@ export interface Pagina {
   esboco?: string;
 }
 
-export function responder(res: ServerResponse, status: number, p: Pagina): void {
+export function responder(res: Resposta, status: number, p: Pagina): void {
   const cabecalho = h`<header class="topo"><a class="marca" href="${marca.portal ?? "/"}" aria-label="${marca.nome}, início"><img src="/recursos/${marca.logo.arquivo}" alt="" width="${marca.logo.largura}" height="${marca.logo.altura}"><span aria-hidden="true">${marca.letreiro}</span></a>${p.topo && h`<a class="topo-link" href="${p.topo.para}">${p.topo.texto}</a>`}</header>`;
   const documento = h`<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
@@ -148,9 +147,10 @@ const ERROS_GERAIS: Record<ErroGeral, [titulo: string, texto: string]> = {
   403: ["Envio recusado", "Ele veio de outro endereço. Abra a página por aqui e tente de novo."],
   404: ["Página não encontrada", "Confira o endereço ou volte ao início."],
   500: ["Algo falhou aqui", "Espere um minuto e tente de novo."],
+  503: ["Não consegui abrir agora", "Espere um minuto e tente de novo."],
 };
 /** A página dos erros que nenhuma tela trata. `esboco`: o nome do sistema, quando o erro é dele. */
-export const paginaDeErro = (esboco?: string) => (res: ServerResponse, status: ErroGeral) => {
+export const paginaDeErro = (esboco?: string) => (res: Resposta, status: ErroGeral) => {
   const [titulo, texto] = ERROS_GERAIS[status];
   const inicio = link("Voltar ao início", "/");
   responder(res, status, { titulo, esboco, corpo: esboco ? h`<h1>${titulo}</h1>${motivo(texto)}<div class="acoes">${inicio}</div>` : solto(titulo, motivo(texto), inicio) });

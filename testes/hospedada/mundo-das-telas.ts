@@ -1,13 +1,14 @@
 // O Hub e os dois sistemas de pé, cada um sobre o banco de verdade dele, para andar pelas telas como a pessoa. Só o Auth é
 // de mentira (servidores.ts). Serve aos testes das telas e a quem quiser abri-las num navegador, sem Docker.
-import type { Server } from "node:http";
+import { randomBytes } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import bcrypt from "bcryptjs";
 import type { PGlite } from "@electric-sql/pglite";
 import { PORTAS, retornoDoSistema, urlApi, type Sistema } from "../../src/config.ts";
 import { hashDaChave } from "../../src/lib/regras.ts";
 import { Navegador, type OpcoesDeVisita, type Visita } from "../../src/prova/navegador.ts";
-import { criarHub } from "../../src/web/hub.ts";
-import { criarSistema } from "../../src/web/sistema.ts";
+import { criarHub, type ConfigHub } from "../../src/web/hub.ts";
+import { criarSistema, type ConfigSistema } from "../../src/web/sistema.ts";
 import { bancoComConvivencia, bancoDoHub } from "../sql/apoio.ts";
 import { SupabaseLocal, chaveDaPagina, codigoDaChave, ponte } from "./servidores.ts";
 
@@ -20,35 +21,61 @@ export interface PessoaDaTela {
   nick: string;
 }
 
-/** `portasFixas`: a volta do login no Sistema A atende no endereço cadastrado, como um navegador de verdade precisa. */
-export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean } = {}) {
+/** Um servidor de páginas: o que importa aqui é atender um pedido e parar. */
+export interface Copia {
+  servidor: Pick<Server, "emit">;
+  parar: () => void;
+}
+export type Fabrica = { hub: (cfg: ConfigHub) => Copia | Promise<Copia>; sistema: (cfg: ConfigSistema) => Copia | Promise<Copia> };
+
+/**
+ * `copias`: quantas cópias de cada servidor. Atendem uma depois da outra, no mesmo endereço: dois pedidos seguidos da mesma
+ * pessoa nunca caem na mesma. `sessao`: "memoria" é cada cópia com a sua, como era antes. `fabrica`: de onde vêm as cópias.
+ * `portasFixas`: a volta do login no Sistema A atende no endereço cadastrado, como um navegador de verdade precisa. */
+export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean; copias?: number; sessao?: "memoria"; fabrica?: Fabrica; chavesLongas?: boolean } = {}) {
+  const fim = op.chavesLongas ? "-de-mentira-longa" : "";
+  const fabrica = op.fabrica ?? { hub: criarHub, sistema: criarSistema };
+  const chaveDaSessao = op.sessao === "memoria" ? undefined : randomBytes(32);
+  const copias: Record<"hub" | Sistema, { todas: Copia[]; nova: () => Copia | Promise<Copia> }> = {} as never;
+  /** Abre o endereço antes de as cópias existirem: elas precisam saber qual é. */
+  async function abrirFrente(papel: "hub" | Sistema): Promise<string> {
+    let vez = 0;
+    let doHub = 0;
+    return escutar(createServer((req, res) => {
+      const { todas } = copias[papel];
+      // Os pedidos do Hub ao sistema têm a conta deles: não podem acertar, por acaso, o passo de quem navega.
+      const n = req.url?.startsWith("/api/hub/") ? doHub++ : vez++;
+      todas[n % todas.length]!.servidor.emit("request", req, res);
+    }));
+  }
+  async function subirCopias(papel: "hub" | Sistema, nova: () => Copia | Promise<Copia>): Promise<void> {
+    copias[papel] = { todas: [], nova };
+    for (let i = 0; i < (op.copias ?? 1); i++) copias[papel].todas.push(await nova());
+  }
   const nomes = op.nomes ?? { a: "Sistema A", b: "Sistema B" };
   const servidores: Server[] = [];
-  const parar: (() => void)[] = [];
   const escutar = async (s: Server, porta = 0) => {
     servidores.push(s);
     await new Promise<void>((ok) => s.listen(porta, "127.0.0.1", () => ok()));
     return `http://127.0.0.1:${(s.address() as { port: number }).port}`;
   };
   const [h, a, b] = await Promise.all([bancoDoHub(), bancoComConvivencia(), bancoComConvivencia()]);
-  const H = new SupabaseLocal(h);
-  const S: Record<Sistema, SupabaseLocal> = { a: new SupabaseLocal(a), b: new SupabaseLocal(b) };
+  const H = new SupabaseLocal(h, `sb_s${fim}`);
+  const S: Record<Sistema, SupabaseLocal> = { a: new SupabaseLocal(a, `sb_s${fim}`), b: new SupabaseLocal(b, `sb_s${fim}`) };
   H.api = await escutar(ponte((u, i) => H.buscar(u, i)));
   for (const s of ["a", "b"] as const) S[s].api = await escutar(ponte((u, i) => S[s].buscar(u, i)), op.portasFixas ? PORTAS[s].api : 0);
 
   const web = { hub: "", a: "", b: "" };
-  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: "sb_s", hubParaSistema: { a: "do-hub-a", b: "do-hub-b" }, webDoSistema: { a: "", b: "" }, modoTeste: true };
+  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: `sb_s${fim}`, hubParaSistema: { a: `do-hub-a${fim}`, b: `do-hub-b${fim}` }, webDoSistema: { a: "", b: "" }, modoTeste: true, chaveDaSessao };
   for (const s of ["a", "b"] as const) {
-    const cliente = (await h.query<{ c: string }>("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $2, gen_random_uuid(), $3) returning client_id c", [s, nomes[s], hashDaChave(`chave-${s}`)])).rows[0]!.c;
+    const cliente = (await h.query<{ c: string }>("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $2, gen_random_uuid(), $3) returning client_id c", [s, nomes[s], hashDaChave(`chave-${s}${fim}`)])).rows[0]!.c;
     S[s].hub = { auth: H, cliente, volta: retornoDoSistema(s) };
-    const cfg = { sistema: s, nome: nomes[s], api: S[s].api, web: "", anon: "sb_p", servico: "sb_s", hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}`, segredoDoHub: `do-hub-${s}`, modoTeste: true, vigiaS: 3600 };
-    const app = criarSistema(cfg);
-    parar.push(app.parar);
-    web[s] = cfg.web = cfgHub.webDoSistema[s] = await escutar(app.servidor);
+    web[s] = cfgHub.webDoSistema[s] = await abrirFrente(s);
+    const cfg = { sistema: s, nome: nomes[s], api: S[s].api, web: web[s], anon: "sb_p", servico: `sb_s${fim}`, hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}${fim}`, segredoDoHub: `do-hub-${s}${fim}`, modoTeste: true, vigiaS: 3600, chaveDaSessao };
+    await subirCopias(s, () => fabrica.sistema(cfg));
   }
-  const hub = criarHub(cfgHub);
-  parar.push(hub.parar);
-  web.hub = cfgHub.web = H.web = await escutar(hub.servidor);
+  web.hub = cfgHub.web = H.web = await abrirFrente("hub");
+  await subirCopias("hub", () => fabrica.hub(cfgHub));
 
   const um = async <T>(db: PGlite, sql: string, p: unknown[] = []) => Object.values((await db.query<Record<string, T>>(sql, p)).rows[0] ?? {})[0] as T;
 
@@ -59,7 +86,7 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
     while (v.destino && volta(v.destino)) v = await nav.ir(v.destino.replace(urlApi(volta(v.destino)!), S[volta(v.destino)!].api), { pararEm: (d) => volta(d) !== undefined || o.pararEm?.(d) === true });
     return v;
   }
-  const aviso = (s: Sistema, id: string) => new Navegador().ir(`${web[s]}/api/hub/aviso`, { metodo: "POST", json: { hub_sub: id }, cabecalhos: { authorization: `Bearer do-hub-${s}` } });
+  const aviso = (s: Sistema, id: string) => new Navegador().ir(`${web[s]}/api/hub/aviso`, { metodo: "POST", json: { hub_sub: id }, cabecalhos: { authorization: `Bearer do-hub-${s}${fim}` } });
   /**
    * Alguém cadastrado, com a senha do cadastro. `conta`: "de sempre" (já usava o sistema com um login de lá), "nova" (o Hub
    * mandou criar) ou nenhuma. `aberta`: o sistema já abriu a entrada pelo Hub para ela. `criouSenha`: não tem troca pendente.
@@ -116,6 +143,11 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
     um,
     ir,
     pessoa,
+    /** Uma cópia para e outra nasce no lugar dela, sem nada na memória. */
+    async reiniciar(papel: "hub" | Sistema, qual: number): Promise<void> {
+      copias[papel].todas[qual]!.parar();
+      copias[papel].todas[qual] = await copias[papel].nova();
+    },
     /** Tira ou devolve o caminho do Hub até um sistema. */
     caminho: (s: Sistema, deUmSo: "aberto" | "cortado") => void (cfgHub.webDoSistema[s] = deUmSo === "aberto" ? web[s] : FORA_DO_AR),
     reserva: (s: Sistema, ligado: boolean) => S[s].db.query("update hub_reserva set ligado = $1, expira_em = now() + interval '1 hour'", [ligado]),
@@ -135,12 +167,12 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
       for (const s of ["a", "b"] as const) {
         cfgHub.webDoSistema[s] = web[s];
         await h.query("update sistemas set nome = $2, ativo = true where id = $1", [s, nomes[s]]);
-        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, encerrada_em = null");
+        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; delete from paginas_sessoes; delete from paginas_vezes; update hub_reserva set ligado = false, encerrada_em = null");
       }
-      await h.exec("delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
+      await h.exec("delete from paginas_sessoes; delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
     },
     fechar(): void {
-      for (const p of parar) p();
+      for (const { todas } of Object.values(copias)) for (const c of todas) c.parar();
       for (const s of servidores) {
         s.close();
         s.closeAllConnections();

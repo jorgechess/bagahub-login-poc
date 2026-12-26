@@ -18,7 +18,7 @@ begin
   perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '20000');
   select status, content into r from extensions.http_get('__REPOSITORIO__/desinstalar/sistema.sql');
   if r.status <> 200 then raise exception 'PAREI: o arquivo não veio (HTTP %)', r.status; end if;
-  if md5(convert_to(r.content, 'UTF8')) <> '432d19057b8b8a644dd97bdfeddcb0d8' then
+  if md5(convert_to(r.content, 'UTF8')) <> 'f0323fe478d8c825aea12bd5ba89c93c' then
     raise exception 'PAREI: o arquivo não é o esperado (md5 %). Nada foi executado.', md5(convert_to(r.content, 'UTF8'));
   end if;
   perform set_config('hub.gancho_desligado', 'sim', true);

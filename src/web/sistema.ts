@@ -16,6 +16,7 @@ import { criarVigiaDoSistema, naoVirou, type EstadoNoHub } from "../vigia/sistem
 import { donoDoToken, ehEmbaralhado, ehUuid, embaralhar, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, segredoAleatorio, temperoDe } from "../lib/regras.ts";
 import { buscarUsuario } from "../lib/supabase.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
+import { Guarda, armarioNoBanco } from "./guarda.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
 import { EQUIPE, ajuda, botao, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, formulario, guia, h, link, motivo, naipes, paginaDeErro, recado, responder, semEspacos, type Html } from "./pagina.ts";
@@ -36,6 +37,10 @@ export interface ConfigSistema {
   /** Segredo que o Hub apresenta a este sistema. */
   segredoDoHub: string;
   modoTeste: boolean;
+  /** Com ela, a sessão mora no banco deste sistema e vale em todas as cópias. Sem ela, na memória: só para teste. */
+  chaveDaSessao?: Buffer;
+  /** Roda na Vercel: sem relógio, e o trabalho de depois da resposta termina antes dela. */
+  semProcesso?: boolean;
   /** Intervalo do vigia, em segundos. */
   vigiaS?: number;
   /** Para onde vão os avisos ao time. */
@@ -87,10 +92,10 @@ const FIM_DO_APARELHO: Record<string, { status: number; aviso: string }> = {
 export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   exigirMarca(cfg.modoTeste);
   const nome = cfg.nome ?? `Sistema ${cfg.sistema.toUpperCase()}`;
-  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(nome) });
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
+  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(nome), terminarAntes: cfg.semProcesso, guarda: cfg.chaveDaSessao && new Guarda(armarioNoBanco(banco), cfg.chaveDaSessao) });
   const hub = new Dados(cfg.hubApi, cfg.hubAnon);
   const chave = { p_sistema: cfg.sistema, p_chave: cfg.chaveSistema };
   let hubCortado = false;
@@ -117,10 +122,13 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   }
 
   let ultimaFaxinaPedidaDeFora = 0;
-  /** A faxina disparada por um pedido de qualquer navegador (entrada recusada). No máximo uma a cada 10 s. */
+  /** A faxina disparada por um pedido de qualquer navegador (entrada recusada). No máximo uma a cada 10 s, somadas as cópias. */
   async function faxinaPedidaDeFora(): Promise<void> {
     if (Date.now() - ultimaFaxinaPedidaDeFora < 10_000) return;
     ultimaFaxinaPedidaDeFora = Date.now();
+    // Só o "não" do banco segura: se ele não souber dizer, vale o limite deste processo.
+    const vez = cfg.chaveDaSessao ? await banco.rpc<boolean>("paginas_de_vez_em_quando", { p_o_que: "faxina", p_segundos: 10 }).catch(() => null) : null;
+    if (vez?.ok && vez.corpo === false) return;
     await faxina();
   }
 
@@ -765,12 +773,13 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
     if (!fator) return recusa(c, 400, "Não confirmou", "Ligue a segunda etapa primeiro.");
     const codigo = semEspacos((await c.corpo()).codigo);
-    const d = /^\d{6}$/.test(codigo) ? await auth.desafiarFator(acesso, fator) : null;
+    // Cinco erros, e a sessão acaba aqui e no Auth: chutar o código exige acertar a senha de novo a cada cinco. A tentativa
+    // conta antes de ser conferida, em todas as cópias.
+    const vez = await c.tentar();
+    const d = vez !== null && vez <= 5 && /^\d{6}$/.test(codigo) ? await auth.desafiarFator(acesso, fator) : null;
     const r = d?.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
     if (!r?.ok || !r.corpo.access_token) {
-      // Cinco erros, e a sessão acaba aqui e no Auth: chutar o código exige acertar a senha de novo a cada cinco.
-      c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
-      if (c.sessao.errosDeSenha < 5) return tela(c, 400, "Não confirmou", pedirCodigo("Código do celular", "O código não confere."));
+      if (vez !== null && vez < 5) return tela(c, 400, "Não confirmou", pedirCodigo("Código do celular", "O código não confere."));
       await auth.sairDaqui(acesso);
       c.trocarSessao();
       return recusa(c, 401, "Não confirmou", "Erros demais. Entre de novo.");
@@ -799,7 +808,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     json(c.res, r.status, r.corpo);
   });
   let relogioParado = false;
-  const relogio = setInterval(() => void (relogioParado || vigiar().catch((e: unknown) => console.error(`[sistema ${cfg.sistema}] o vigia não terminou a volta: ${e instanceof Error ? e.message : String(e)}`))), (cfg.vigiaS ?? 30) * 1000);
+  const relogio = cfg.semProcesso ? undefined : setInterval(() => void (relogioParado || vigiar().catch((e: unknown) => console.error(`[sistema ${cfg.sistema}] o vigia não terminou a volta: ${e instanceof Error ? e.message : String(e)}`))), (cfg.vigiaS ?? 30) * 1000);
 
   // ------------------------------------------------------------------------------------------------ teste
 

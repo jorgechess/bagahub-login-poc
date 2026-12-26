@@ -1,4 +1,4 @@
-# Ligar e desligar os vigias
+# Ligar e desligar os vigias, e pôr as páginas na Vercel
 
 **Nada daqui rodou ainda** no Supabase hospedado nem na Vercel. Só a tarefa agendada do banco já rodou, no Supabase local da prova no GitHub. É o passo a passo para o dia do ensaio, só com dados inventados.
 
@@ -6,7 +6,7 @@
 
 **Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
-1. As migrações, até `20261226000001_vigia.sql` (no Hub, há mais duas, `20261227000001_nome_na_entrada.sql` e `20261228000001_trava_da_equipe.sql`): a do Hub antes da de qualquer sistema.
+1. As migrações, na ordem do nome, até `20261229000001_sessoes_das_paginas.sql`: as do Hub antes das de qualquer sistema.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
 
    | Onde | Segredo | O que é |
@@ -34,21 +34,21 @@
 ## 2. O vigia de fora (na Vercel)
 
 1. Em cada banco, no painel: `select public.vigia_nova_chave();`. Ela aparece uma vez.
-2. Na Vercel, no ambiente de produção: `CRON_SECRET` (16 caracteres ou mais), `AVISO_TIPO`, `AVISO_URL` e `VIGIADOS` (só endereços `https://`):
+2. No projeto da Vercel que serve as páginas do Hub (parte 4), no ambiente de produção: `CRON_SECRET` (16 caracteres ou mais), `AVISO_TIPO`, `AVISO_URL` e `VIGIADOS` (só endereços `https://`):
 
    ```
    [{"nome":"do Hub","api":"<endereço>","anon":"<chave pública>","chave":"<a do passo 1>"},
     {"nome":"do sistema A","api":"...","anon":"...","chave":"..."}]
    ```
 
-3. Publicar em produção: `api/vigia-de-fora.ts` e `vercel.json`. O agendador da Vercel só roda em produção, e o de um minuto exige o plano Pro. Lá, segredo trocado só vale depois de publicar de novo.
+3. Publicar de novo. A rota `/api/vigia-de-fora` e a agenda de um minuto só entram no pacote quando `VIGIADOS` existe na hora de montar. O agendador da Vercel só roda em produção, e o de um minuto exige o plano Pro: no plano sem custo, a publicação falha. Segredo trocado só vale depois de publicar de novo.
 4. O primeiro "tudo certo" chega em até 2 minutos. Depois, um por dia, a partir das 9 horas de Brasília.
 
 ## 3. Desligar
 
 Nesta ordem, para ninguém avisar de uma parada que foi pedida.
 
-1. **O de fora:** na Vercel, em "Cron Jobs", o botão de desligar. Para tirar de vez, apagar os segredos e publicar sem a rota.
+1. **O de fora:** na Vercel, em "Cron Jobs", o botão de desligar. Para tirar de vez, apagar `VIGIADOS` e publicar de novo.
 2. **As duas tarefas, em cada banco.** Só parar por um tempo termina aqui:
 
    ```sql
@@ -79,3 +79,27 @@ Nesta ordem, para ninguém avisar de uma parada que foi pedida.
 5. No painel do Supabase, em cada projeto, apagar os segredos da função listados na parte 1.
 
 A desinstalação do sistema (`desinstalar/sistema.sql`) faz sozinha o passo 2 e tira as tabelas do vigia. Os passos 3, 4 e 5 continuam à mão.
+
+## 4. As páginas na Vercel
+
+Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova, os dois a partir deste repositório. São separados de propósito: o do Hub não pode ter a chave secreta do banco de um sistema, nem o contrário.
+
+1. **Criar o projeto** a partir do repositório. Não mude nada na montagem: `vercel.json` já diz o que rodar.
+2. **As variáveis, só no ambiente de produção** e do tipo Secret. Sem uma delas a função não sobe, e o registro diz o nome da que falta, sem o valor.
+
+   | Onde | Variável | O que é |
+   |---|---|---|
+   | todos | `PAPEL` | `hub`, `a` ou `b` |
+   | todos | `ENDERECO` | o endereço de produção deste projeto, com `https://`. É o único de que as páginas aceitam envio |
+   | todos | `SUPABASE_URL`, `SUPABASE_PUBLICA`, `SUPABASE_SECRETA` | o endereço e as duas chaves do banco **deste** lado |
+   | todos | `SESSAO_CHAVE` | 32 bytes sorteados, uma por projeto: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Trocar desconecta todo mundo daquele lado, e não perde nada |
+   | todos | `MARCA` | o que `npm run marca -- <pasta da marca>` escreve, ou `exemplo` num ensaio |
+   | Hub | `HUB_SISTEMAS` | `{"a":{"web":"<endereço do sistema>","segredo":"<o que o Hub apresenta a ele>","api":"<endereço do Supabase dele>"}}` |
+   | sistema | `SISTEMA_NOME`, `HUB_API`, `HUB_ANON`, `HUB_CHAVE`, `HUB_SEGREDO` | o nome dele, o endereço e a chave pública do Hub, a chave dele no Hub e o segredo que o Hub lhe apresenta |
+
+3. **Publicar em produção.** Prévia não funciona, de propósito: sem as variáveis, ela não sobe, e assim não mexe no banco de verdade.
+4. **Conferir:** `<endereço>/login` abre com o estilo certo; `<endereço>/README.md` dá "Página não encontrada".
+
+A entrega aos sistemas começa na própria página, por poucos segundos. O que não couber fica na fila, e **quem termina é o vigia da parte 1**: sem ele no ar, um sistema que falhe na hora fica sem saber.
+
+**Para tirar do ar:** apagar os projetos da Vercel. Nada fica no banco além das sessões, que vencem sozinhas em até 12 horas.

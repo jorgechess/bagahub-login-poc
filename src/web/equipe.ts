@@ -12,10 +12,9 @@ import { ehUuid, nickValido } from "../lib/regras.ts";
 import { sortearSenha } from "../lib/sorteio.ts";
 import type { Dados } from "../lib/supabase.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
-import { Passageiro } from "../lib/passageiro.ts";
 import type { Pessoa, Saida, SistemaDoCadastro } from "./hub.ts";
 import { marca } from "./marca.ts";
-import { redirecionar, type App, type Ctx, type Entrega, type Sorteio } from "./mini.ts";
+import { redirecionar, type App, type Ctx } from "./mini.ts";
 import { ajuda, alerta, botao, campo, copiar, curto, depois, escondido, formulario, guia, h, link, lista, opcao, placa, quandoFoi, recado, responder, secao, segredo, solto, type Html } from "./pagina.ts";
 
 /** Quem está pedindo, com o papel que vale nesta sessão. */
@@ -46,6 +45,27 @@ interface Ligacao {
   estado: string;
   confirmado_em: string;
 }
+/** Uma senha sorteada, para um ato só: um cadastro, ou a provisória de UMA pessoa. Depois do ato, fica só a página do resultado. */
+interface Sorteio {
+  para: string;
+  senha: string;
+  resultado?: string;
+}
+/** O sorteio que o formulário trouxe. `usado`: o ato já foi feito, ou outro toque no botão o está fazendo. */
+interface Sorteado {
+  id: string;
+  senha: string;
+  usado: boolean;
+}
+/** O que a página do resultado mostra UMA vez. */
+interface Entrega {
+  titulo: string;
+  nick: string;
+  pessoaId: string;
+  senha: string;
+  /** O que falta fazer, já em palavras. */
+  recados: [titulo: string, texto: string][];
+}
 /** O que a fila de avisos conta sobre uma pessoa num sistema. Ela é escrita pelo próprio banco, a cada mudança. */
 interface NaFila {
   /** O último acesso tirado, se houve. */
@@ -68,8 +88,10 @@ interface NoSistema {
 
 /** Umas tentativas falham em segundos, na subida de um sistema. Com cinco já se passou mais de um minuto. */
 const TENTATIVAS_QUE_PREOCUPAM = 5;
-/** Meia hora: depois disso a senha sorteada, usada ou não, some da memória sozinha. */
-const VIDA_DO_SORTEIO_MS = 30 * 60_000;
+/** Meia hora: depois disso a senha sorteada, usada ou não, já não vale nem aparece. */
+const VIDA_DO_SORTEIO_S = 30 * 60;
+/** Quanto o segundo toque no botão espera pelo resultado do primeiro. */
+const ESPERA_PELO_OUTRO_TOQUE_MS = 25_000;
 const JOGADORES = { texto: "Jogadores", para: "/jogadores" };
 const FORMATO_DO_NICK = "De 3 a 30 letras, números, ponto, traço ou sublinhado.";
 const maiuscula = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
@@ -265,34 +287,43 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
 
   // ----------------------------------------------------------------------------------------- a senha sorteada
 
-  /** Sorteia para UM ato. A senha fica só na memória desta sessão; o formulário leva o número do sorteio, nunca ela. */
-  function sortear(c: Ctx, para: string, nick = ""): { id: string; sorteio: Sorteio } {
+  /** Sorteia para UM ato. A senha fica guardada, cifrada, na sessão; o formulário leva o número do sorteio, nunca ela. */
+  async function sortear(c: Ctx, para: string, nick = ""): Promise<Sorteado> {
     const id = randomBytes(12).toString("base64url");
     const sorteio: Sorteio = { para, senha: sortearSenha(nick) };
-    (c.sessao.sorteios ??= new Passageiro(VIDA_DO_SORTEIO_MS)).guardar(id, sorteio);
-    return { id, sorteio };
+    await c.guardados.por(id, sorteio, VIDA_DO_SORTEIO_S);
+    return { id, senha: sorteio.senha, usado: false };
   }
-  function sorteioDe(c: Ctx, id: string | undefined, para: string): { id: string; sorteio: Sorteio } | null {
-    const sorteio = id ? c.sessao.sorteios?.ver(id) : undefined;
-    return sorteio?.para === para ? { id: id!, sorteio } : null;
+  async function sorteioDe(c: Ctx, id: string | undefined, para: string): Promise<Sorteado | null> {
+    const g = id ? await c.guardados.ver<Sorteio>(id) : null;
+    return g?.valor.para === para ? { id: id!, senha: g.valor.senha, usado: g.situacao !== "livre" } : null;
   }
+  /** Outro toque no botão chegou antes deste? Perguntado de novo no meio do caminho, porque ele pode ter chegado depois. */
+  const outroChegouAntes = async (c: Ctx, s: Sorteado) => (await c.guardados.ver(s.id))?.situacao !== "livre";
   /**
    * Faz o ato que usa a senha, UMA vez por sorteio, e leva à página do resultado. Recarregar, voltar ou tocar duas vezes no
-   * botão cai no mesmo resultado, sem repetir nada.
+   * botão cai no mesmo resultado, sem repetir nada, em qualquer cópia do servidor: quem diz de quem é a vez é o banco.
+   * Se o ato lança, o sorteio continua tomado: quem chamou o devolve (não aconteceu) ou o tira (não se sabe).
    */
-  async function umaVez(c: Ctx, s: Sorteio, ato: () => Promise<Entrega>): Promise<void> {
-    const sessao = c.sessao;
-    s.feito ??= (async () => {
-      const r = await ato();
-      const id = randomBytes(12).toString("base64url");
-      (sessao.entregas ??= new Passageiro(VIDA_DO_SORTEIO_MS)).guardar(id, r);
-      s.senha = "";
-      return `/jogador/senha?entrega=${id}`;
-    })();
-    redirecionar(c.res, await s.feito);
+  async function umaVez(c: Ctx, s: Sorteado, ato: (senha: string) => Promise<Entrega>): Promise<void> {
+    const meu = await c.guardados.comecar<Sorteio>(s.id);
+    if (!meu) return seguirFeito(c, s.id);
+    const r = await ato(meu.senha);
+    const id = randomBytes(12).toString("base64url");
+    await c.guardados.por(id, r, VIDA_DO_SORTEIO_S);
+    const resultado = `/jogador/senha?entrega=${id}`;
+    await c.guardados.terminar(s.id, { para: meu.para, senha: "", resultado } satisfies Sorteio);
+    redirecionar(c.res, resultado);
   }
   /** O mesmo envio de novo, com o ato já feito ou em curso: vai ao mesmo resultado, ou diz que a página venceu. */
-  const seguirFeito = (c: Ctx, feito: Promise<string>) => feito.then((para) => redirecionar(c.res, para), () => telaUsada(c));
+  async function seguirFeito(c: Ctx, id: string): Promise<void> {
+    for (const fim = Date.now() + ESPERA_PELO_OUTRO_TOQUE_MS; Date.now() < fim; await new Promise((ok) => setTimeout(ok, 250))) {
+      const g = await c.guardados.ver<Sorteio>(id);
+      if (g?.valor.resultado) return redirecionar(c.res, g.valor.resultado);
+      if (g?.situacao !== "fazendo") break;
+    }
+    telaUsada(c);
+  }
   const campoSorteado = (rotulo: string, senha: string) =>
     segredo({ rotulo, id: "prov", valor: senha, depois: h`<div class="par">${copiar("Copiar", "prov", "linha")}<button class="botao botao--linha" type="submit" name="acao" value="sortear">Sortear outra</button></div>` });
   /** O primeiro botão do formulário é o do Enter. Sem este, Enter no campo do nick sortearia outra senha. */
@@ -301,7 +332,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
   // 12b, 12c, 13d: mostra a senha uma vez. Ler apaga: recarregar não a mostra de novo.
   pagina("/jogador/senha", async (c) => {
     const id = c.url.searchParams.get("entrega") ?? "";
-    const e = c.sessao.entregas?.tirar(id);
+    const e = await c.guardados.tirar<Entrega>(id);
     if (!e) return aviso(c, 410, "A senha já foi mostrada", "Ela aparece uma vez só. Se não deu para copiar, defina outra na página do jogador.", link("Ver a lista", "/jogadores"), JOGADORES);
     responder(c.res, 200, {
       titulo: e.titulo,
@@ -408,7 +439,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
     sistema?: { id: string; texto: string };
     geral?: string;
   }
-  async function telaDeCadastro(c: Ctx, status: number, r: Rascunho | null, s: { id: string; sorteio: Sorteio }, erro: ErroDoCadastro = {}): Promise<void> {
+  async function telaDeCadastro(c: Ctx, status: number, r: Rascunho | null, s: Sorteado, erro: ErroDoCadastro = {}): Promise<void> {
     const sistemas = await hub.cadastro();
     responder(c.res, status, {
       titulo: CADASTRAR,
@@ -418,7 +449,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
         erro.geral && recado(erro.geral),
         escondido("sorteio", s.id),
         campo({ nome: "nick", rotulo: "Nick", ajuda: FORMATO_DO_NICK, valor: r?.nick, erro: erro.nick, atributos: { autocomplete: "off", autocapitalize: "none", spellcheck: "false", maxlength: "30" } }),
-        campoSorteado("Senha provisória", s.sorteio.senha),
+        campoSorteado("Senha provisória", s.senha),
         h`<fieldset><legend class="rotulo">Onde ele entra</legend>${sistemas.map((x, i) => {
           const e = r?.escolhas.find((y) => y.sistema.id === x.id);
           return h`${opcao({ tipo: "checkbox", nome: nomeDoCampo("entra", x), valor: "sim", texto: x.nome, marcada: r ? e !== undefined : i === 0 })}<div class="dentro">${escolherConta(x, e, erro.sistema?.id === x.id ? erro.sistema.texto : undefined)}</div>`;
@@ -429,24 +460,24 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
   }
   const telaUsada = (c: Ctx) => aviso(c, 409, "Esta página venceu", "Nada foi feito agora. Veja na lista se o nick já está lá e, se não estiver, comece de novo.", link("Ver a lista", "/jogadores"), JOGADORES);
 
-  pagina("/jogadores/cadastrar", (c) => telaDeCadastro(c, 200, null, sortear(c, "cadastro")));
+  pagina("/jogadores/cadastrar", async (c) => telaDeCadastro(c, 200, null, await sortear(c, "cadastro")));
   envio("/jogadores/cadastrar", async (c, quem, f) => {
-    const s = sorteioDe(c, f.sorteio, "cadastro");
+    const s = await sorteioDe(c, f.sorteio, "cadastro");
     if (!s) return telaUsada(c);
-    if (s.sorteio.feito) return seguirFeito(c, s.sorteio.feito);
+    if (s.usado) return seguirFeito(c, s.id);
     const sistemas = await hub.cadastro();
     const r: Rascunho = { nick: (f.nick ?? "").trim(), escolhas: sistemas.filter((x) => f[nomeDoCampo("entra", x)] === "sim").map((x) => lerEscolha(x, f)) };
     if (f.acao === "sortear") {
-      c.sessao.sorteios?.tirar(s.id);
-      return telaDeCadastro(c, 200, r, sortear(c, "cadastro", nickValido(r.nick) ? r.nick : ""));
+      await c.guardados.tirar(s.id);
+      return telaDeCadastro(c, 200, r, await sortear(c, "cadastro", nickValido(r.nick) ? r.nick : ""));
     }
     if (!nickValido(r.nick)) return telaDeCadastro(c, 400, { ...r, nick: r.nick.slice(0, 60) }, s, { nick: FORMATO_DO_NICK });
     const ja = (await lerTudo<{ nick: string }>("pessoas", "select=nick&order=id")).find((p) => p.nick.toLowerCase() === r.nick.toLowerCase());
-    if (s.sorteio.feito) return seguirFeito(c, s.sorteio.feito); // o outro toque no botão chegou antes
+    if (await outroChegouAntes(c, s)) return seguirFeito(c, s.id); // o nick achado pode ser o que o outro toque cadastrou
     if (ja) return telaDeCadastro(c, 409, r, s, { nick: `O nick ${ja.nick} já está cadastrado.` });
     for (const e of r.escolhas) {
       const erro = e.modo === "tem" ? await acharConta(e, r.nick) : null;
-      if (s.sorteio.feito) return seguirFeito(c, s.sorteio.feito);
+      if (erro && (await outroChegouAntes(c, s))) return seguirFeito(c, s.id);
       if (erro) return telaDeCadastro(c, 400, r, s, { sistema: { id: e.sistema.id, texto: erro } });
     }
     if (!r.escolhas.every((e) => confirmada(e, f))) {
@@ -464,11 +495,10 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
       });
     }
 
-    // Daqui em diante é o ato. A senha sai da memória quando ele acaba.
-    const senha = s.sorteio.senha;
+    // Daqui em diante é o ato. A senha some do sorteio quando ele acaba.
     let recusa: { status: number; texto: string } | null = null;
     try {
-      await umaVez(c, s.sorteio, async () => {
+      await umaVez(c, s, async (senha) => {
         const p = await hub.cadastrarPessoa(quem, { nick: r.nick, senha }, c);
         if (p.status !== 201 || !ehUuid(p.corpo.id)) {
           console.error(`[hub] cadastro não feito (${p.status}): ${paraRegistro(p.corpo)}`);
@@ -497,12 +527,12 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
         return { titulo: "Cadastrado", nick: r.nick, pessoaId, senha, recados };
       });
     } catch (e) {
-      s.sorteio.feito = undefined;
       // `recusa` é escrita lá dentro; o compilador não vê.
       const dito = recusa as { status: number; texto: string } | null;
+      if (dito) await c.guardados.terminar(s.id, null); // não aconteceu: a mesma senha ainda serve
       if (dito) return telaDeCadastro(c, dito.status, r, s, dito.status === 409 ? { nick: dito.texto } : { geral: dito.texto });
       console.error(`[hub] o cadastro parou no meio: ${paraRegistro(e instanceof Error ? e.message : String(e))}`);
-      c.sessao.sorteios?.tirar(s.id);
+      await c.guardados.tirar(s.id);
       aviso(c, 500, "Não sei se terminou", "O cadastro parou no meio, e pode ter sido feito. Procure o nick na lista antes de tentar de novo. Se ele estiver lá, abra a página dele, confira onde ele entra e defina uma senha provisória.", link("Procurar o nick na lista", `/jogadores?busca=${encodeURIComponent(r.nick)}`), JOGADORES);
     }
   });
@@ -668,7 +698,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
 
   // ------------------------------------------------------------------------------------- 13c. a senha provisória
 
-  function telaDaProvisoria(c: Ctx, status: number, j: Jogador, s: { id: string; sorteio: Sorteio }, erro?: string): void {
+  function telaDaProvisoria(c: Ctx, status: number, j: Jogador, s: Sorteado, erro?: string): void {
     const nomes = j.em.filter((x) => x.temAcesso).map((x) => curto(x.sistema.nome));
     responder(c.res, status, {
       titulo: "Senha provisória",
@@ -677,7 +707,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
         erro && recado(erro),
         escondido("id", j.pessoa.id),
         escondido("sorteio", s.id),
-        campoSorteado("Senha sorteada", s.sorteio.senha),
+        campoSorteado("Senha sorteada", s.senha),
         h`<div class="efeitos"><p>Ele sai do ${marca.nome} em todos os aparelhos.${nomes.map((n) => ` Se já entra no ${n} por ele, sai de lá também.`)}</p>${nomes.map((n) => h`<p>Se ainda usa o login de sempre, a senha do ${n} não muda.</p>`)}<p>Ele vê o aviso por 30 dias, e o seu nick fica no histórico.</p></div>`,
         botao("Definir esta senha"),
       ])),
@@ -685,22 +715,21 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
   }
   pagina("/jogador/provisoria", async (c, quem) => {
     const j = await emQuemMexo(c, quem, c.url.searchParams.get("id"));
-    if (j) telaDaProvisoria(c, 200, j, sortear(c, j.pessoa.id, j.pessoa.nick));
+    if (j) telaDaProvisoria(c, 200, j, await sortear(c, j.pessoa.id, j.pessoa.nick));
   });
   envio("/jogador/provisoria", async (c, quem, f) => {
     const j = await emQuemMexo(c, quem, f.id);
     if (!j) return;
-    const s = sorteioDe(c, f.sorteio, j.pessoa.id);
+    const s = await sorteioDe(c, f.sorteio, j.pessoa.id);
     if (!s) return aviso(c, 409, "Esta página venceu", "Nada mudou agora. Se ainda precisa, comece de novo pela página dele.", link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
-    if (s.sorteio.feito) return seguirFeito(c, s.sorteio.feito);
+    if (s.usado) return seguirFeito(c, s.id);
     if (f.acao === "sortear") {
-      c.sessao.sorteios?.tirar(s.id);
-      return telaDaProvisoria(c, 200, j, sortear(c, j.pessoa.id, j.pessoa.nick));
+      await c.guardados.tirar(s.id);
+      return telaDaProvisoria(c, 200, j, await sortear(c, j.pessoa.id, j.pessoa.nick));
     }
-    const senha = s.sorteio.senha;
     let recusa: Saida | null = null;
     try {
-      await umaVez(c, s.sorteio, async () => {
+      await umaVez(c, s, async (senha) => {
         const r = await hub.exigirTroca(quem, { pessoa_id: j.pessoa.id, senha }, c);
         if (r.status !== 200) {
           recusa = r;
@@ -709,13 +738,13 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
         return { titulo: "Senha definida", nick: j.pessoa.nick, pessoaId: j.pessoa.id, senha, recados: [["", "Ao entrar com ela, ele cria a dele."]] };
       });
     } catch (e) {
-      s.sorteio.feito = undefined;
       const r = recusa as Saida | null;
       if (!r || r.incerto) {
         console.error(`[hub] a provisória parou no meio: ${paraRegistro(r?.corpo ?? (e instanceof Error ? e.message : String(e)))}`);
-        c.sessao.sorteios?.tirar(s.id);
+        await c.guardados.tirar(s.id);
         return aviso(c, 500, "Não sei se a senha mudou", "Abra a página dele e confira no que a equipe fez. Se a provisória aparecer lá, defina outra: esta não dá mais para ver.", link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
       }
+      await c.guardados.terminar(s.id, null); // não aconteceu: a mesma senha ainda serve
       // 403 e 409 são recusas escritas por nós, no banco do Hub: dizem o motivo. O resto é falha.
       telaDaProvisoria(c, r.status, j, s, r.status === 403 || r.status === 409 ? String(r.corpo.erro) : "Não consegui definir a senha. Nada mudou; tente de novo.");
     }
