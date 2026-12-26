@@ -168,7 +168,9 @@ export async function contarUsuarios(base: string, chaveServico: string): Promis
   return r.corpo.users.length;
 }
 
+/** A conta, com o status: "não existe" (404) não é o mesmo que "não consegui ver". */
+export const consultarUsuario = (base: string, chaveServico: string, id: string) => chamar<Usuario>(`${base}/auth/v1/admin/users/${id}`, { headers: cabecalhos(chaveServico) });
 export async function buscarUsuario(base: string, chaveServico: string, id: string): Promise<Usuario | null> {
-  const r = await chamar<Usuario>(`${base}/auth/v1/admin/users/${id}`, { headers: cabecalhos(chaveServico) });
+  const r = await consultarUsuario(base, chaveServico, id);
   return r.ok ? r.corpo : null;
 }

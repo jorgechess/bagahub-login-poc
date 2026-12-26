@@ -15,6 +15,7 @@
     "web": "tsx src/web/servidor.ts",
     "marca": "tsx src/vercel/marca.ts",
     "montar-vercel": "tsx src/vercel/montar.ts",
+    "preparar-ensaio": "tsx src/vercel/ensaio.ts",
     "falso": "tsx src/falso/servidor.ts",
     "agenda": "tsx src/prova/conferir-agenda.ts",
     "prova": "tsx src/prova/rodar.ts",

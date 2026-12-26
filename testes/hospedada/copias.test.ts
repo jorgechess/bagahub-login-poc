@@ -43,7 +43,7 @@ async function fabricaDaVercel(): Promise<Fabrica> {
   }
   const comum = (c: ConfigHub | ConfigSistema) => ({ ENDERECO: c.web, SUPABASE_URL: c.api, SUPABASE_PUBLICA: c.anon, SUPABASE_SECRETA: c.servico, SESSAO_CHAVE: c.chaveDaSessao!.toString("base64url") });
   return {
-    hub: (c) => carregar({ ...comum(c), PAPEL: "hub", HUB_SISTEMAS: JSON.stringify(Object.fromEntries((["a", "b"] as const).map((s) => [s, { web: c.webDoSistema[s], segredo: c.hubParaSistema[s], api: "http://127.0.0.1:1" }]))) }),
+    hub: (c) => carregar({ ...comum(c), PAPEL: "hub", HUB_SISTEMAS: JSON.stringify(Object.fromEntries((["a", "b"] as const).map((s) => [s, { web: c.webDoSistema[s], segredo: c.hubParaSistema[s], api: new URL(c.voltaDoSistema![s]!).origin }]))) }),
     sistema: (c) => carregar({ ...comum(c), PAPEL: c.sistema, SISTEMA_NOME: c.nome!, HUB_API: c.hubApi, HUB_ANON: c.hubAnon, HUB_CHAVE: c.chaveSistema, HUB_SEGREDO: c.segredoDoHub }),
   };
 }
@@ -158,7 +158,8 @@ describe("duas cópias de cada servidor, um pedido em cada", { timeout: 90_000 }
     const errados = await Promise.all(Array.from({ length: 20 }, () => comCookie(nav, "/conta/duas-etapas/confirmar", { codigo: "000000" })));
     expect(conferidos).toBeLessThanOrEqual(5);
     expect(errados.filter((r) => r.status === 401).length).toBeGreaterThanOrEqual(15);
-    expect((await comCookie(nav, "/conta/duas-etapas/confirmar", { codigo })).headers.get("location")).toBe("/login?next=/conta/duas-etapas");
+    expect((await comCookie(nav, "/conta/duas-etapas/confirmar", { codigo })).headers.get("location")).toBe("/conta/duas-etapas");
+    expect((await comCookie(nav, "/conta/duas-etapas")).headers.get("location")).toBe("/login?next=%2Fconta%2Fduas-etapas");
   });
 
   it("quatro toques no mesmo botão, dois em cada cópia: um cadastro só, os quatro no mesmo resultado, e a senha para um", async () => {
@@ -218,7 +219,7 @@ describe("duas cópias de cada servidor, um pedido em cada", { timeout: 90_000 }
     m.H.tropeco = (c) => (c.includes("/rpc/sessao_") ? new Response("{}", { status: 503 }) : null);
     for (let i = 0; i < 2; i++) {
       const v = await nav.ir(`${m.web.hub}/conta`, { cabecalhos: { accept: "text/html" } });
-      expect([v.status, titulo(v)]).toEqual([503, "Não consegui abrir agora"]);
+      expect([v.status, titulo(v)]).toEqual([503, "Não consegui agora"]);
     }
     // Entrar também não finge que deu certo: sem onde guardar, não há cookie.
     const semBanco = await fetch(`${m.web.hub}/login`, { method: "POST", body: new URLSearchParams({ nick: "ana_teste", senha: CADASTRO }), redirect: "manual" });
@@ -267,7 +268,7 @@ describe("o mesmo percurso no pacote montado para a Vercel", { timeout: 90_000 }
   let m: MundoDasTelas;
   beforeAll(async () => {
     // As chaves do ensaio são curtas; a entrada da Vercel exige 16 caracteres.
-    m = await subirMundo({ copias: 2, fabrica: await fabricaDaVercel(), chavesLongas: true });
+    m = await subirMundo({ copias: 2, fabrica: await fabricaDaVercel(), chavesLongas: true, voltaDeVerdade: true });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
   }, 90_000);
   afterAll(() => {
@@ -278,7 +279,26 @@ describe("o mesmo percurso no pacote montado para a Vercel", { timeout: 90_000 }
     await percurso(m);
     for (const r of ["estilo.css", "tela.js", "anton.woff"]) expect((await fetch(`${m.web.hub}/recursos/${r}`)).status, r).toBe(200);
   });
+  it("quem já consentiu entra de novo: o Auth devolve só o endereço de volta, e o Hub o reconhece", async () => {
+    await m.limpar();
+    await m.pessoa("ana_teste", { criouSenha: true, conta: { a: "nova" } });
+    const nav = new Navegador();
+    const ida = await m.ir(nav, `${m.web.a}/entrar`);
+    const primeira = await m.entrar(nav, "ana_teste", CADASTRO, new URL(ida.url).searchParams.get("next")!);
+    expect(primeira.texto).toContain("logado: ");
+    const consentimentos = () => m.um<number>(m.H.db, "select count(*)::int from auth.oauth_consents");
+    expect(await consentimentos()).toBe(1);
+    for (let i = 0; i < 2; i++) {
+      await m.ir(nav, `${m.web.a}/sair`, { metodo: "POST", formulario: {} });
+      expect((await nav.ir(`${m.web.a}/`)).texto).not.toContain("logado: ");
+      const denovo = await m.ir(nav, `${m.web.a}/entrar`); // continua dentro do Hub: sem senha e sem nova pergunta
+      expect(titulo(denovo), `volta ${i + 2}`).not.toBe("Sem acesso a este sistema");
+      expect(denovo.texto).toContain("logado: ");
+    }
+    expect(await consentimentos()).toBe(1);
+  });
   it("o que se faz depois termina antes da resposta: quando ela chega, o sistema já sabe", async () => {
+    await m.limpar();
     const { nav } = await m.daEquipe("outro_time");
     const p = await m.pessoa("ana_teste", { criouSenha: true });
     const pedir = (rota: string, json: unknown) => nav.ir(`${m.web.hub}${rota}`, { metodo: "POST", json });

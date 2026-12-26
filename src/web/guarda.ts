@@ -25,7 +25,7 @@ export const armarioNoBanco =
 type Situacao = "livre" | "fazendo" | "feito";
 /** As mesmas funções, na memória deste processo. */
 export function armarioNaMemoria(): Armario {
-  const sessoes = new Map<string, { dados: string; versao: number; erros: number; vence: number; guardados?: Passageiro<{ dados: string; situacao: Situacao }> }>();
+  const sessoes = new Map<string, { dados: string; versao: number; erros: number; devolvidas: number; vence: number; guardados?: Passageiro<{ dados: string; situacao: Situacao }> }>();
   const daqui = (s: unknown) => Date.now() + Number(s) * 1000;
   const viva = (id: unknown) => {
     const s = sessoes.get(String(id));
@@ -37,13 +37,14 @@ export function armarioNaMemoria(): Armario {
     sessao_criar: (a) => {
       for (const [id, s] of sessoes) if (s.vence <= Date.now()) sessoes.delete(id);
       if (a.p_no_lugar_de) sessoes.delete(String(a.p_no_lugar_de));
-      sessoes.set(String(a.p_id), { dados: String(a.p_dados), versao: 1, erros: 0, vence: daqui(a.p_validade_s) });
+      sessoes.set(String(a.p_id), { dados: String(a.p_dados), versao: 1, erros: 0, devolvidas: 0, vence: daqui(a.p_validade_s) });
       return true;
     },
     sessao_gravar: (a) => { const s = viva(a.p_id); if (s?.versao !== a.p_versao) return false; s!.dados = String(a.p_dados); s!.versao++; return true; },
     sessao_apagar: (a) => sessoes.delete(String(a.p_id)),
     sessao_tentar: (a) => { const s = viva(a.p_id); return s ? ++s.erros : null; },
     sessao_acertou: (a) => { const s = viva(a.p_id); if (s) s.erros = a.p_todas ? 0 : Math.max(s.erros - 1, 0); return null; },
+    sessao_devolver: (a) => { const s = viva(a.p_id); if (!s || s.devolvidas >= 20) return false; s.devolvidas++; s.erros = Math.max(s.erros - 1, 0); return true; },
     guardado_por: (a) => {
       const s = viva(a.p_sessao);
       (s && (s.guardados ??= new Passageiro(Number(a.p_validade_s) * 1000, Number(a.p_maximo))))?.guardar(String(a.p_id), { dados: String(a.p_dados), situacao: "livre" });
@@ -127,6 +128,7 @@ export class Guarda {
   apagar = (numero: string) => this.armario<boolean>("sessao_apagar", { p_id: this.resumo(numero) });
   tentar = (numero: string) => this.armario<number | null>("sessao_tentar", { p_id: this.resumo(numero) });
   acertou = (numero: string, todas: boolean) => this.armario<null>("sessao_acertou", { p_id: this.resumo(numero), p_todas: todas });
+  devolver = (numero: string) => this.armario<boolean>("sessao_devolver", { p_id: this.resumo(numero) });
 
   /** O que vale uma vez só, na sessão deste número. */
   guardados(numero: string | null): Guardados {

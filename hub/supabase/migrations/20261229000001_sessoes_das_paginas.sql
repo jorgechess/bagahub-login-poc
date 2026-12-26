@@ -15,6 +15,8 @@ create table public.paginas_sessoes (
   versao    int not null default 1,
   -- Tentativas de senha e de código sem acertar.
   erros     int not null default 0,
+  -- Tentativas devolvidas porque ninguém chegou a conferir (o Auth no limite ou fora do ar).
+  devolvidas int not null default 0,
   criada_em timestamptz not null default now(),
   vence_em  timestamptz not null
 );
@@ -99,6 +101,14 @@ language sql security definer set search_path = public as $$
   update paginas_sessoes set erros = case when p_todas then 0 else greatest(erros - 1, 0) end where id = p_id;
 $$;
 
+-- Ninguém conferiu: a tentativa não conta. No máximo 20 por sessão: provocar falhas não vira tentativa sem limite.
+create function public.sessao_devolver(p_id text) returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  update paginas_sessoes set erros = greatest(erros - 1, 0), devolvidas = devolvidas + 1 where id = p_id and devolvidas < 20;
+  return found;
+end $$;
+
 -- Falso = a sessão já não existe. Guarda poucos: o mais antigo sai para o novo entrar.
 create function public.guardado_por(p_sessao text, p_id text, p_dados text, p_validade_s int, p_maximo int default 40) returns boolean
 language plpgsql security definer set search_path = public as $$
@@ -153,10 +163,10 @@ begin
 end $$;
 
 revoke execute on function public.paginas_limpar(), public.sessao_ler(text), public.sessao_criar(text, text, int, text), public.sessao_gravar(text, text, int),
-  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.guardado_por(text, text, text, int, int),
+  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.sessao_devolver(text), public.guardado_por(text, text, text, int, int),
   public.guardado_ver(text, text), public.guardado_tirar(text, text), public.guardado_comecar(text, text), public.guardado_terminar(text, text, text),
   public.paginas_de_vez_em_quando(text, int) from public, anon, authenticated, service_role;
 grant execute on function public.paginas_limpar(), public.sessao_ler(text), public.sessao_criar(text, text, int, text), public.sessao_gravar(text, text, int),
-  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.guardado_por(text, text, text, int, int),
+  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.sessao_devolver(text), public.guardado_por(text, text, text, int, int),
   public.guardado_ver(text, text), public.guardado_tirar(text, text), public.guardado_comecar(text, text), public.guardado_terminar(text, text, text),
   public.paginas_de_vez_em_quando(text, int) to service_role;

@@ -79,7 +79,7 @@ drop function if exists
 drop table if exists public.paginas_guardados, public.paginas_sessoes, public.paginas_vezes;
 drop function if exists
   public.paginas_limpar(), public.sessao_ler(text), public.sessao_criar(text, text, int, text), public.sessao_gravar(text, text, int),
-  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.guardado_por(text, text, text, int, int),
+  public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.sessao_devolver(text), public.guardado_por(text, text, text, int, int),
   public.guardado_ver(text, text), public.guardado_tirar(text, text), public.guardado_comecar(text, text), public.guardado_terminar(text, text, text),
   public.paginas_de_vez_em_quando(text, int);
 

@@ -147,7 +147,7 @@ const ERROS_GERAIS: Record<ErroGeral, [titulo: string, texto: string]> = {
   403: ["Envio recusado", "Ele veio de outro endereço. Abra a página por aqui e tente de novo."],
   404: ["Página não encontrada", "Confira o endereço ou volte ao início."],
   500: ["Algo falhou aqui", "Espere um minuto e tente de novo."],
-  503: ["Não consegui abrir agora", "Espere um minuto e tente de novo."],
+  503: ["Não consegui agora", "Espere um minuto e tente de novo."],
 };
 /** A página dos erros que nenhuma tela trata. `esboco`: o nome do sistema, quando o erro é dele. */
 export const paginaDeErro = (esboco?: string) => (res: Resposta, status: ErroGeral) => {

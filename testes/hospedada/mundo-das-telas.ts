@@ -31,8 +31,9 @@ export type Fabrica = { hub: (cfg: ConfigHub) => Copia | Promise<Copia>; sistema
 /**
  * `copias`: quantas cópias de cada servidor. Atendem uma depois da outra, no mesmo endereço: dois pedidos seguidos da mesma
  * pessoa nunca caem na mesma. `sessao`: "memoria" é cada cópia com a sua, como era antes. `fabrica`: de onde vêm as cópias.
+ * `voltaDeVerdade`: o Auth de cada sistema volta no endereço dele, como no ar. Sem ela, no endereço fixo da prova.
  * `portasFixas`: a volta do login no Sistema A atende no endereço cadastrado, como um navegador de verdade precisa. */
-export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean; copias?: number; sessao?: "memoria"; fabrica?: Fabrica; chavesLongas?: boolean } = {}) {
+export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean; copias?: number; sessao?: "memoria"; fabrica?: Fabrica; chavesLongas?: boolean; voltaDeVerdade?: boolean } = {}) {
   const fim = op.chavesLongas ? "-de-mentira-longa" : "";
   const fabrica = op.fabrica ?? { hub: criarHub, sistema: criarSistema };
   const chaveDaSessao = op.sessao === "memoria" ? undefined : randomBytes(32);
@@ -66,10 +67,12 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
   for (const s of ["a", "b"] as const) S[s].api = await escutar(ponte((u, i) => S[s].buscar(u, i)), op.portasFixas ? PORTAS[s].api : 0);
 
   const web = { hub: "", a: "", b: "" };
-  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: `sb_s${fim}`, hubParaSistema: { a: `do-hub-a${fim}`, b: `do-hub-b${fim}` }, webDoSistema: { a: "", b: "" }, modoTeste: true, chaveDaSessao };
+  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: `sb_s${fim}`, hubParaSistema: { a: `do-hub-a${fim}`, b: `do-hub-b${fim}` }, webDoSistema: { a: "", b: "" }, voltaDoSistema: {} as Partial<Record<Sistema, string>>, modoTeste: true, chaveDaSessao };
   for (const s of ["a", "b"] as const) {
     const cliente = (await h.query<{ c: string }>("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $2, gen_random_uuid(), $3) returning client_id c", [s, nomes[s], hashDaChave(`chave-${s}${fim}`)])).rows[0]!.c;
-    S[s].hub = { auth: H, cliente, volta: retornoDoSistema(s) };
+    const volta = op.voltaDeVerdade ? `${S[s].api}/auth/v1/callback` : retornoDoSistema(s);
+    if (op.voltaDeVerdade) cfgHub.voltaDoSistema[s] = volta;
+    S[s].hub = { auth: H, cliente, volta };
     web[s] = cfgHub.webDoSistema[s] = await abrirFrente(s);
     const cfg = { sistema: s, nome: nomes[s], api: S[s].api, web: web[s], anon: "sb_p", servico: `sb_s${fim}`, hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}${fim}`, segredoDoHub: `do-hub-${s}${fim}`, modoTeste: true, vigiaS: 3600, chaveDaSessao };
     await subirCopias(s, () => fabrica.sistema(cfg));

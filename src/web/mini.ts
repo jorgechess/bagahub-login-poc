@@ -4,6 +4,7 @@
 // A resposta só sai depois de a sessão estar gravada. Senão o pedido seguinte, noutra cópia, a leria como era antes.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Tokens } from "../lib/supabase.ts";
+import { NaoRespondeu } from "./firme.ts";
 import { Guarda, SessaoForaDoAr, armarioNaMemoria, type Guardados, type Lida } from "./guarda.ts";
 import type { Recurso } from "./marca.ts";
 
@@ -54,6 +55,10 @@ export interface Ctx {
    */
   tentar: () => Promise<number | null>;
   acertou: (todas?: boolean) => Promise<void>;
+  /** Ninguém chegou a conferir (o Auth no limite ou mudo): devolve a tentativa, até 20 vezes por sessão. */
+  devolver: () => Promise<void>;
+  /** A sessão deste pedido ainda existe? Falso: outro pedido entrou, saiu ou a encerrou no meio deste. */
+  continua: () => Promise<boolean>;
   /** O que vale uma vez só (a senha sorteada, a página que a mostra). */
   guardados: Guardados;
   /** Trabalho que não precisa segurar a pessoa. Num servidor sempre ligado, segue depois da resposta; na Vercel, termina antes. */
@@ -195,7 +200,7 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: OpcoesDoApp =
     } catch (e) {
       // Não é "sem sessão": dizer isso desconectaria todo mundo a cada tropeço do banco.
       registrar(onde, e);
-      return erroGeral(503, "não consegui ler a sessão");
+      return erroGeral(503, "não consegui agora; espere um minuto e tente de novo");
     }
     const aberta = lida ? numero : null;
     let trocou = false;
@@ -210,6 +215,8 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: OpcoesDoApp =
       },
       tentar: async () => (aberta ? guarda.tentar(aberta) : null),
       acertou: async (todas = false) => void (aberta && (await guarda.acertou(aberta, todas))),
+      devolver: async () => void (aberta && (await guarda.devolver(aberta))),
+      continua: async () => aberta !== null && (await guarda.ler(aberta)) !== null,
       guardados: guarda.guardados(aberta),
       depois: (trabalho) => void trabalhos.push(trabalho().catch((e: unknown) => registrar(`${onde}, depois`, e))),
       corpo: async () => Object.fromEntries(new URLSearchParams(await lerCorpo(req))),
@@ -229,7 +236,7 @@ export function criarApp(nomeDoCookie: string, seguro = false, op: OpcoesDoApp =
       res.cabecalhos.delete("set-cookie");
       falhou = new SessaoForaDoAr();
     }
-    if (falhou) return falhou instanceof SessaoForaDoAr ? erroGeral(503, "não consegui guardar a sessão") : erroGeral(500, "falha interna");
+    if (falhou) return falhou instanceof SessaoForaDoAr || falhou instanceof NaoRespondeu ? erroGeral(503, "não consegui agora; espere um minuto e tente de novo") : erroGeral(500, "falha interna");
     return pronta;
 
     async function gravar(s: Sessao): Promise<void> {
