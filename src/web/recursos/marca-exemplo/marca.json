@@ -1,0 +1,8 @@
+{
+  "nome": "ExemploHub",
+  "time": "Exemplo",
+  "letreiro": "Hub",
+  "portal": null,
+  "logo": { "arquivo": "logo.svg", "largura": 312, "altura": 144 },
+  "icone": "icone.svg"
+}

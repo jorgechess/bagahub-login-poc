@@ -15,10 +15,14 @@ import { atender } from "../vigia/pedido.ts";
 import { criarVigiaDoSistema, naoVirou, type EstadoNoHub } from "../vigia/sistema.ts";
 import { donoDoToken, ehEmbaralhado, ehUuid, embaralhar, enderecoQueNaoExiste, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, segredoAleatorio, temperoDe } from "../lib/regras.ts";
 import { buscarUsuario } from "../lib/supabase.ts";
-import { criarApp, html, json, redirecionar, texto, type App, type Ctx } from "./mini.ts";
+import { marca, recursos } from "./marca.ts";
+import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
+import { EQUIPE, ajuda, botao, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, formulario, guia, h, link, motivo, naipes, recado, responder, type Html } from "./pagina.ts";
 
 export interface ConfigSistema {
   sistema: Sistema;
+  /** Como a pessoa conhece este sistema. Sem ele, "Sistema A" ou "Sistema B". */
+  nome?: string;
   api: string;
   web: string;
   anon: string;
@@ -79,7 +83,8 @@ const FIM_DO_APARELHO: Record<string, { status: number; aviso: string }> = {
 };
 
 export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
-  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"));
+  const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos });
+  const nome = cfg.nome ?? `Sistema ${cfg.sistema.toUpperCase()}`;
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
@@ -120,7 +125,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
    * Passo 9: a cada entrada (e a cada ligação), compara a conta que entrou com a conta que o time confirmou.
    * Identidade do Hub que não confere é desfeita e a sessão é encerrada.
    */
-  async function conferirEntrada(tokens: Tokens): Promise<{ ok: boolean; motivo?: string }> {
+  async function conferirEntrada(tokens: Tokens): Promise<{ ok: boolean; motivo?: string; hubMudo?: boolean }> {
     const u = await auth.usuario(tokens.access_token);
     if (!u.ok) return { ok: false, motivo: "sessão inválida" };
     const userId = u.corpo.id;
@@ -132,7 +137,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const estados = new Map<string, EstadoNoHub>();
     for (const i of doHub) {
       const e = await estadoNoHub(subDe(i));
-      if (!e) return { ok: false, motivo: "o Hub não respondeu; tente de novo" };
+      if (!e) return { ok: false, hubMudo: true };
       estados.set(subDe(i), e);
       if (!(e.estado_da_ligacao === "confirmada" && e.conta_ref === userId)) erradas.push(i);
     }
@@ -243,19 +248,55 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
   const lerRegistros = (acesso: string) => new Dados(cfg.api, cfg.anon, acesso).ler<{ texto: string }>("registros", "select=texto&order=id");
 
+  // ------------------------------------------------------------------------------------------------- telas
+  // Esboços: o visual final destas telas é o do próprio sistema. O que vale aqui são os textos e quando cada uma aparece.
+
+  const tela = (c: Ctx, status: number, titulo: string, corpo: Html) => responder(c.res, status, { titulo, esboco: nome, corpo: h`<h1>${titulo}</h1>${corpo}` });
+  const recusa = (c: Ctx, status: number, titulo: string, porque: string, mais?: Html) => tela(c, status, titulo, h`${motivo(porque)}${mais}<div class="acoes">${link("Voltar", "/")}</div>`);
+
+  /** A reserva está ligada? Quem diz é o banco. Se ele não souber dizer, a entrada é a de todo dia. */
+  async function reservaLigada(): Promise<boolean> {
+    const r = await banco.rpc<boolean>("reserva_ligada", {}).catch(() => null);
+    return r?.ok === true && r.corpo === true;
+  }
+  /** Entrar: os dois caminhos, ou, com o Hub fora do ar, só o login direto. O erro é sempre o mesmo, exista a conta ou não. */
+  async function telaDeEntrar(c: Ctx, status = 200, erro?: { identificador: string }): Promise<void> {
+    const emergencia = await reservaLigada();
+    const noErro = erro !== undefined;
+    const porEmail = cfg.sistema === "b" && !emergencia;
+    const identificador = erro?.identificador.slice(0, 200);
+    const entrar = formulario("/entrar-antigo", [
+      noErro && recado(`${porEmail ? "E-mail" : "Nick"} ou senha incorretos.`, emergencia ? "Confira os dois e tente de novo." : `Confira os dois e tente de novo. Se já foi avisado para usar o ${marca.nome}, entre por ele, aqui embaixo.`),
+      campoDoNick({ nome: "identificador", rotulo: porEmail ? "E-mail" : "Nick", valor: identificador, noErro, foco: noErro && !identificador }),
+      campoDeSenha({ auto: "current-password", ultimo: true, noErro, foco: noErro && !!identificador }),
+      botao("Entrar"),
+    ]);
+    if (emergencia) {
+      return tela(c, status, "Entre direto por aqui", h`${guia(`O ${marca.nome} está fora do ar. Entre com o seu nick e a sua senha do ${marca.nome}.`)}${entrar}
+        ${depois(`Nunca entrou no ${curto(nome)} pelo ${marca.nome}?`, `Use a senha de sempre do ${curto(nome)}. Não tem uma? Fale com ${EQUIPE}.`)}
+        ${depois("Trocou a senha há pouco e não entra?", `Fale com ${EQUIPE}.`)}`);
+    }
+    tela(c, status, `Entrar no ${curto(nome)}`, h`${entrar}<section class="bloco"><h2>Já foi avisado para usar o ${marca.nome}?</h2>${ajuda("Entre com o nick e a senha de lá.")}<a class="botao botao--hub" href="/entrar">${naipes("")}Entrar com ${marca.nome}</a></section>`);
+  }
+  const telaDoHubMudo = (c: Ctx) => tela(c, 403, `O ${marca.nome} não respondeu`, h`${motivo("Você ainda não entrou. Espere um minuto e tente de novo.")}<div class="acoes">${link("Tentar de novo", "/entrar")}</div>`);
+  /** O Hub atende? Qualquer resposta que não seja erro de servidor conta: aqui só se escolhe o texto da tela. */
+  async function hubAtende(): Promise<boolean> {
+    if (hubCortado) return false;
+    return fetch(`${cfg.hubApi}/auth/v1/health`, { headers: { apikey: cfg.hubAnon }, signal: AbortSignal.timeout(4000) }).then((r) => r.status < 500, () => false);
+  }
+
   app.get("/", async (c) => {
     const s = await sessaoConferida(c);
-    if (!s) return html(c.res, 200, `Sistema ${cfg.sistema.toUpperCase()} (prova)`, `<p id="quem">sem sessão</p><a href="/entrar">Entrar com Hub</a>`);
+    if (!s) return telaDeEntrar(c);
     if (s.linha && !s.linha.ativo) {
       c.sessao.tokens = undefined;
-      return html(c.res, 403, "Sem acesso", `<p id="erro">Seu acesso a este sistema foi retirado.</p>`);
+      return tela(c, 403, `Seu acesso ao ${curto(nome)} foi retirado`, motivo(`Se acha que foi engano, fale com ${EQUIPE}.`));
     }
     const r = await lerRegistros(s.acesso);
-    if (!r.ok) return html(c.res, 502, "Erro", `<p id="erro">O banco não respondeu.</p>`);
-    const itens = r.corpo.map((l) => `<li class="registro">${texto(l.texto)}</li>`).join("");
+    if (!r.ok) return recusa(c, 502, "Erro", "O banco não respondeu.");
     // O convite para ligar ao Hub só aparece para quem o time liberou (ou virou e ainda não ligou).
     const temIdentidade = s.soOBanco && s.situacao !== "liberado" ? true : (await identidadesHub(s.userId)).length > 0;
-    html(c.res, 200, `Sistema ${cfg.sistema.toUpperCase()} (prova)`, `<p id="quem">logado: ${texto(s.userId)}</p><ul>${itens}</ul>${temIdentidade ? "" : `<a href="/ligar">Ligar ao Hub</a>`}`);
+    tela(c, 200, nome, h`<p id="quem">logado: ${s.userId}</p><ul>${r.corpo.map((l) => h`<li class="registro">${l.texto}</li>`)}</ul>${!temIdentidade && h`<p><a href="/ligar">Ligar ao ${marca.nome}</a></p>`}${formulario("/sair", botao("Sair"))}`);
   });
 
   // A "página" que os testes de tempo consultam: passa pela consulta (F3) e lê com o token da pessoa.
@@ -289,18 +330,18 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
 
   app.get("/ligar", async (c) => {
     const s = await sessaoConferida(c);
-    if (!s) return html(c.res, 401, "Entre primeiro", `<p id="erro">Entre no sistema para ligar ao Hub.</p>`);
-    if (s.soOBanco && s.situacao !== "liberado") return html(c.res, 403, "Ainda não", `<p id="erro">Este sistema ainda não abriu a entrada pelo Hub para você. Use o login de sempre.</p>`);
+    if (!s) return recusa(c, 401, "Entre primeiro", `Entre no sistema para ligar ao ${marca.nome}.`);
+    if (s.soOBanco && s.situacao !== "liberado") return recusa(c, 403, "Ainda não", `Este sistema ainda não abriu a entrada pelo ${marca.nome} para você. Use o login de sempre.`);
     const pkce = novoPkce();
     const r = await auth.urlLigar(s.acesso, PROVEDOR_HUB, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return html(c.res, 400, "Não ligou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!r.ok || !r.corpo.url) return recusa(c, 400, "Não ligou", JSON.stringify(r.corpo));
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);
   });
 
   // A recusa do Auth não diz de quem é a conta; a saída para quem ainda não foi liberado vai em toda recusa.
-  const AJUDA = `<p id="ajuda">Se este sistema ainda não abriu o Hub para você, use o login de sempre.</p>`;
+  const AJUDA = guia(`Se este sistema ainda não abriu o ${marca.nome} para você, use o login de sempre.`);
 
   app.get("/auth/retorno", async (c) => {
     const codigo = c.url.searchParams.get("code");
@@ -309,7 +350,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     if (!codigo || !c.sessao.verificador) {
       // O Auth recusou antes de dar o código (por exemplo, o banco não aceitou a identidade). Mostra o
       // motivo que ele deu, com o código do erro. Não dispara a faxina: sem código não nasceu nada.
-      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}${codigoDoErro ? ` [${texto(codigoDoErro)}]` : ""}</p>${AJUDA}`);
+      if (erro && !(await hubAtende())) return telaDoHubMudo(c);
+      return recusa(c, 403, "Não entrou", `${erro ?? "retorno sem código"}${codigoDoErro ? ` [${codigoDoErro}]` : ""}`, AJUDA);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
@@ -317,7 +359,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       // O gancho do token recusou (ou o código não valia). Se a recusa foi por identidade errada na conta,
       // ela sai agora, sem esperar a volta do vigia. Com limite de frequência: esta rota é aberta.
       await faxinaPedidaDeFora();
-      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>${AJUDA}`);
+      return recusa(c, 403, "Não entrou", JSON.stringify(r.corpo), AJUDA);
     }
     // O token do Hub que veio junto permite ler a conta da pessoa no Hub (GET /user), com as identidades
     // que ela ligou: não é guardado.
@@ -325,7 +367,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const conf = await conferirEntrada(tokens);
     if (!conf.ok) {
       c.sessao.tokens = undefined;
-      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(conf.motivo ?? "não conferiu")}</p>`);
+      return conf.hubMudo ? telaDoHubMudo(c) : recusa(c, 403, "Não entrou", conf.motivo ?? "não conferiu");
     }
     c.trocarSessao({ tokens });
     redirecionar(c.res, "/");
@@ -344,7 +386,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       if (achado) email = (await buscarUsuario(cfg.api, cfg.servico, achado.id))?.email ?? email;
     }
     const r = await auth.senha(email, f.senha ?? "");
-    if (!r.ok) return html(c.res, 401, "Não entrou", `<p id="erro">Não foi possível entrar. Use "Entrar com Hub".</p>`);
+    if (!r.ok) return telaDeEntrar(c, 401, { identificador: ident });
     c.trocarSessao({ tokens: { access_token: r.corpo.access_token, refresh_token: r.corpo.refresh_token } });
     redirecionar(c.res, "/");
   });
@@ -661,44 +703,41 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   // ------------------------------------------------------------------------- a segunda etapa do time deste sistema
   // Qualquer conta pode ligar. Ela só dá poder a quem está na lista do time, e só o aparelho que foi conferido.
 
+  const pedirCodigo = (rotulo: string, erro?: string) => formulario("/conta/duas-etapas/confirmar", [campoDoCodigo(rotulo, erro), botao("Confirmar")]);
+
   app.get("/conta/duas-etapas", async (c) => {
     const acesso = c.sessao.tokens?.access_token;
     const u = acesso ? await auth.usuario(acesso) : null;
-    if (!acesso || !u?.ok) return html(c.res, 401, "Entre primeiro", `<p id="erro">Entre no sistema com o seu login de sempre.</p>`);
+    if (!acesso || !u?.ok) return recusa(c, 401, "Entre primeiro", "Entre no sistema com o seu login de sempre.");
     const ligada = (u.corpo.factors ?? []).some((x) => x.status === "verified");
     const time = (await new Dados(cfg.api, cfg.anon, acesso).rpc<boolean>("eh_do_time", {})).corpo === true;
-    html(c.res, 200, "Segunda etapa do time", `<p id="papel">nesta sessão: ${time ? "time" : "sem poder de time"}</p>${
-      ligada
-        ? `<form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código do celular"><button>Confirmar</button></form>`
-        : `<form method="post" action="/conta/duas-etapas/ligar"><button>Ligar no meu celular</button></form>`
-    }`);
+    tela(c, 200, "Segunda etapa do time", h`<p id="papel">nesta sessão: ${time ? "time" : "sem poder de time"}</p>${ligada ? pedirCodigo("Código do celular") : formulario("/conta/duas-etapas/ligar", botao("Ligar no meu celular"))}`);
   });
 
   app.post("/conta/duas-etapas/ligar", async (c) => {
     const acesso = c.sessao.tokens?.access_token;
-    if (!acesso) return html(c.res, 401, "Entre primeiro", `<p id="erro">Entre no sistema com o seu login de sempre.</p>`);
+    if (!acesso) return recusa(c, 401, "Entre primeiro", "Entre no sistema com o seu login de sempre.");
     const r = await auth.ligarFator(acesso, `aparelho-${segredoAleatorio(4)}`);
-    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return html(c.res, 400, "Não ligou", `<p id="erro">Não consegui ligar a segunda etapa. Se você já tem uma e perdeu o celular, fale com um colega do time.</p>`);
+    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return recusa(c, 400, "Não ligou", "Não consegui ligar a segunda etapa. Se você já tem uma e perdeu o celular, fale com um colega do time.");
     c.sessao.fatorNovo = r.corpo.id;
-    html(c.res, 200, "Ligar a segunda etapa", `<p>Ponha esta chave no aplicativo de códigos do celular:</p><p id="chave">${texto(r.corpo.totp.secret)}</p>
-      <form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código que apareceu"><button>Confirmar</button></form>`);
+    tela(c, 200, "Ligar a segunda etapa", h`${guia("Ponha esta chave no aplicativo de códigos do celular:")}<p class="segredo" id="chave">${r.corpo.totp.secret}</p>${pedirCodigo("Código que apareceu")}`);
   });
 
   app.post("/conta/duas-etapas/confirmar", async (c) => {
     const acesso = c.sessao.tokens?.access_token;
-    if (!acesso) return html(c.res, 401, "Entre primeiro", `<p id="erro">Entre no sistema com o seu login de sempre.</p>`);
+    if (!acesso) return recusa(c, 401, "Entre primeiro", "Entre no sistema com o seu login de sempre.");
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
-    if (!fator) return html(c.res, 400, "Não confirmou", `<p id="erro">Ligue a segunda etapa primeiro.</p>`);
+    if (!fator) return recusa(c, 400, "Não confirmou", "Ligue a segunda etapa primeiro.");
     const codigo = ((await c.corpo()).codigo ?? "").trim();
     const d = /^\d{6}$/.test(codigo) ? await auth.desafiarFator(acesso, fator) : null;
     const r = d?.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
     if (!r?.ok || !r.corpo.access_token) {
       // Cinco erros, e a sessão acaba aqui e no Auth: chutar o código exige acertar a senha de novo a cada cinco.
       c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
-      if (c.sessao.errosDeSenha < 5) return html(c.res, 400, "Não confirmou", `<p id="erro">O código não confere.</p>`);
+      if (c.sessao.errosDeSenha < 5) return tela(c, 400, "Não confirmou", pedirCodigo("Código do celular", "O código não confere."));
       await auth.sairDaqui(acesso);
       c.trocarSessao();
-      return html(c.res, 401, "Não confirmou", `<p id="erro">Erros demais. Entre de novo.</p>`);
+      return recusa(c, 401, "Não confirmou", "Erros demais. Entre de novo.");
     }
     c.trocarSessao({ tokens: { access_token: r.corpo.access_token, refresh_token: r.corpo.refresh_token } });
     redirecionar(c.res, "/conta/duas-etapas");

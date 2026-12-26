@@ -2,6 +2,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { Tokens } from "../lib/supabase.ts";
+import type { Recurso } from "./marca.ts";
 
 export interface Sessao {
   tokens?: Tokens;
@@ -35,12 +36,25 @@ export interface Ctx {
 
 export type Rota = (c: Ctx) => Promise<void> | void;
 
-const escapar = (s: string) => s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+/**
+ * Vão em toda resposta. A página só carrega o que este servidor serve, não abre dentro de outra e só envia formulário para
+ * cá. form-action vale também para os redirecionamentos depois do envio: quem precisa sair daqui logo após um formulário
+ * passa por uma página (seguirPara, em pagina.ts). Referrer-Policy: com "no-referrer" o navegador mandaria Origin "null"
+ * nos nossos próprios formulários, e a conferência de baixo os recusaria.
+ */
+const PROTECOES = {
+  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "same-origin",
+};
 
-export function html(res: ServerResponse, status: number, titulo: string, corpo: string): void {
-  res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-  res.end(`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>${escapar(titulo)}</title><body><h1>${escapar(titulo)}</h1>${corpo}</body></html>`);
-}
+/** O pedido veio de uma página de outro endereço? Navegador sempre manda Origin num envio; sem ele, é um servidor. */
+const veioDeOutroSite = (req: IncomingMessage, origem: string) => {
+  const o = req.headers.origin;
+  return o !== undefined ? o !== new URL(origem).origin : ["cross-site", "same-site"].includes(String(req.headers["sec-fetch-site"]));
+};
+
 export function json(res: ServerResponse, status: number, corpo: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(corpo));
@@ -49,7 +63,6 @@ export function redirecionar(res: ServerResponse, para: string): void {
   res.writeHead(302, { location: para, "cache-control": "no-store" });
   res.end();
 }
-export const texto = escapar;
 
 async function lerCorpo(req: IncomingMessage): Promise<string> {
   const partes: Buffer[] = [];
@@ -75,8 +88,12 @@ function objetoDe(t: string): Record<string, unknown> {
   return v as Record<string, unknown>;
 }
 
-/** `seguro`: a página é servida por HTTPS, e o cookie só viaja por ele. */
-export function criarApp(nomeDoCookie: string, seguro = false) {
+/**
+ * `seguro`: a página é servida por HTTPS, e o cookie só viaja por ele.
+ * `origem`: o endereço deste servidor. Com ele, envio que veio de página de outro endereço é recusado. O cookie
+ * (SameSite=Lax) já não viaja de outro site; esta conferência pega também o endereço vizinho, do mesmo domínio.
+ */
+export function criarApp(nomeDoCookie: string, seguro = false, op: { origem?: () => string; recursos?: ReadonlyMap<string, Recurso> } = {}) {
   const rotas = new Map<string, Rota>();
   const sessoes = new Map<string, Sessao>();
 
@@ -99,8 +116,16 @@ export function criarApp(nomeDoCookie: string, seguro = false) {
 
   const servidor: Server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    for (const [nome, valor] of Object.entries(PROTECOES)) res.setHeader(nome, valor);
+    const recurso = req.method === "GET" ? op.recursos?.get(url.pathname) : undefined;
+    if (recurso) {
+      // Antes da sessão: arquivo público não cria nem troca cookie.
+      res.writeHead(200, { "content-type": recurso.tipo, "cache-control": "public, max-age=3600" });
+      return void res.end(recurso.corpo);
+    }
     const rota = rotas.get(`${req.method} ${url.pathname}`);
     if (!rota) return json(res, 404, { erro: "rota não existe" });
+    if (req.method !== "GET" && op.origem && veioDeOutroSite(req, op.origem())) return json(res, 403, { erro: "pedido de outro endereço" });
     let { id, s } = sessaoDe(req, res);
     const ctx: Ctx = {
       req,

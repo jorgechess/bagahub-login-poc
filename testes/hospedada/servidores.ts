@@ -94,7 +94,8 @@ export class SupabaseLocal {
       sql = `select to_jsonb(r) as r from public.${alvo.slice(4)}(${Object.entries(corpo).map(([n, v]) => `${n} => ${lit(v)}`).join(",")}) r`;
     } else {
       const q = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "on_conflict"].includes(k));
-      const onde = q.map(([k, v]) => {
+      const onde = q.map(([chave, v]) => {
+        const k = chave.replace(/^([a-z_]+)->>([a-z_]+)$/, "($1->>'$2')"); // campo dentro de um jsonb, como a API de dados aceita
         if (v === "is.null" || v === "not.is.null") return `${k} ${v === "is.null" ? "is null" : "is not null"}`;
         const [, op, valor] = /^([a-z]+)\.([\s\S]*)$/.exec(v)!;
         return op === "eq" ? `${k}::text = ${lit(valor)}` : `${k} ${{ ilike: "ilike", lt: "<", lte: "<=", gt: ">" }[op!]!} ${lit(valor)}`;
@@ -214,6 +215,7 @@ export class SupabaseLocal {
     if (rota === "/oauth/authorize") {
       const id = randomUUID();
       this.pedidos.set(id, { cliente: q.get("client_id")!, volta: q.get("redirect_uri")!, state: q.get("state")! });
+      await this.db.query("insert into auth.oauth_authorizations (authorization_id, client_id) values ($1, $2)", [id, q.get("client_id")]);
       return ir(`${this.web}/oauth/consent?authorization_id=${id}`);
     }
     // Daqui em diante, só com sessão viva.

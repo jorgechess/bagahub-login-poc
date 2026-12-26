@@ -6,7 +6,9 @@ import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, ende
 import type { Destino } from "../vigia/aviso.ts";
 import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
-import { criarApp, html, json, redirecionar, texto, type App, type Ctx } from "./mini.ts";
+import { marca, recursos } from "./marca.ts";
+import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
+import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, placa, quandoFoi, recado, responder, secao, solto, type Html } from "./pagina.ts";
 
 export { depoisDaTentativa } from "../vigia/hub.ts";
 
@@ -40,15 +42,19 @@ const PAPEIS_NO_SISTEMA = ["jogador", "coach", "admin"];
 /** Quantas vezes errar a senha atual, ou o código do celular, antes de a sessão acabar. */
 const ERROS_ATE_SAIR = 5;
 
-/** O que dizer a quem está entrando quando o sistema não aceitou a senha dele. Nestes casos nada mudou no sistema. */
-const PORQUE_NAO_ENTRA: Record<string, string> = {
-  nao_liberado: "Este sistema ainda não abriu a entrada pelo Hub para você. Use o login de sempre dele.",
-  bloqueada: "Seu acesso está retirado neste sistema. Fale com o time.",
-  entrada_social: "Sua conta neste sistema tem outra entrada social ligada (Google, por exemplo). Use o login de sempre dele e fale com o time.",
-  sem_conta: "Sua conta neste sistema ainda não foi confirmada. Tente de novo em instantes ou fale com o time.",
-  outra_pessoa: "Sua conta neste sistema ainda não foi confirmada. Tente de novo em instantes ou fale com o time.",
-  sem_resposta: "O sistema não respondeu, e a mudança não aconteceu nele: lá, o seu login de sempre e a sua senha de sempre continuam valendo. No Hub já vale a senha nova. Tente de novo em instantes.",
-};
+interface SistemaDoCadastro {
+  id: Sistema;
+  nome: string;
+  client_id?: string;
+}
+/** O que a conta conta sobre as mudanças da senha dela. */
+interface MudancaDaSenha {
+  em: string;
+  o_que: string;
+}
+/** Por que a pessoa não segue para o sistema quando ele não aceitou a senha dela. Nestes casos nada mudou no sistema. */
+const MOTIVOS = ["nao_liberado", "bloqueada", "entrada_social", "sem_conta", "outra_pessoa", "sem_resposta"] as const;
+type Motivo = (typeof MOTIVOS)[number];
 /** O que o time lê sobre uma senha que não é a mesma nos dois lugares. */
 const O_QUE_FALTA_NA_SENHA: Record<string, string> = {
   por_enviar: "a senha nova ainda não chegou ao sistema; o Hub continua tentando. Se a antiga vazou, retire o acesso no próprio sistema até ela chegar",
@@ -80,7 +86,7 @@ const O_QUE_FOI_FEITO: Record<string, (alvo: Record<string, unknown>) => string>
 const quando = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" });
 
 export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
-  const app = criarApp("sid_hub", cfg.web.startsWith("https://"));
+  const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos });
   const auth = new Auth(cfg.api, cfg.anon);
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
@@ -118,17 +124,143 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     }
     return p;
   }
-  /**
-   * O que aconteceu com a senha da própria pessoa nos últimos 30 dias, pelo token dela. Aparece ao entrar e na conta, e não
-   * há como dispensar: quem usasse uma provisória no lugar dela apagaria o rastro. Falhou a leitura, a tela diz.
-   */
-  async function avisoDaSenha(c: Ctx, tudo = false): Promise<string> {
-    const r = await comoAPessoa(c).rpc<{ em: string; o_que: string }[]>("historico_da_minha_senha", {});
-    if (!r.ok || !Array.isArray(r.corpo)) return `<p id="aviso-senha">Não consegui ver as últimas mudanças da sua senha.</p>`;
-    const frase: Record<string, string> = { provisoria: "alguém da equipe pôs uma senha provisória na sua conta", exigida: "a equipe mandou trocar a sua senha", trocada: "a senha foi trocada nesta conta" };
-    const linhas = r.corpo.filter((l) => tudo || l.o_que === "provisoria").map((l) => `<li>${texto(quando(l.em))}: ${frase[l.o_que] ?? texto(l.o_que)}</li>`);
-    return linhas.length === 0 ? "" : `<div id="aviso-senha"><p>${tudo ? "A sua senha, nos últimos 30 dias:" : "Atenção:"}</p><ul>${linhas.join("")}</ul><p>Se você não pediu uma senha provisória, avise um dono do Hub: quem a pôs pode ter entrado como você.</p></div>`;
+  /** O que aconteceu com a senha da própria pessoa nos últimos 30 dias, pelo token dela. Null: a leitura falhou. */
+  async function historicoDaSenha(c: Ctx): Promise<MudancaDaSenha[] | null> {
+    const r = await comoAPessoa(c).rpc<MudancaDaSenha[]>("historico_da_minha_senha", {});
+    return r.ok && Array.isArray(r.corpo) ? r.corpo : null;
   }
+  /**
+   * O alerta da senha provisória. Aparece ao criar a senha e na conta, e não há como dispensar: quem usasse uma provisória
+   * no lugar da pessoa apagaria o rastro. Falhou a leitura, a tela diz.
+   */
+  function alertaDaSenha(mudancas: MudancaDaSenha[] | null): Html | null {
+    if (!mudancas) return alerta(h`<p>Não consegui ver as últimas mudanças da sua senha.</p>`);
+    const provisorias = mudancas.filter((m) => m.o_que === "provisoria");
+    if (provisorias.length === 0) return null;
+    return alerta(h`<p><strong>A equipe definiu uma senha provisória para você</strong>${provisorias.map((m) => h`<br><time datetime="${m.em}">Em ${quandoFoi(m.em)}.</time>`)}</p><p>Se você não pediu, avise um dono do ${marca.nome}: quem criou essa senha pode ter entrado na sua conta.</p>`);
+  }
+
+  /** Os sistemas do cadastro. É daqui, e só daqui, que sai o nome que as telas mostram. */
+  async function cadastro(): Promise<SistemaDoCadastro[]> {
+    const r = await banco.ler<SistemaDoCadastro>("sistemas", "select=id,nome,client_id&ativo=eq.true");
+    if (!r.ok || !Array.isArray(r.corpo)) throw new Error(`não consegui ler os sistemas (${r.status})`);
+    return r.corpo;
+  }
+  const nomeDe = (s: Sistema, sistemas: SistemaDoCadastro[]) => sistemas.find((x) => x.id === s)?.nome || `Sistema ${s.toUpperCase()}`;
+  /** Para os textos: os nomes curtos dos sistemas em que a pessoa entra. Se não der para ler, a frase sai sem eles. */
+  async function sistemasDaPessoa(p: Pessoa): Promise<string[]> {
+    try {
+      const [sistemas, a] = await Promise.all([cadastro(), banco.ler<{ sistema_id: string }>("acessos", `select=sistema_id&pessoa_id=eq.${p.id}`)]);
+      return a.ok ? sistemas.filter((s) => a.corpo.some((x) => x.sistema_id === s.id)).map((s) => curto(s.nome)) : [];
+    } catch {
+      return [];
+    }
+  }
+  /** O sistema para onde a pessoa vai, antes de ela entrar: o banco acha o pedido de autorização e lê o cadastro. */
+  async function sistemaDoPedido(autorizacao: string | null): Promise<SistemaDoCadastro | null> {
+    if (!autorizacao) return null;
+    const r = await banco.rpc<SistemaDoCadastro | null>("sistema_do_pedido", { p_autorizacao: autorizacao }).catch(() => null);
+    return r?.ok && r.corpo && ehSistema(r.corpo.id) && typeof r.corpo.nome === "string" ? r.corpo : null;
+  }
+  /** O número do pedido de autorização que está dentro do destino, também quando ele passa pela troca de senha. */
+  function pedidoNoDestino(destino: string): string | null {
+    const u = new URL(destinoSeguro(destino), "http://interno.invalid");
+    if (u.pathname === "/trocar-senha") return pedidoNoDestino(u.searchParams.get("next") ?? "/");
+    return u.pathname === "/oauth/consent" ? u.searchParams.get("authorization_id") : null;
+  }
+  /** Começa a entrada de novo, pelo sistema: um pedido de autorização vale uma vez, e por poucos minutos. */
+  const entradaDo = (s: Sistema) => `${cfg.webDoSistema[s]}/entrar`;
+
+  // ------------------------------------------------------------------------------------------------- telas
+
+  const MINHA_CONTA = { texto: "Minha conta", para: "/conta" };
+  const VOLTAR = { texto: "Voltar", para: "/conta" };
+
+  /** Entrar. A mensagem de erro é sempre a mesma, exista o nick ou não, e marca os dois campos. */
+  async function telaDeEntrar(c: Ctx, status: number, op: { next: string; nick?: string; erro?: string; dica?: string }): Promise<void> {
+    const s = await sistemaDoPedido(pedidoNoDestino(op.next));
+    const noErro = op.erro !== undefined;
+    responder(c.res, status, {
+      titulo: "Entrar",
+      corpo: placa(
+        "Entrar",
+        s && guia(`Você vai entrar no ${s.nome}.`),
+        formulario("/login", [
+          op.erro && recado(op.erro, op.dica),
+          escondido("next", op.next),
+          campoDoNick({ valor: op.nick?.slice(0, 60), noErro, foco: noErro && !op.nick }),
+          campoDeSenha({ auto: "current-password", ultimo: true, noErro, foco: noErro && !!op.nick }),
+          botao("Entrar"),
+          depois("Esqueceu a senha?", `Fale com ${EQUIPE}. Ela cria uma senha provisória para você entrar.`),
+        ]),
+        true,
+      ),
+    });
+  }
+
+  type CampoDaTroca = "atual" | "nova" | "repetir";
+  /** Criar a senha (obrigatória) ou trocar (porque quis). O erro volta aqui, no campo dele, e nenhuma senha volta escrita. */
+  async function telaDaSenha(c: Ctx, p: Pessoa, status: number, next: string, erro?: { campo: CampoDaTroca | null; texto: string }): Promise<void> {
+    const obrigatoria = p.trocar_senha;
+    const [mudancas, nomes] = await Promise.all([historicoDaSenha(c), obrigatoria ? [] : sistemasDaPessoa(p)]);
+    const no = (campo: CampoDaTroca) => (erro?.campo === campo ? erro.texto : undefined);
+    const nosSistemas = nomes.length > 0 ? ` N${lista("no", nomes).slice(1)} também, se já entra ${nomes.length > 1 ? "neles" : "nele"} pelo ${marca.nome}.` : "";
+    const titulo = obrigatoria ? "Crie a sua senha" : "Trocar a senha";
+    responder(c.res, status, {
+      titulo,
+      topo: obrigatoria ? null : VOLTAR,
+      corpo: h`${alertaDaSenha(mudancas)}${placa(
+        titulo,
+        guia(obrigatoria ? `Outra pessoa pode conhecer a senha que você usou agora. Crie uma só sua: ela vale no ${marca.nome} e nos sistemas ligados a ele.` : `Você vai entrar de novo nos outros aparelhos.${nosSistemas}`),
+        formulario("/trocar-senha", [
+          erro?.campo === null && recado(erro.texto),
+          escondido("next", next),
+          // Para o gerenciador de senhas guardar a nova na conta certa. O servidor não o lê: quem é a pessoa diz a sessão.
+          h`<input class="oculto" type="text" name="nick" value="${p.nick}" autocomplete="username" readonly tabindex="-1" aria-hidden="true">`,
+          precisaDaAtual(c, p) && campoDeSenha({ nome: "atual", rotulo: "Senha atual", auto: "current-password", erro: no("atual") }),
+          campoDaSenhaNova({ erro: no("nova") }),
+          campoDeSenha({ nome: "repetir", rotulo: "Repita a senha nova", auto: "new-password", ultimo: true, erro: no("repetir") }),
+          botao(obrigatoria ? "Criar a senha" : "Trocar a senha"),
+        ]),
+      )}`,
+    });
+  }
+
+  /** Um aviso, no preto: o que houve e o que fazer. */
+  const aviso = (c: Ctx, status: number, titulo: string, texto: string | string[], acao: Html, topo: { texto: string; para: string } | null = MINHA_CONTA) => {
+    const [primeiro, ...resto] = [texto].flat();
+    responder(c.res, status, { titulo, topo, corpo: solto(titulo, [motivo(primeiro!), resto.map((t) => guia(t))], acao) });
+  };
+  const VOLTAR_AO_HUB = link(`Voltar ao ${marca.nome}`, "/");
+
+  /** O login de sempre desta pessoa existe naquele sistema? Só quando o time ligou uma conta que já havia. Sem certeza, não. */
+  async function temLoginDeSempre(pessoaId: string, s: Sistema): Promise<boolean> {
+    const r = await banco.ler<{ alvo: { aCriar?: unknown } }>("auditoria", `select=alvo&o_que=eq.ligacao&alvo->>pessoa=eq.${pessoaId}&alvo->>sistema=eq.${s}&order=id.desc&limit=1`).catch(() => null);
+    return r?.ok === true && Array.isArray(r.corpo) && r.corpo[0]?.alvo?.aCriar === false;
+  }
+  async function telaDoMotivo(c: Ctx, m: Motivo, s: Sistema, nome: string, p: Pessoa): Promise<void> {
+    const c1 = curto(nome);
+    const loginDeLa = link(`Ir para o login do ${c1}`, `${cfg.webDoSistema[s]}/`);
+    const denovo = link("Tentar de novo", entradaDo(s));
+    const espereOuFale = `Espere um minuto e tente de novo. Se continuar, fale com ${EQUIPE}.`;
+    if (m === "nao_liberado") return aviso(c, 403, "Ainda não é por aqui", [`O ${nome} ainda não abriu a entrada pelo ${marca.nome} para você.`, `Entre com o login de sempre do ${c1}. Ele continua valendo.`], loginDeLa);
+    if (m === "bloqueada") return aviso(c, 403, `Acesso retirado no ${c1}`, `O seu acesso ao ${nome} está retirado. Fale com ${EQUIPE}.`, VOLTAR_AO_HUB);
+    if (m === "entrada_social") return aviso(c, 403, "Ainda não é por aqui", `A sua conta do ${c1} está ligada a outra entrada, como o Google. Entre por ela e avise ${EQUIPE}.`, loginDeLa);
+    if (m === "sem_conta" || m === "outra_pessoa") return aviso(c, 403, "A sua conta ainda não foi confirmada", espereOuFale, denovo);
+    // Sem resposta. Quem nasceu pelo Hub não tem login de sempre lá: não adianta mandá-la para ele.
+    const antiga = await temLoginDeSempre(p.id, s);
+    aviso(c, 403, `O ${nome} não respondeu`, [
+      `A sua senha ${antiga ? "nova " : ""}já vale no ${marca.nome}, mas ainda não chegou ao ${c1}.`,
+      antiga ? `Espere um minuto e tente de novo. Até lá, o login de sempre do ${c1} funciona com a senha de sempre.` : espereOuFale,
+    ], denovo);
+  }
+  /** O Auth não aceitou o pedido de autorização: venceu, já foi usado ou não existe. O motivo dele fica no registro. */
+  async function telaDoPedidoInvalido(c: Ctx, autorizacao: string, r: { status: number; corpo: unknown }): Promise<void> {
+    console.error(`[hub] pedido de autorização recusado (${r.status}): ${JSON.stringify(r.corpo)}`);
+    const s = await sistemaDoPedido(autorizacao);
+    aviso(c, 400, "O pedido de entrada venceu", s ? "Ele vale por poucos minutos. É só começar de novo." : "Ele vale por poucos minutos. Volte ao sistema em que você ia entrar e comece de novo.", s ? link(`Entrar no ${s.nome}`, entradaDo(s.id)) : VOLTAR_AO_HUB);
+  }
+
   /** Identificadores de fora: pessoa é UUID, sistema é da lista. Responde 400 e devolve null se não forem. */
   function pessoaESistema(c: Ctx, f: Record<string, unknown>): { pessoaId: string; sistema: Sistema } | null {
     if (ehUuid(f.pessoa_id) && ehSistema(f.sistema)) return { pessoaId: f.pessoa_id, sistema: f.sistema };
@@ -142,12 +274,12 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, [400, 403, 404, 409].includes(r.status) ? r.status : 500, { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" });
   }
   /** Conta um erro de senha ou de código nesta sessão. Passou do limite, a sessão acaba, aqui e no Auth. */
-  async function errou(c: Ctx, mensagem: string, titulo: string): Promise<void> {
+  async function errou(c: Ctx, next: string, mostrar: () => Promise<void> | void): Promise<void> {
     c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
-    if (c.sessao.errosDeSenha < ERROS_ATE_SAIR) return html(c.res, 400, titulo, `<p id="erro">${texto(mensagem)}</p>`);
+    if (c.sessao.errosDeSenha < ERROS_ATE_SAIR) return mostrar();
     if (c.sessao.tokens) await auth.sairDaqui(c.sessao.tokens.access_token);
     c.trocarSessao();
-    html(c.res, 401, titulo, `<p id="erro">Erros demais. Entre de novo.</p>`);
+    await telaDeEntrar(c, 401, { next, erro: "Erros demais. Entre de novo." });
   }
 
   /** Nick -> e-mail interno da conta. Nick inválido, inexistente ou inativo vira endereço que não existe. */
@@ -170,29 +302,15 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // ---------------------------------------------------------------------------------------------- páginas
 
-  app.get("/", async (c) => {
-    const p = await pessoaDaSessao(c);
-    const time = p && p.papel_hub !== "nenhum" ? `<a href="/conta/duas-etapas">Entrar como time</a>` : "";
-    html(c.res, 200, "Hub (prova)", p ? `<p id="quem">logado: ${texto(p.nick)}</p>${await avisoDaSenha(c)}<a href="/trocar-senha">Trocar a senha</a>${time}` : `<p id="quem">sem sessão</p><a href="/login">Entrar</a>`);
-  });
+  app.get("/", async (c) => redirecionar(c.res, (await pessoaDaSessao(c)) ? "/conta" : "/login"));
 
-  app.get("/login", (c) => {
-    const next = destinoSeguro(c.url.searchParams.get("next"));
-    html(
-      c.res,
-      200,
-      "Entrar no Hub",
-      `<form method="post" action="/login"><input type="hidden" name="next" value="${texto(next)}">
-       <input name="nick" placeholder="nick"><input name="senha" type="password" placeholder="senha"><button>Entrar</button></form>
-       <a href="/login/google?next=${encodeURIComponent(next)}">Entrar com Google</a>`,
-    );
-  });
+  app.get("/login", (c) => telaDeEntrar(c, 200, { next: destinoSeguro(c.url.searchParams.get("next")) }));
 
   app.post("/login", async (c) => {
     const f = await c.corpo();
     const next = destinoSeguro(f.next);
     const r = await auth.senha(await enderecoDoLogin(f.nick ?? ""), f.senha ?? "");
-    if (!r.ok) return html(c.res, 401, "Não entrou", `<p id="erro">Nick ou senha incorretos.</p>`);
+    if (!r.ok) return telaDeEntrar(c, 401, { next, nick: f.nick, erro: "Nick ou senha incorretos.", dica: "Confira os dois e tente de novo." });
     c.trocarSessao({ tokens: r.corpo, provouSenha: true });
     const p = await pessoaDaSessao(c);
     if (p?.trocar_senha) return redirecionar(c.res, `/trocar-senha?next=${encodeURIComponent(next)}`);
@@ -212,11 +330,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const erro = c.url.searchParams.get("error_description") ?? c.url.searchParams.get("error");
     const codigoDoErro = c.url.searchParams.get("error_code");
     if (!codigo || !c.sessao.verificador) {
-      return html(c.res, 403, "Não entrou", `<p id="erro">${texto(erro ?? "retorno sem código")}${codigoDoErro ? ` [${texto(codigoDoErro)}]` : ""}</p>`);
+      return aviso(c, 403, "Não entrou", `${erro ?? "retorno sem código"}${codigoDoErro ? ` [${codigoDoErro}]` : ""}`, VOLTAR_AO_HUB, null);
     }
     const r = await auth.trocarCodigo(codigo, c.sessao.verificador);
     c.sessao.verificador = undefined;
-    if (!r.ok) return html(c.res, 403, "Não entrou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!r.ok) return aviso(c, 403, "Não entrou", JSON.stringify(r.corpo), VOLTAR_AO_HUB, null);
     const para = c.sessao.fluxo === "ligar" ? "/conta" : (c.sessao.depois ?? "/");
     c.trocarSessao({ tokens: r.corpo });
     redirecionar(c.res, para);
@@ -231,49 +349,55 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const p = await pessoaDaSessao(c);
     const next = destinoSeguro(c.url.searchParams.get("next"));
     if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(`/trocar-senha?next=${encodeURIComponent(next)}`)}`);
-    html(c.res, 200, "Criar a senha nova", `<p>Ela passa a valer no Hub e nos sistemas ligados a ele. Não pode ser a de agora.</p>${await avisoDaSenha(c)}
-      <form method="post" action="/trocar-senha"><input type="hidden" name="next" value="${texto(next)}">
-      ${precisaDaAtual(c, p) ? `<input name="atual" type="password" placeholder="senha atual">` : ""}
-      <input name="senha" type="password" placeholder="senha nova"><input name="repetir" type="password" placeholder="senha nova, de novo"><button>Trocar</button></form>`);
+    await telaDaSenha(c, p, 200, next);
   });
 
   app.post("/trocar-senha", async (c) => {
     const p = await pessoaDaSessao(c);
     if (!p) return redirecionar(c.res, "/login");
     const f = await c.corpo();
-    const nao = (motivo: string, status = 400) => html(c.res, status, "Senha não trocada", `<p id="erro">${texto(motivo)}</p>`);
+    const next = destinoSeguro(f.next);
+    const nao = (campo: CampoDaTroca | null, texto: string, status = 400) => telaDaSenha(c, p, status, next, { campo, texto });
     const senha = f.senha ?? "";
     const sessao = numeroDaSessao(c.sessao.tokens!.access_token);
     const g = await banco.rpc<{ atual: string | null; proibida: string | null; falta_etapa?: boolean } | null>("senha_para_conferir", { p_pessoa: p.id, p_sessao: sessao });
-    if (!g.ok || !g.corpo) return nao("Não consegui conferir a senha atual. Nada mudou; tente de novo.", 503);
+    if (!g.ok || !g.corpo) return nao(null, "Não consegui conferir a senha atual. Nada mudou; tente de novo.", 503);
     // Quem é do time só muda a senha com o código do celular. Quem confere de novo, na hora de gravar, é o banco.
     if (g.corpo.falta_etapa) return semEtapa(c);
-    if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, "A senha atual não confere.", "Senha não trocada");
+    if (precisaDaAtual(c, p) && !(await senhaConfere(f.atual ?? "", g.corpo.atual))) return errou(c, next, () => nao("atual", "A senha atual não confere."));
     const problema = problemaDaSenha(senha, p.nick);
-    if (problema) return nao(problema);
-    if (f.repetir !== undefined && f.repetir !== senha) return nao("As duas senhas novas não são iguais.");
-    if ((await senhaConfere(senha, g.corpo.atual)) || (await senhaConfere(senha, g.corpo.proibida))) return nao("A senha nova precisa ser diferente da anterior.");
+    if (problema) return nao("nova", problema);
+    if (f.repetir !== undefined && f.repetir !== senha) return nao("repetir", "As duas senhas novas não são iguais. Digite as duas de novo.");
+    if ((await senhaConfere(senha, g.corpo.atual)) || (await senhaConfere(senha, g.corpo.proibida))) return nao("nova", "A senha nova precisa ser diferente da anterior.");
     // Cinco comparações por dia que não dão igual. Daí em diante a troca segue sem comparar, e a resposta não conta nada a
     // quem estiver chutando a senha do sistema.
     const comparar = await banco.rpc<boolean>("pode_comparar_senha", { p_pessoa: p.id });
     const igualEm = comparar.ok && comparar.corpo === true ? (await Promise.all(SISTEMAS.map(async (s) => ((await jaEraADoSistema(s, p.id, senha)) ? s : null)))).filter((s) => s !== null) : [];
     if (igualEm.length > 0) await banco.rpc("pode_comparar_senha", { p_pessoa: p.id, p_devolve: true });
-    if (igualEm.length > 0) return nao(`Essa é a senha que você já usa no sistema ${igualEm.join(" e ").toUpperCase()}. Escolha uma que você não use em nenhum deles.`);
+    if (igualEm.length > 0) {
+      const sistemas = await cadastro().catch(() => []);
+      return nao("nova", `Essa é a senha que você já usa ${lista("no", igualEm.map((s) => nomeDe(s, sistemas)))}. Escolha uma que você não use em nenhum sistema do time.`);
+    }
 
     const r = await banco.rpc<string>("trocar_senha", { p_pessoa: p.id, p_vista: g.corpo.atual, p_hash: await embaralhar(senha), p_sessao: sessao });
     if (r.ok && r.corpo === "falta_etapa") return semEtapa(c);
-    if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return nao("Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", 409);
-    if (!r.ok || r.corpo !== "trocada") return nao("Não consegui trocar. Tente entrar com a senha nova; se não der, a de antes continua valendo.", 500);
+    if (r.ok && (r.corpo === "mudou" || r.corpo === "sem_sessao")) return aviso(c, 409, "Senha não trocada", "Sua senha mudou agora há pouco, em outro lugar. Entre de novo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
+    if (!r.ok || r.corpo !== "trocada") return aviso(c, 500, "Não consegui trocar", "Tente entrar com a senha nova. Se não der, a de antes continua valendo.", link("Entrar de novo", `/login?next=${encodeURIComponent(next)}`), null);
     c.sessao.errosDeSenha = 0;
     // Já vale no Hub. Tenta entregar a todos agora; quem não responder recebe pela fila.
     const entregas = await Promise.all(SISTEMAS.map(async (s) => ({ s, e: await entregarSenha(s, p.id) })));
-    const next = destinoSeguro(f.next);
     if (next !== "/") return redirecionar(c.res, next);
-    const faltam = entregas.filter(({ e }) => !e.nada && !e.situacao).map(({ s }) => s.toUpperCase());
-    html(c.res, 200, "Senha trocada", `<p id="feito">A senha nova já vale no Hub.</p>${faltam.length > 0 ? `<p id="falta">Ainda não chegou ao sistema ${faltam.join(" e ")}: chega sozinha assim que ele responder.</p>` : ""}<a href="/">Voltar</a>`);
+    const faltam = entregas.filter(({ e }) => !e.nada && !e.situacao).map(({ s }) => s);
+    const sistemas = faltam.length > 0 ? await cadastro().catch(() => []) : [];
+    const titulo = p.trocar_senha ? "Senha criada" : "Senha trocada";
+    responder(c.res, 200, {
+      titulo,
+      topo: MINHA_CONTA,
+      corpo: solto(titulo, [h`<p class="guia" id="feito">A senha nova já vale no ${marca.nome}.</p>`, faltam.length > 0 && h`<p class="guia" id="falta">Ainda não chegou ${lista("ao", faltam.map((s) => nomeDe(s, sistemas)))}: chega sozinha assim que ${faltam.length > 1 ? "eles responderem" : "ele responder"}.</p>`], link(`Ir para o ${marca.nome}`, "/")),
+    });
   });
 
-  const semEtapa = (c: Ctx) => html(c.res, 403, "Falta o código do celular", `<p id="erro">Você é do time: para mudar a senha, confirme antes o código do celular. Perdeu o celular? Um dono tira a segunda etapa.</p><a href="/conta/duas-etapas">Confirmar o código</a>`);
+  const semEtapa = (c: Ctx) => aviso(c, 403, "Falta o código do celular", ["Você é da equipe: para mudar a senha, confirme antes o código do celular.", "Perdeu o celular? Peça a um dono para tirar o código antigo."], link("Confirmar o código", "/conta/duas-etapas"));
 
   /**
    * A senha que a pessoa está criando é a que ela já usa no login de sempre de um sistema? O sistema manda só o tempero
@@ -303,26 +427,31 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // ------------------------------------------------------------------------------------ a segunda etapa do time
   // Qualquer pessoa pode ligar. Ela só dá poder a quem tem papel, e só o aparelho que um dono conferiu.
 
+  const pedirCodigo = (rotulo: string, enviar: string, erro?: string) => formulario("/conta/duas-etapas/confirmar", [campoDoCodigo(rotulo, erro), botao(enviar)]);
+
   app.get("/conta/duas-etapas", async (c) => {
     const p = await pessoaDaSessao(c);
     if (!p) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
     const u = await auth.usuario(c.sessao.tokens!.access_token);
     const ligada = (u.corpo.factors ?? []).some((x) => x.status === "verified");
     const papel = await papelEmVigor(c);
-    html(c.res, 200, "Segunda etapa", `<p id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : texto(papel)}</p>${
-      ligada
-        ? `<form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código do celular"><button>Confirmar</button></form>`
-        : `<form method="post" action="/conta/duas-etapas/ligar"><button>Ligar no meu celular</button></form>`
-    }<a href="/trocar-senha">Trocar a senha</a>`);
+    responder(c.res, 200, {
+      titulo: "Código do celular",
+      topo: VOLTAR,
+      corpo: placa("Código do celular", h`<p class="guia" id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : papel}</p>`, ligada ? pedirCodigo("Código", "Confirmar") : formulario("/conta/duas-etapas/ligar", botao("Ligar no meu celular"))),
+    });
   });
 
   app.post("/conta/duas-etapas/ligar", async (c) => {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
     const r = await auth.ligarFator(c.sessao.tokens!.access_token, `aparelho-${randomBytes(4).toString("hex")}`);
-    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return html(c.res, 400, "Não ligou", `<p id="erro">Não consegui ligar a segunda etapa. Se você já tem uma e perdeu o celular, fale com um dono.</p>`);
+    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return aviso(c, 400, "Não ligou", "Não consegui ligar o código do celular. Se você já tem um e perdeu o celular, fale com um dono.", link("Voltar", "/conta/duas-etapas"));
     c.sessao.fatorNovo = r.corpo.id;
-    html(c.res, 200, "Ligar a segunda etapa", `<p>Ponha esta chave no aplicativo de códigos do celular:</p><p id="chave">${texto(r.corpo.totp.secret)}</p>
-      <form method="post" action="/conta/duas-etapas/confirmar"><input name="codigo" inputmode="numeric" placeholder="código que apareceu"><button>Confirmar</button></form>`);
+    responder(c.res, 200, {
+      titulo: "Ligar o código do celular",
+      topo: VOLTAR,
+      corpo: placa("Ligar o código do celular", guia("Ponha esta chave no aplicativo de códigos do celular:"), h`<p class="segredo" id="chave">${r.corpo.totp.secret}</p>${pedirCodigo("Código que apareceu", "Ligar")}`),
+    });
   });
 
   app.post("/conta/duas-etapas/confirmar", async (c) => {
@@ -330,12 +459,13 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const f = await c.corpo();
     const acesso = c.sessao.tokens!.access_token;
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
-    if (!fator) return html(c.res, 400, "Não confirmou", `<p id="erro">Ligue a segunda etapa primeiro.</p>`);
+    if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", "/conta/duas-etapas"));
+    const errado = (texto: string) => errou(c, "/conta/duas-etapas", () => responder(c.res, 400, { titulo: "Código do celular", topo: VOLTAR, corpo: placa("Código do celular", null, pedirCodigo("Código", "Confirmar", texto)) }));
     const codigo = (f.codigo ?? "").trim();
-    if (!/^\d{6}$/.test(codigo)) return errou(c, "O código tem 6 números.", "Não confirmou");
+    if (!/^\d{6}$/.test(codigo)) return errado("O código tem 6 números.");
     const d = await auth.desafiarFator(acesso, fator);
     const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
-    if (!r?.ok || !r.corpo.access_token) return errou(c, "O código não confere.", "Não confirmou");
+    if (!r?.ok || !r.corpo.access_token) return errado("O código não confere.");
     // O Auth sobe esta sessão de nível e encerra as outras. O número do cookie também troca.
     c.trocarSessao({ tokens: r.corpo, provouSenha: c.sessao.provouSenha });
     redirecionar(c.res, "/conta/duas-etapas");
@@ -351,11 +481,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
     const acesso = c.sessao.tokens!.access_token;
     const d = await auth.detalhesDaAutorizacao(acesso, id);
-    if (!d.ok) return html(c.res, 400, "Pedido inválido", `<p id="erro">${texto(JSON.stringify(d.corpo))}</p>`);
+    if (!d.ok) return telaDoPedidoInvalido(c, id, d);
 
-    const sistemas = await banco.ler<{ id: Sistema; client_id: string }>("sistemas", "select=id,client_id&ativo=eq.true");
+    const sistemas = await cadastro();
     let sistema: Sistema | undefined;
-    if (d.corpo.client?.id) sistema = sistemas.corpo.find((s) => s.client_id === d.corpo.client!.id)?.id;
+    if (d.corpo.client?.id) sistema = sistemas.find((s) => s.client_id === d.corpo.client!.id)?.id;
     else if (d.corpo.redirect_url) sistema = (["a", "b"] as const).find((s) => d.corpo.redirect_url!.startsWith(retornoDoSistema(s)));
 
     const temAcesso =
@@ -363,35 +493,52 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       sistema !== undefined &&
       (await banco.ler("acessos", `select=sistema_id&pessoa_id=eq.${p.id}&sistema_id=eq.${sistema}`)).corpo.length === 1;
 
+    const nome = sistema ? nomeDe(sistema, sistemas) : null;
+    const semAcesso = () => aviso(c, 403, `Sem acesso a${nome ? `o ${nome}` : " este sistema"}`, [`A sua conta do ${marca.nome} está certa, mas este sistema não está liberado para você.`, `Acha que deveria estar? Fale com ${EQUIPE}.`], VOLTAR_AO_HUB);
+    /**
+     * A página que fica na tela enquanto o sistema recebe a pessoa. Não é enfeite: quem acabou de enviar a senha não pode ser
+     * redirecionado direto para fora do Hub, porque a política da página (form-action) barra. Daqui, a ida é outra navegação.
+     */
+    const seguir = (para: string) => {
+      if (!/^https?:\/\//i.test(para)) throw new Error("o Auth devolveu um endereço que não é de página");
+      responder(c.res, 200, { titulo: `Entrando no ${nome}`, seguirPara: para, corpo: h`<section class="solto" role="status"><h1 class="titulo titulo--medio">Entrando no ${nome}</h1>${espera}${guia("Leva alguns segundos.")}</section>` });
+    };
+
     // A senha nova vai na frente da pessoa. Se o sistema não a aceita, ela não segue: nada muda nele.
     const barra = temAcesso ? await senhaAntesDeEntrar(sistema!, p.id) : null;
-    if (barra) return html(c.res, 403, "Ainda não", `<p id="erro">${texto(barra)}</p>`);
+    if (barra) return telaDoMotivo(c, barra, sistema!, nome!, p);
 
     if (!d.corpo.authorization_id && d.corpo.redirect_url) {
       // Consentimento antigo: o Auth já aprovou e devolveu só o endereço. Sem acesso, não segue.
-      if (!temAcesso) return html(c.res, 403, "Sem acesso", `<p id="erro">Sem acesso a este sistema.</p>`);
-      return redirecionar(c.res, d.corpo.redirect_url);
+      return temAcesso ? seguir(d.corpo.redirect_url) : semAcesso();
     }
     const r = await auth.consentir(acesso, id, temAcesso ? "approve" : "deny");
-    if (!r.ok || !r.corpo.redirect_url) return html(c.res, 400, "Pedido inválido", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
-    if (!temAcesso) return html(c.res, 403, "Sem acesso", `<p id="erro">Sem acesso a este sistema.</p>`);
-    redirecionar(c.res, r.corpo.redirect_url);
+    if (!r.ok || !r.corpo.redirect_url) return telaDoPedidoInvalido(c, id, r);
+    return temAcesso ? seguir(r.corpo.redirect_url) : semAcesso();
   });
 
   app.get("/conta", async (c) => {
     const p = await pessoaDaSessao(c);
     if (!p) return redirecionar(c.res, "/login?next=/conta");
-    const u = await auth.usuario(c.sessao.tokens!.access_token);
-    const provedores = (u.corpo.identities ?? []).map((i) => i.provider);
-    html(c.res, 200, "Minha conta", `<p id="quem">${texto(p.nick)}</p>${await avisoDaSenha(c, true)}<ul>${provedores.map((x) => `<li class="identidade">${texto(x)}</li>`).join("")}</ul>
-      <a href="/conta/ligar/google">Ligar Google</a>`);
+    const [mudancas, nomes] = await Promise.all([historicoDaSenha(c), sistemasDaPessoa(p)]);
+    const frase: Record<string, string> = { exigida: "a equipe mandou trocar a sua senha", trocada: "a senha foi trocada nesta conta" };
+    // A provisória não entra nesta lista: ela está no alerta, no alto.
+    const outras = (mudancas ?? []).filter((m) => m.o_que !== "provisoria").map((m) => h`<p>Em ${quandoFoi(m.em)}, ${frase[m.o_que] ?? m.o_que}.</p>`);
+    responder(c.res, 200, {
+      titulo: "Minha conta",
+      topo: marca.portal ? { texto: "Voltar", para: marca.portal } : null,
+      corpo: h`${alertaDaSenha(mudancas)}<div class="duas"><div><section class="solto"><h1 class="nick-titulo" id="quem">${p.nick}</h1>${ajuda(`O seu nick no ${marca.nome}.`)}</section>
+        ${p.papel_hub !== "nenhum" && secao("Área da equipe", ajuda("Para cadastrar, liberar e retirar jogadores, com o código do celular."), link("Abrir a área da equipe", "/conta/duas-etapas"))}
+        ${secao("Senha", outras, link("Trocar a senha", "/trocar-senha", "creme"))}</div>
+        <div>${secao("Sair", [ajuda(`Você sai do ${marca.nome} em todos os aparelhos.${nomes.length > 0 ? ` D${lista("do", nomes).slice(1)}, saia por lá.` : ""}`), formulario("/sair", botao("Sair", "linha"), "acoes")])}</div></div>`,
+    });
   });
 
   app.get("/conta/ligar/google", async (c) => {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
     const pkce = novoPkce();
     const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_GOOGLE_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return html(c.res, 400, "Não ligou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!r.ok || !r.corpo.url) return aviso(c, 400, "Não ligou", JSON.stringify(r.corpo), VOLTAR_AO_HUB);
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);
@@ -413,7 +560,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta");
     const pkce = novoPkce();
     const r = await auth.urlLigar(c.sessao.tokens!.access_token, PROVEDOR_DISCORD_FALSO, `${cfg.web}/auth/retorno`, pkce.desafio);
-    if (!r.ok || !r.corpo.url) return html(c.res, 400, "Não ligou", `<p id="erro">${texto(JSON.stringify(r.corpo))}</p>`);
+    if (!r.ok || !r.corpo.url) return aviso(c, 400, "Não ligou", JSON.stringify(r.corpo), VOLTAR_AO_HUB);
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "ligar";
     redirecionar(c.res, r.corpo.url);
@@ -679,14 +826,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // ------------------------------------------------------------------------------------- entrega de avisos
 
   /** Antes de a pessoa seguir para o sistema: a senha dela precisa estar lá. Devolve o motivo de não seguir, ou null. */
-  async function senhaAntesDeEntrar(s: Sistema, pessoaId: string): Promise<string | null> {
+  async function senhaAntesDeEntrar(s: Sistema, pessoaId: string): Promise<Motivo | null> {
     const e = await entregarSenha(s, pessoaId);
     if (e.nada || e.situacao === "valendo" || e.situacao === "confirmada") return null;
-    if (e.situacao) return PORQUE_NAO_ENTRA[e.situacao] ?? null;
+    if (e.situacao) return MOTIVOS.find((m) => m === e.situacao) ?? null;
     // Sem resposta. Quem já virou segue: a entrada dela não depende da senha, e o sistema já não aceita a de antes se
     // souber da troca. Quem não virou para aqui, sem nada mudado lá.
     const antes = (await banco.ler<{ situacao: string }>("senhas_nos_sistemas", `select=situacao&pessoa_id=eq.${pessoaId}&sistema_id=eq.${s}`)).corpo;
-    return Array.isArray(antes) && antes[0]?.situacao === "valendo" ? null : PORQUE_NAO_ENTRA.sem_resposta!;
+    return Array.isArray(antes) && antes[0]?.situacao === "valendo" ? null : "sem_resposta";
   }
 
   // Este servidor só existe na prova. No ar não há servidor sempre ligado: quem acorda o vigia é a tarefa agendada do

@@ -72,6 +72,11 @@ create table auth.oauth_consents (
   client_id uuid not null,
   revoked_at timestamptz
 );
+create table auth.oauth_authorizations (
+  id uuid primary key default gen_random_uuid(),
+  authorization_id text not null unique,
+  client_id uuid not null
+);
 create function auth.jwt() returns jsonb language sql stable as $$
   select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
 $$;
@@ -116,11 +121,12 @@ export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promis
 
 export const migracaoDoVigia = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261226000001_vigia.sql"), "utf8");
 
-/** O Hub como ele passa a se instalar: as três migrações. */
+/** O Hub como ele passa a se instalar: as quatro migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
   const db = await novoBanco("hub");
   await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261225000001_senha_e_equipe.sql"), "utf8"));
   await db.exec(migracaoDoVigia("hub"));
+  await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261227000001_nome_na_entrada.sql"), "utf8"));
   return db;
 }
 

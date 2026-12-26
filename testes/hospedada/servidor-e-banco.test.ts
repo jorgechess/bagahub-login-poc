@@ -11,6 +11,8 @@ import { bancoComConvivencia, bancoDoHub } from "../sql/apoio.ts";
 import { SupabaseLocal, abrir, codigoDaChave, ponte } from "./servidores.ts";
 
 type Obj = Record<string, unknown>;
+/** A página inicial do sistema para quem não entrou. */
+const SEM_SESSAO = "<h1>Entrar no Sistema A</h1>";
 
 describe("o servidor do sistema sobre o banco de verdade", { timeout: 30_000 }, () => {
   const NOVA = `$2a$10$${"n".repeat(53)}`;
@@ -251,7 +253,7 @@ describe("o servidor do sistema sobre o banco de verdade", { timeout: 30_000 }, 
       const antes = await um<number>(sis, "select count(*)::int from auth.sessions");
       for (let i = 0; i < 4; i++) expect((await etapa(ladrao, "/confirmar", { codigo: `00000${i}` })).status).toBe(400);
       expect((await etapa(ladrao, "/confirmar", { codigo: "abc" })).status).toBe(401);
-      expect((await ladrao.ir(`${web}/`)).texto).toContain("sem sessão");
+      expect((await ladrao.ir(`${web}/`)).texto).toContain(SEM_SESSAO);
       expect(await um(sis, "select count(*)::int from auth.sessions")).toBe(antes - 1);
     });
     it("perdeu o celular, com o Hub fora: um colega tira, ele liga o novo, e volta só depois de o colega ver a hora e autorizar", async () => {

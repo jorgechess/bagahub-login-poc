@@ -1,5 +1,6 @@
 // "Navegador" dos testes: guarda cookies por endereço e segue redirecionamentos um a um, anotando o caminho.
 // Todas as páginas da prova são formulário e redirecionamento, sem script: não precisa de navegador de verdade.
+// Redirecionamento aqui é também o da página que segue sozinha (meta refresh, sem espera), que o navegador obedece igual.
 
 export interface Visita {
   status: number;
@@ -20,6 +21,15 @@ export interface OpcoesDeVisita {
   pararEm?: (destino: string) => boolean;
   maximo?: number;
 }
+
+/** Para onde a página segue sozinha, sem espera, ou null. */
+export function seguimentoDaPagina(html: string): string | null {
+  const m = /<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(html);
+  return m ? m[1]!.replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n))) : null;
+}
+
+/** O nick da conta aberta, na página da conta do Hub. Null se a página não é ela. */
+export const quemEsta = (html: string) => /<h1 [^>]*id="quem">([^<]+)</.exec(html)?.[1] ?? null;
 
 export class Navegador {
   private readonly cookies = new Map<string, Map<string, string>>();
@@ -90,7 +100,18 @@ export class Navegador {
         }
         continue;
       }
-      return { status: r.status, url: url.toString(), texto: await r.text(), caminho };
+      const texto = await r.text();
+      const segue = r.status === 200 ? seguimentoDaPagina(texto) : null;
+      if (segue) {
+        const destino = new URL(segue, url).toString();
+        if (op.pararEm?.(destino)) return { status: r.status, url: url.toString(), texto, caminho, destino };
+        url = new URL(destino);
+        metodo = "GET";
+        corpo = undefined;
+        delete cab["content-type"];
+        continue;
+      }
+      return { status: r.status, url: url.toString(), texto, caminho };
     }
     throw new Error(`redirecionamentos demais a partir de ${endereco}`);
   }

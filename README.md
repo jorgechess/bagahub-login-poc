@@ -14,6 +14,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `sistema-a/` | Supabase local de um sistema fictício de nick e senha |
 | `sistema-b/` | Supabase local de um sistema fictício de e-mail e senha |
 | `src/web/` | Um servidor pequeno com três papéis: as páginas do Hub (login, consentimento, time) e o servidor de cada sistema |
+| `src/web/pagina.ts`, `src/web/recursos/` | As peças das telas (cabeçalho, bloco creme, campo, botão, aviso), o estilo, as letras (Anton e Figtree, licença SIL OPEN FONT 1.1, ao lado) e uma marca de exemplo |
 | `src/vigia/` | O que anda sozinho: o vigia do Hub, o de cada sistema, o de fora, e o aviso ao time |
 | `hub/supabase/functions/`, `sistema-*/supabase/functions/` | O vigia como função do Supabase. **Ainda não publicada nem rodada** |
 | `api/`, `vercel.json` | O vigia de fora como rota agendada da Vercel. **Ainda não publicado nem rodado** |
@@ -36,6 +37,16 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 - **Gancho do token do sistema.** Decide se o login antigo do sistema pode emitir token: só na reserva, ou na primeira ligação de uma conta que o time já confirmou.
 
 Nos nomes de constantes e de casos aparecem dois rótulos curtos: **H4** é o gancho do token do Hub; **S2** é o gancho do token do sistema.
+
+## As telas
+
+As telas do jogador são HTML do servidor: entrar, criar e trocar a senha funcionam **sem JavaScript**. O script só mostra e esconde a senha. As que moram num sistema (a entrada dele, a emergência, o acesso retirado) são esboços cinza: o visual final é o do próprio sistema.
+
+- **Marca.** No repositório há só uma de exemplo, em `src/web/recursos/marca-exemplo/`. A de verdade fica numa pasta fora dele, com um `marca.json` igual, o logo e o ícone; quem sobe o servidor a indica em `PASTA_DA_MARCA`.
+- **O nome do sistema** vem do cadastro do Hub (`sistemas.nome`), nunca do endereço que a pessoa abriu. Antes do login, quem liga o pedido ao sistema é a função `sistema_do_pedido` (migração `20261227000001_nome_na_entrada.sql`), que lê a tabela de pedidos do Auth. Se ela não achar, só some a frase "Você vai entrar no ...". **Ainda não rodou contra o Auth de verdade.**
+- **Proteções da página.** Ela só carrega o que o próprio servidor serve, não abre dentro de outra página, só envia formulário para cá, e envio vindo de outro endereço é recusado (`src/web/mini.ts`). Tudo o que entra numa tela passa por `h\`...\``, que escapa.
+- **"Entrando".** Depois da senha, a ida ao sistema passa por uma página que segue sozinha. Redirecionar direto do formulário para outro endereço seria barrado pela política da página.
+- **Para abrir num navegador, sem Docker:** `testes/hospedada/mundo-das-telas.ts` sobe o Hub e os dois sistemas sobre bancos em memória, com um Auth de mentira.
 
 ## O endereço temporário do Hub
 

@@ -146,6 +146,7 @@ describe("leituras novas da prova", () => {
   it("o motivo da recusa sai da página como o Auth o deu, sem os códigos do HTML", () => {
     expect(motivoDaPagina('<h1>x</h1><p id="erro">Identity is already linked to another user [identity_already_exists]</p>')).toBe("Identity is already linked to another user [identity_already_exists]");
     expect(motivoDaPagina('<p id="erro">{&#34;msg&#34;:&#34;a&#34;}</p>')).toBe('{"msg":"a"}');
+    expect(motivoDaPagina('<div class="caixa"></div><p class="erro" id="erro">A senha &#38; o resto</p>')).toBe("A senha & o resto"); // o erro no campo
     expect(motivoDaPagina('<p id="quem">sem sessão</p>')).toBeNull();
     expect(motivoDaPagina('<p id="erro"></p>')).toBeNull();
   });

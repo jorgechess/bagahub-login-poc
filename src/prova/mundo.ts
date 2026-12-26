@@ -7,7 +7,7 @@ import { comoDonoDoBanco, exigirBancoLocal, modoMedido, SQL_ADIANTA_A_VOLTA, SQL
 import { HOST_INTERNO, MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, PORTAS, PROJETO_DO_HUB, PROVEDOR_HUB, RAIZ, lerAmbiente, lerSegredos, retornoDoSistema, urlApi, urlWeb, type Ambiente, type Papel, type Segredos, type Sistema } from "../config.ts";
 import { Auth, Dados, type Tokens } from "../lib/supabase.ts";
 import { enderecoInterno, novoPkce, segredoAleatorio } from "../lib/regras.ts";
-import { Navegador, type Visita } from "./navegador.ts";
+import { Navegador, quemEsta, type Visita } from "./navegador.ts";
 
 export interface PessoaTeste {
   nick: string;
@@ -139,7 +139,7 @@ export class Mundo {
    */
   async trocarSenhaNoHub(nav: Navegador, p: PessoaTeste, nova: string): Promise<boolean> {
     const v = await nav.ir(`${urlWeb("hub")}/trocar-senha`, { metodo: "POST", formulario: { atual: p.senha, senha: nova, repetir: nova, next: "/" } });
-    if (v.status !== 200 || !v.texto.includes("já vale no Hub")) return false;
+    if (v.status !== 200 || !v.texto.includes('id="feito"')) return false;
     p.senha = nova;
     return true;
   }
@@ -174,7 +174,7 @@ export class Mundo {
     this.dono = { nick, hubId: u.corpo.id, senha: this.seg.senhaDono, email, conta: {} };
     this.pessoas.set(nick, this.dono);
     const v = await this.entrarNoHub(this.equipe, nick, this.seg.senhaDono);
-    if (!v.texto.includes(`logado: ${nick}`)) throw new Error("o dono não conseguiu entrar no Hub");
+    if (quemEsta(v.texto) !== nick) throw new Error("o dono não conseguiu entrar no Hub");
     const etapa = await this.ligarSegundaEtapa(this.equipe);
     if (!etapa.chave || etapa.status !== 200) throw new Error(`o dono não conseguiu ligar a segunda etapa (${etapa.status})`);
     this.chaveDoDono = etapa.chave;
@@ -847,7 +847,7 @@ export function linksNoCorpo(corpo: string): LinkDeConfirmacao[] {
 
 /** O motivo que uma página da prova mostrou numa recusa, como o Auth o deu. Null se a página não traz motivo. */
 export function motivoDaPagina(html: string): string | null {
-  const achado = /<p id="erro">([\s\S]*?)<\/p>/.exec(html)?.[1]?.trim();
+  const achado = /<p [^>]*id="erro"[^>]*>([\s\S]*?)<\/p>/.exec(html)?.[1]?.trim();
   return achado ? achado.replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n))).slice(0, 300) : null;
 }
 

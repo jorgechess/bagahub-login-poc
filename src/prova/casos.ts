@@ -16,7 +16,7 @@ import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { causaDaAgenda, lerAgenda } from "./conferir-agenda.ts";
 import { modoMedido, type Modo } from "./modo.ts";
 import { Mundo, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
-import { Navegador } from "./navegador.ts";
+import { Navegador, quemEsta } from "./navegador.ts";
 
 export interface Parcial {
   estado: EstadoCaso;
@@ -484,7 +484,7 @@ export const GRUPOS: Grupo[] = [
         const v = await nav.ir(`${urlWeb("hub")}/login/google`);
         const inicio = await nav.ir(`${urlWeb("hub")}/`);
         const depois = contas();
-        pendente4a = veredito(iguais(antes, depois) && inicio.texto.includes("sem sessão"), { antes, depois, fim: v.url, status: v.status }, "nasceu conta ou sessão para quem não é cadastrada");
+        pendente4a = veredito(iguais(antes, depois) && inicio.url === `${urlWeb("hub")}/login`, { antes, depois, fim: v.url, status: v.status }, "nasceu conta ou sessão para quem não é cadastrada");
       }
 
       // 4b
@@ -498,7 +498,7 @@ export const GRUPOS: Grupo[] = [
         await nav.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
         const antes = nav.enviosDeSenha;
         const voltou = await nav.ir(`${urlWeb("hub")}/login/google`);
-        const mesma = voltou.texto.includes(`logado: ${ana.nick}`) && nav.enviosDeSenha === antes;
+        const mesma = quemEsta(voltou.texto) === ana.nick && nav.enviosDeSenha === antes;
         let noSistema: boolean | null = null;
         if (m.provedorOk) noSistema = m.entrouNoSistema(await nav.ir(`${urlWeb("a")}/entrar`), "a") && nav.enviosDeSenha === antes;
         const googleFunciona = identidades.includes(PROVEDOR_GOOGLE_FALSO) && mesma;
@@ -553,12 +553,12 @@ export const GRUPOS: Grupo[] = [
         const ligou = await nav2.ir(`${urlWeb("hub")}/conta/ligar/discord`);
         const ligada = provedoresNoHub(m, nina.hubId);
         await nav2.ir(`${urlWeb("hub")}/sair`, { metodo: "POST" });
-        const entrouDepois = (await nav2.ir(`${urlWeb("hub")}/login/discord`)).texto.includes(`logado: ${nina.nick}`);
+        const entrouDepois = quemEsta((await nav2.ir(`${urlWeb("hub")}/login/discord`)).texto) === nina.nick;
         const motivoDaRecusa = motivoDaPagina(v.texto);
         const evidencia = { tentativaSemLigar: v.status, motivoDaRecusa, antes, depois, provedoresAntesDeLigar: semLigar, ligou: ligou.status, provedoresDepoisDeLigar: ligada, entrouComODiscordDepoisDeLigar: entrouDepois };
         if (!ligada.includes(PROVEDOR_DISCORD_FALSO) || !entrouDepois) reg("4c", { estado: "erro", evidencia, motivo: "o controle falhou: o Discord falso não funcionou nem quando a própria pessoa o ligou; a recusa não prova nada" });
         else if (v.status === 403 && motivoDaRecusa === null) reg("4c", { estado: "erro", evidencia, motivo: "a entrada foi recusada, mas a página não trouxe o motivo: não dá para dizer quem recusou" });
-        else reg("4c", veredito(iguais(antes, depois) && inicio.texto.includes("sem sessão") && !semLigar.includes(PROVEDOR_DISCORD_FALSO), evidencia, "o Discord falso entrou, criou conta ou foi ligado sozinho pelo e-mail de contato"));
+        else reg("4c", veredito(iguais(antes, depois) && inicio.url === `${urlWeb("hub")}/login` && !semLigar.includes(PROVEDOR_DISCORD_FALSO), evidencia, "o Discord falso entrou, criou conta ou foi ligado sozinho pelo e-mail de contato"));
       }
 
       // 4f e 4g
@@ -1733,7 +1733,7 @@ export const GRUPOS: Grupo[] = [
         const gancho = token ? recusaDoGancho(token.status, token.texto, MSG_H4_TROCAR_SENHA) : "erro";
         const nav = new Navegador();
         const tela = await m.entrarNoHub(nav, z.nick, provisoria);
-        const avisada = tela.texto.includes("alguém da equipe pôs uma senha provisória");
+        const avisada = tela.texto.includes("A equipe definiu uma senha provisória para você");
         const trocou = await m.trocarSenhaNoHub(nav, z, segredoAleatorio(18));
         const chegouEmS = trocou ? await iguaisEm(z, 60) : null;
         const entrou = m.entrouNoSistema(await m.entrarPeloHub(nav, z, s), s);
@@ -1797,7 +1797,7 @@ export const GRUPOS: Grupo[] = [
         const outra = await m.trocarSenhaNoHub(nav, u, segredoAleatorio(18)); // controle
         const evidencia = { status: recusa.status, motivo: motivoDaPagina(recusa.texto), controleOutraSenha: outra };
         if (!outra) reg("3.senha.igual", { estado: "erro", evidencia, motivo: "o controle falhou: nem uma senha diferente passou" });
-        else reg("3.senha.igual", veredito(recusa.status === 400 && recusa.texto.includes("já usa no sistema A"), evidencia, "o Hub aceitou como nova a senha que a pessoa já usa no sistema"));
+        else reg("3.senha.igual", veredito(recusa.status === 400 && recusa.texto.includes("já usa no Sistema A"), evidencia, "o Hub aceitou como nova a senha que a pessoa já usa no sistema"));
       });
 
       // Alguém entra no time, troca a senha, perde o celular e volta.

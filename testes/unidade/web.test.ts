@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { criarHub, depoisDaTentativa } from "../../src/web/hub.ts";
 import { criarSistema } from "../../src/web/sistema.ts";
 import { criarFalso } from "../../src/falso/servidor.ts";
-import { Navegador } from "../../src/prova/navegador.ts";
+import { Navegador, quemEsta } from "../../src/prova/navegador.ts";
 import { DOMINIO_INTERNO, PROVEDOR_HUB, retornoDoSistema } from "../../src/config.ts";
 import { enderecoInterno } from "../../src/lib/regras.ts";
 
@@ -135,12 +135,12 @@ describe("páginas do Hub", () => {
     const nav = new Navegador();
     const v = await nav.ir(`${web}/login`, { metodo: "POST", formulario: { nick: "ANA_TESTE", senha: "certa" } });
     expect(v.status).toBe(200);
-    expect(v.texto).toContain("logado: ana_teste");
+    expect(quemEsta(v.texto)).toBe("ana_teste");
   });
   it("o destino do login nunca sai do Hub", async () => {
     for (const next of ["https://fora.test/x", "//fora.test/x", "/\\fora.test"]) {
       const { v } = await logada(next);
-      expect(v.url, next).toBe(`${web}/`);
+      expect(v.url, next).toBe(`${web}/conta`); // o "/" de quem entrou é a conta
     }
   });
   it("consentimento: sem sessão manda para o login e volta para a mesma autorização", async () => {
