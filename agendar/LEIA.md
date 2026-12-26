@@ -1,6 +1,6 @@
 # Ligar e desligar os vigias
 
-**Nada daqui rodou ainda** no Supabase nem na Vercel. É o passo a passo para o dia do ensaio, só com dados inventados.
+**Nada daqui rodou ainda** no Supabase hospedado nem na Vercel. Só a tarefa agendada do banco já rodou, no Supabase local da prova no GitHub. É o passo a passo para o dia do ensaio, só com dados inventados.
 
 ## 1. O vigia de dentro (no Hub e em cada sistema)
 

@@ -106,6 +106,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 **Últimas execuções** (Auth v2.200.0):
 
 - `com-gatilho` (51943034430), 26/12/2026, commit `f7996ab`, 44 minutos: 71 casos, 67 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), nenhum falhou nem deu erro. Os oito 6.vigia passaram: a tarefa agendada do banco acordou os três vigias. O 3.senha.restaurada também: o sistema se acertou sozinho em 10 segundos.
+- `sem-gatilho` (51947958441), 26/12/2026, mesmo commit `f7996ab`, primeira tentativa: parou num teste em memória do vigia de fora, antes de medir qualquer caso. Era o teste, que exigia dois avisos na mesma mensagem. Corrigido depois.
 - `com-gatilho`, 26/12/2026, commit `7fe3cba`, com a convivência, a senha nova e a segunda etapa: 71 casos, 58 aprovados, 4 parciais (3f, 6d, 6f e 3.equipe.limite), 1 que **falhou** e 8 com **erro**. Falhou o 3.senha.restaurada: um sistema que voltou de uma cópia não percebia sozinho a senha nova. Deram erro os oito 6.vigia: o preparo do teste entrou com uma pessoa antes de o sistema saber do acesso dela. Os dois foram corrigidos depois, e a execução seguinte passou.
 - `sem-gatilho` (51932855722), 26/12/2026, mesmo commit `7fe3cba`: 25 casos, 24 aprovados, 1 parcial (3f), nenhum falhou nem deu erro.
 - `com-gatilho` (51804034649): 45 casos, 42 aprovados, 3 parciais (3f, 6d e 6f), nenhum falhou. Perguntas 1, 2, 4 e 5 "sim"; 3 e 6 "parcial".
