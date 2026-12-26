@@ -722,10 +722,10 @@ export class Mundo {
   // --------------------------------------------------------------------------------------------- os vigias
 
   /** O que o canal de avisos de mentira recebeu. */
-  async avisosDoTime(): Promise<{ quem: string; texto: string; em: string }[]> {
+  async avisosDoTime(): Promise<{ quem: string; texto: string; cru: string; em: string }[]> {
     const r = await fetch(`http://127.0.0.1:${PORTAS.falso}/avisos`, { signal: AbortSignal.timeout(8000) });
     if (!r.ok) throw new Error(`o canal de avisos respondeu ${r.status}`);
-    return ((await r.json()) as { avisos: { quem: string; texto: string; em: string }[] }).avisos;
+    return ((await r.json()) as { avisos: { quem: string; texto: string; cru: string; em: string }[] }).avisos;
   }
   /** Para ou religa os relógios de um servidor da prova. Parados, o vigia só anda se a tarefa agendada do banco o acordar. */
   async pararRelogios(papel: Papel, parados: boolean): Promise<void> {

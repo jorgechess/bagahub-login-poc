@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { bancoComConvivencia, bancoSemMigracao, como, gancho, migracao, migracaoDaConvivencia, mundo, novoBanco, novoUsuario } from "./apoio.ts";
+import { SOBE_UM_BANCO, bancoComConvivencia, bancoSemMigracao, como, gancho, migracao, migracaoDaConvivencia, mundo, novoBanco, novoUsuario } from "./apoio.ts";
 import { MSG_CREDENCIAL, MSG_GATILHO_IDENTIDADE, MSG_S2_NAO_LIBERADA, MSG_S2_SENHA_VENCIDA, MSG_SENHA_NO_HUB, RAIZ } from "../../src/config.ts";
 import { SQL_DESLIGA_GATILHOS } from "../../src/prova/modo.ts";
 
@@ -191,7 +191,7 @@ describe("não liberado", () => {
     expect(await identidades(ana)).toBe(0);
     expect(await situacao(ana)).toBe("liberado");
   });
-  it("com os gatilhos caídos a identidade nasce, mas o gancho nega e a faxina a tira", async () => {
+  it("com os gatilhos caídos a identidade nasce, mas o gancho nega e a faxina a tira", SOBE_UM_BANCO, async () => {
     const outro = await bancoComConvivencia();
     const guardado = db;
     db = outro;
@@ -529,7 +529,7 @@ describe("quem não virou, retirado pelo time no próprio sistema", () => {
 
 // --------------------------------------------------------------------------------------- sem depender do Hub
 
-describe("uma peça do Hub que falha não impede quem não virou, e não abre nada para quem virou", () => {
+describe("uma peça do Hub que falha não impede quem não virou, e não abre nada para quem virou", SOBE_UM_BANCO, () => {
   const quebrar: Record<string, string> = {
     "a tabela da convivência sumiu": "drop table hub_convivencia cascade",
     "a tabela do estado sumiu": "drop table hub_estado cascade",
@@ -1118,7 +1118,7 @@ describe("o desligamento inteiro, com gente retirada, na ordem escrita", () => {
     }
   };
 
-  it("para em cada passo que falta; no fim, quem foi retirado continua fora e os outros usam o login de sempre", async () => {
+  it("para em cada passo que falta; no fim, quem foi retirado continua fora e os outros usam o login de sempre", SOBE_UM_BANCO, async () => {
     const guardado = db;
     db = await bancoComConvivencia();
     try {
@@ -1194,7 +1194,7 @@ describe("o desligamento inteiro, com gente retirada, na ordem escrita", () => {
       await db.exec("reset hub.provedor_descadastrado; alter table auth.outra_coisa rename to custom_oauth_providers");
     }
   });
-  it("instalar e desinstalar num banco em uso não muda conta nem registro", async () => {
+  it("instalar e desinstalar num banco em uso não muda conta nem registro", SOBE_UM_BANCO, async () => {
     const b = await bancoSemMigracao();
     await b.exec(migracao("sistema-a"));
     await b.exec("insert into auth.users (email, encrypted_password) select 'c' || n || '@exemplo.test', 'x' from generate_series(1,20) n; insert into registros (dono, texto) select id, email from auth.users");
@@ -1224,7 +1224,7 @@ describe("bloquear antes da primeira ligação e depois liberar", () => {
     return (await b.query("select 1 from hub_ligacao_pendente where user_id = $1", [u])).rows.length === 1;
   }
   for (const [nome, antes] of [["o aviso chega durante o bloqueio", false], ["a ligação já estava pendente quando o time bloqueou", true]] as const) {
-    it(`${nome}: a ligação volta a ser possível sem esperar outro aviso`, async () => {
+    it(`${nome}: a ligação volta a ser possível sem esperar outro aviso`, SOBE_UM_BANCO, async () => {
       expect(await cenario(await novoBanco("sistema-a"), antes)).toBe(false); // controle: o defeito, na versão antiga
       expect(await cenario(db, antes)).toBe(true);
     });
@@ -1336,7 +1336,7 @@ describe("ataques, com conta que não virou ao lado de conta que virou", () => {
 
 // ------------------------------------------------------------------------------------------------ instalação
 
-describe("instalar a convivência", () => {
+describe("instalar a convivência", SOBE_UM_BANCO, () => {
   it("por cima de um sistema que já usava o Hub: quem ele conhecia fica virado, e quem estava retirado ganha o bloqueio", async () => {
     const b = await novoBanco("sistema-a");
     const [ligada, pendente, ret, nova] = [await novoUsuario(b, "l@exemplo.test"), await novoUsuario(b, "p@exemplo.test"), await novoUsuario(b, "r@exemplo.test"), await novoUsuario(b, "n@exemplo.test")];

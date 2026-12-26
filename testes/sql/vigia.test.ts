@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { bancoComConvivencia, bancoDoHub, bancoSemMigracao, como, migracao, migracaoDaConvivencia, migracaoDoVigia, novoUsuario, passar } from "./apoio.ts";
+import { SOBE_UM_BANCO, bancoComConvivencia, bancoDoHub, bancoSemMigracao, como, migracao, migracaoDaConvivencia, migracaoDoVigia, novoUsuario, passar } from "./apoio.ts";
 import { hashDaChave } from "../../src/lib/regras.ts";
 
 type Obj = Record<string, unknown>;
@@ -22,7 +22,7 @@ beforeAll(async () => {
 }, 60_000);
 beforeEach(async () => {
   for (const db of [sis, hub]) await db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, chave_de_fora = null, dia_certo = null");
-  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null");
+  await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
   await hub.exec("delete from fila_avisos; delete from hub_vigia_dos_sistemas; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.users; delete from sistemas");
 });
 
@@ -33,7 +33,7 @@ describe("os arquivos", () => {
     expect(comum(migracaoDoVigia("hub"))).toBe(comum(migracaoDoVigia("sistema-a")));
     expect(migracaoDaConvivencia("sistema-a")).toBe(migracaoDaConvivencia("sistema-b"));
   });
-  it("instalar o vigia num sistema em uso não muda conta, reserva nem situação de ninguém", async () => {
+  it("instalar o vigia num sistema em uso não muda conta, reserva nem situação de ninguém", SOBE_UM_BANCO, async () => {
     const b = await bancoSemMigracao();
     await b.exec(migracao("sistema-a") + migracaoDaConvivencia());
     await novoUsuario(b, "alguem@exemplo.test");
@@ -130,6 +130,40 @@ describe("a contagem de falhas e a reserva", () => {
       await passar(sis, 31);
     }
     expect(await reserva()).toEqual({ ligado: true, motivo: "automatica", horas: 12 });
+  });
+  /** O que a página do sistema grava quando o time liga ou desliga a reserva. */
+  const doTime = (ligado: boolean) => sis.query("update hub_reserva set ligado = $1, motivo = 'manual', expira_em = case when $1 then now() + interval '1 hour' end", [ligado]);
+  const queda = async () => {
+    for (let i = 0; i < 4; i++) {
+      await falhar();
+      await passar(sis, 31);
+    }
+  };
+  it("a manual valia quando o Hub caiu e vence no meio da queda: a automática entra na volta seguinte, por 12 horas", async () => {
+    await doTime(true);
+    await queda();
+    expect(await reserva()).toMatchObject({ ligado: true, motivo: "manual" }); // enquanto vale, ninguém mexe nela
+    await sis.exec("update hub_reserva set expira_em = now() - interval '1 second'");
+    expect(await falhar()).toMatchObject({ fora: true, reserva_ligada: true });
+    expect(await reserva()).toEqual({ ligado: true, motivo: "automatica", horas: 12 });
+    await sis.exec("update hub_reserva set expira_em = now() - interval '1 second'");
+    expect(await falhar()).toMatchObject({ reserva_ligada: false }); // a automática vencida só o time renova
+  });
+  it("a que o time DESLIGOU no meio da queda continua desligada, antes ou depois de o vigia contar 90 segundos", async () => {
+    for (const cedo of [true, false]) {
+      await sis.exec("update hub_queda set falhas = 0, primeira_falha = null, armou = false");
+      await doTime(true);
+      if (cedo) await falhar();
+      else await queda();
+      await doTime(false);
+      await queda();
+      expect((await reserva()).ligado, String(cedo)).toBe(false);
+      expect(await falhar(), String(cedo)).toMatchObject({ fora: true, reserva_ligada: false });
+    }
+    // Desligada numa queda que já passou não segura a próxima.
+    await sis.exec("update hub_reserva set encerrada_em = now() - interval '1 hour'; update hub_queda set falhas = 0, primeira_falha = null");
+    await queda();
+    expect((await reserva()).motivo).toBe("automatica");
   });
   it("a volta do Hub desliga a automática, e nunca a que o time ligou à mão", async () => {
     await sis.exec("update hub_reserva set ligado = true, motivo = 'automatica', expira_em = now() + interval '3 hours'");

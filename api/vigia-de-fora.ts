@@ -5,7 +5,8 @@ import { destinoDoAmbiente } from "../src/vigia/aviso.ts";
 import { novaLembranca, olharDeFora, vigiadosDoAmbiente } from "../src/vigia/fora.ts";
 import { atender } from "../src/vigia/pedido.ts";
 
-export const config = { maxDuration: 60 };
+// Quase sempre termina em 1 segundo. Só espera, por até 90, quando algum vigia está perto de contar como parado.
+export const config = { maxDuration: 300 };
 
 const ler = (nome: string) => process.env[nome];
 const lembranca = novaLembranca();

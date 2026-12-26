@@ -190,7 +190,7 @@ describe("os casos dos vigias", () => {
     try {
       expect((await fetch(base, { method: "POST", body: "{}{" })).status).toBe(400);
       expect((await fetch(base, { method: "POST", body: '{"quem":"q","texto":"t"}' })).status).toBe(200);
-      expect(await (await fetch(base)).json()).toEqual({ avisos: [{ quem: "q", texto: "t", em: expect.any(String) }] });
+      expect(await (await fetch(base)).json()).toEqual({ avisos: [{ quem: "q", texto: "t", cru: '{"quem":"q","texto":"t"}', em: expect.any(String) }] });
     } finally {
       falso.close();
     }

@@ -43,7 +43,8 @@ type Escolhida = { tipo: "google"; quem: IdentidadeFalsa } | { tipo: "discord"; 
 export function criarFalso(clientId: string, clientSecret: string): Server {
   const codigos = new Map<string, Escolhida>();
   const tokens = new Map<string, Escolhida>();
-  const avisos: { quem: string; texto: string; em: string }[] = [];
+  /** `cru`: tudo o que chegou, para os testes verem também o que não está no texto. */
+  const avisos: { quem: string; texto: string; cru: string; em: string }[] = [];
 
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -120,8 +121,9 @@ export function criarFalso(clientId: string, clientSecret: string): Server {
       const partes: Buffer[] = [];
       for await (const p of req) partes.push(p as Buffer);
       try {
-        const { quem, texto } = JSON.parse(Buffer.concat(partes).toString("utf8")) as { quem?: unknown; texto?: unknown };
-        avisos.push({ quem: String(quem), texto: String(texto), em: new Date().toISOString() });
+        const cru = Buffer.concat(partes).toString("utf8");
+        const { quem, texto } = JSON.parse(cru) as { quem?: unknown; texto?: unknown };
+        avisos.push({ quem: String(quem), texto: String(texto), cru, em: new Date().toISOString() });
         return enviar(200, { ok: true });
       } catch {
         return enviar(400, { erro: "não é JSON" });

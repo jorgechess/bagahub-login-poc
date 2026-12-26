@@ -7,6 +7,7 @@ import { GET } from "../../api/vigia-de-fora.ts";
 import { configurar as configurarHub } from "../../hub/supabase/functions/vigia/index.ts";
 import { configurar as configurarSistema } from "../../sistema-a/supabase/functions/vigia/index.ts";
 import { RAIZ } from "../../src/config.ts";
+import { Auth, Dados, buscarUsuario, contarUsuarios } from "../../src/lib/supabase.ts";
 import { destinoDoAmbiente, mandar, montar, semSegredo, type Item } from "../../src/vigia/aviso.ts";
 import { vigiadosDoAmbiente } from "../../src/vigia/fora.ts";
 import { atender, atenderPedido, chaveDeServico, confere } from "../../src/vigia/pedido.ts";
@@ -60,6 +61,28 @@ describe("o destino", () => {
     expect(await mandar({ tipo: "json", url: "http://canal.invalid/segredo-do-canal" }, "q", "x", [], responder(200))).toBe(false); // sem https não sai
     expect(pedidos.length).toBe(2);
     expect(JSON.stringify(erros.mock.calls)).not.toContain("segredo-do-canal"); // o endereço é um segredo
+  });
+});
+
+describe("as chaves do Supabase", () => {
+  it("a nova (sb_...) vai só em apikey, a antiga nos dois, em toda chamada", async () => {
+    const vistos: (string | null)[][] = [];
+    vi.stubGlobal("fetch", async (_u: string, i: RequestInit) => {
+      const c = new Headers(i.headers);
+      vistos.push([c.get("apikey"), c.get("authorization")]);
+      return new Response('{"users":[]}');
+    });
+    try {
+      for (const chave of ["sb_x", "antiga"]) {
+        await buscarUsuario("http://p.invalid", chave, "1");
+        await contarUsuarios("http://p.invalid", chave);
+        await new Dados("http://p.invalid", chave).ler("t");
+        await new Auth("http://p.invalid", chave).saude();
+      }
+      expect(vistos).toEqual([...Array(4).fill(["sb_x", null]), ...Array(4).fill(["antiga", "Bearer antiga"])]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

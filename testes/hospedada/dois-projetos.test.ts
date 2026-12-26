@@ -3,12 +3,14 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { MSG_H4_SEM_ACESSO, RAIZ } from "../../src/config.ts";
 import { MSG, tratar, type Etapa } from "../../prova-hospedada/dois-projetos/funcao/index.ts";
-import { bancoSemMigracao, migracao } from "../sql/apoio.ts";
+import { SOBE_UM_BANCO, bancoSemMigracao, migracao } from "../sql/apoio.ts";
 import { HUB, HubDeMentira, Rede, SISTEMA, SistemaDeMentira } from "./dois-de-mentira.ts";
+
+vi.setConfig({ testTimeout: SOBE_UM_BANCO.timeout }); // aqui cada ensaio sobe dois bancos
 
 const lf = (s: string) => s.replace(/\r\n/g, "\n");
 const sql = (nome: string) => lf(readFileSync(join(RAIZ, "prova-hospedada", "dois-projetos", "sql", nome), "utf8"));

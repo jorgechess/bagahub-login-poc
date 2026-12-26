@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { bancoSemMigracao, como, gancho, migracao, mundo, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
+import { SOBE_UM_BANCO, bancoSemMigracao, como, gancho, migracao, mundo, novoBanco, novoUsuario, type Decisao } from "./apoio.ts";
 import { MSG_CREDENCIAL, MSG_S2_SEM_PROTECAO, MSG_SENHA_NO_HUB } from "../../src/config.ts";
 import { SQL_ADIANTA_A_VOLTA, SQL_DESLIGA_GATILHOS, SQL_LIGA_GATILHOS } from "../../src/prova/modo.ts";
 
@@ -58,7 +58,7 @@ beforeEach(async () => {
 
 // ------------------------------------------------------------------------------------------------ instalação
 
-describe("a instalação para se a proteção não puder ser criada ou não disparar", () => {
+describe("a instalação para se a proteção não puder ser criada ou não disparar", SOBE_UM_BANCO, () => {
   const nadaFicou = async (b: PGlite) => {
     const r = await b.query<{ t: string | null; n: number }>("select to_regclass('public.hub_estado')::text as t, (select count(*)::int from auth.identities) as n");
     expect(r.rows[0]).toEqual({ t: null, n: 0 });

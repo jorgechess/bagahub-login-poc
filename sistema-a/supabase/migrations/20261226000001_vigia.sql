@@ -209,10 +209,11 @@ begin
   if not vigia_continua(p_vez) then return null; end if;
   update hub_queda set falhas = falhas + 1, primeira_falha = coalesce(primeira_falha, now()), acertado = null where id returning * into q;
   fora := q.falhas >= 3 and q.primeira_falha <= now() - interval '90 seconds';
-  if fora and not q.armou then
-    if not reserva_ligada() then
-      update hub_reserva set ligado = true, motivo = 'automatica', desde = now(), expira_em = now() + interval '12 hours' where id;
-    end if;
+  -- Com uma reserva manual valendo, nada muda; se ela VENCER nesta queda, a automática entra no lugar. Se o time a
+  -- DESLIGOU nesta queda (encerrada_em é a hora em que ela deixou de valer por uma mudança, e não por vencer), fica desligada.
+  if fora and not q.armou and not reserva_ligada()
+     and not exists (select 1 from hub_reserva where not ligado and motivo = 'manual' and encerrada_em >= q.primeira_falha) then
+    update hub_reserva set ligado = true, motivo = 'automatica', desde = now(), expira_em = now() + interval '12 hours' where id;
     update hub_queda set armou = true where id;
   end if;
   return jsonb_build_object('falhas', q.falhas, 'fora', fora, 'reserva_ligada', reserva_ligada());

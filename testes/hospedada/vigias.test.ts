@@ -126,7 +126,10 @@ describe("os vigias", { timeout: 40_000 }, () => {
   };
   const cortar = (s: Sistema, cortado: boolean) => new Navegador().ir(`${web[s]}/__teste/caminho`, { metodo: "POST", json: { cortado }, cabecalhos: { "x-chave-local": `chave-${s}` } });
   const reserva = (s: Sistema = "a") => um<boolean>(S[s].db, "select public.reserva_ligada()");
-  const olhar = () => olharDeFora(vigiados, destino, lembranca, 0);
+  /** Uma execução do vigia de fora. `esperar`: o que acontece enquanto ele espera; o padrão é o tempo não andar. */
+  const olhar = (esperar: (s: number) => Promise<unknown> = async () => undefined) => olharDeFora(vigiados, destino, lembranca, esperar);
+  /** Tudo o que chegou ao canal, inteiro, e não só o texto. */
+  const crus = async () => ((await (await fetch(`${canal}/avisos`)).json()) as { avisos: { cru: string }[] }).avisos.map((x) => x.cru);
 
   interface Pessoa { id: string; nick: string; conta: string }
   /** Alguém que já virou, com a mesma senha nos dois lugares e uma sessão aberta pelo Hub no Sistema A. */
@@ -198,11 +201,11 @@ describe("os vigias", { timeout: 40_000 }, () => {
 
   // ------------------------------------------------------------------- a reserva, com a memória no banco
 
-  it("o Hub cai: a reserva liga em até 2 minutos, o time é avisado uma vez, e ela desliga sozinha na volta", async () => {
+  it("o Hub cai: a reserva liga sozinha, o time é avisado uma vez, e ela desliga sozinha na volta", async () => {
     const p = await pessoa("ana_teste");
     H.noAr = false;
     const em = await ateAvisar(/O Hub não responde ao sistema A.*A reserva está ligada/, ["a"]);
-    expect(em).toBeLessThanOrEqual(120);
+    expect(em).toBeLessThanOrEqual(120); // no pior caso, 150: até 30 s para a primeira falha, e a que cai logo antes dos 90
     expect(await reserva()).toBe(true);
     expect(await antigo(p)).toBe(true);
     for (let i = 0; i < 6; i++) {
@@ -423,16 +426,63 @@ describe("os vigias", { timeout: 40_000 }, () => {
       await olhar();
       expect(await novos()).toEqual([]);
     });
-    it("duas execuções dele ao mesmo tempo não mandam duas mensagens", async () => {
-      await olhar();
-      await tempo(180);
+    it("a Vercel chama em qualquer ponto do minuto: mesmo com quase 120 s entre duas chamadas, avisa em até 3 minutos", async () => {
+      const demorou: Record<number, number | null> = {};
+      // `fase`: há quantos segundos os vigias pararam quando a primeira chamada olha. A segunda vem 119 s depois dela.
+      for (const fase of [0, 1, 39, 40, 41, 60, 90, 119]) {
+        for (const p of [H, S.a, S.b]) await p.db.exec("delete from hub_vigia_problema; update hub_vigia set ultimo_sinal = now()");
+        lembranca = novaLembranca();
+        await novos();
+        let agora = 0;
+        const andar = async (s: number) => {
+          agora += s;
+          await tempo(s);
+        };
+        demorou[fase] = null;
+        for (const chamada of [fase, fase + 119]) {
+          await andar(Math.max(0, chamada - agora));
+          await olhar(andar);
+          if (demorou[fase] === null && (await novos()).some((t) => /O vigia do Hub está há[\s\S]*O vigia do sistema A está há/.test(t))) demorou[fase] = agora;
+        }
+        expect(demorou[fase], `parados há ${fase} s na primeira olhada: ${JSON.stringify(demorou)}`).not.toBeNull();
+        expect(demorou[fase]).toBeLessThanOrEqual(180);
+      }
+    });
+    it("com os vigias trabalhando de 30 em 30 segundos, e até pulando uma volta, chamadas desiguais não geram alarme", async () => {
       await novos();
-      await Promise.all([olhar(), olhar(), olhar()]);
-      const juntas = await novos();
-      expect(juntas.length).toBeLessThanOrEqual(1);
-      await tempo(60);
+      let agora = 0;
+      const andar = async (s: number) => {
+        for (const fim = agora + s; agora < fim; ) {
+          const passo = Math.min(fim - agora, 30 - (agora % 30));
+          agora += passo;
+          await tempo(passo);
+          if (agora % 30 === 0 && agora % 150 !== 0) await volta("a", "b", "hub"); // uma em cada cinco voltas se perde
+        }
+      };
+      for (const intervalo of [1, 119, 61, 5, 119, 119, 29]) {
+        await andar(intervalo);
+        await olhar(andar);
+      }
+      expect((await novos()).filter((t) => t.includes("PROBLEMA"))).toEqual([]);
+    });
+    it("a dúvida sobre um não atrasa o aviso sobre outro", async () => {
       await olhar();
-      expect(mensagens([...juntas, ...(await novos())], /O vigia do Hub está há/)).toBe(1);
+      await novos();
+      await S.a.db.exec("update hub_vigia set ultimo_sinal = now() - interval '130 seconds'");
+      await S.b.db.exec("update hub_vigia set ultimo_sinal = now() - interval '60 seconds'");
+      let naPrimeiraEspera: string[] | null = null;
+      await olhar(async () => void (naPrimeiraEspera ??= await novos()));
+      expect(naPrimeiraEspera!.join()).toContain("O vigia do sistema A está há");
+    });
+    it("execuções ao mesmo tempo, inclusive a que ficou olhando e a seguinte: sai uma mensagem, e nem uma a menos", async () => {
+      await olhar();
+      await novos();
+      await tempo(180);
+      await Promise.all([olhar(), olhar(), olhar()]);
+      expect(mensagens(await novos(), /O vigia do Hub está há/)).toBe(1);
+      for (const p of [H, S.a, S.b]) await p.db.exec("delete from hub_vigia_problema; update hub_vigia set ultimo_sinal = now() - interval '110 seconds'");
+      await Promise.all([olhar(tempo), olhar(tempo)]);
+      expect(mensagens(await novos(), /O vigia do Hub está há/)).toBe(1);
     });
     it("nenhum banco responde: avisa uma vez neste processo, e conta quando voltam", async () => {
       for (const p of [H, S.a, S.b]) p.noAr = false;
@@ -544,8 +594,13 @@ describe("os vigias", { timeout: 40_000 }, () => {
     await volta("hub");
     const porFora = await novos();
     expect(porFora.join()).toContain("foi mudada no Hub por fora da página");
-    for (const t of [...parada, ...daQuemMandou, ...doSistema, ...porFora]) {
+    // O pedido inteiro, como chegou ao canal: as chaves dos itens também, e não só o texto.
+    const inteiros = (await crus()).slice(-(parada.length + daQuemMandou.length + doSistema.length + porFora.length));
+    expect(inteiros.join()).toContain('"chave":"sistema_a_frente:a"');
+    expect(inteiros.join()).toContain('"chave":"trocada_por_fora"');
+    for (const t of inteiros) {
       expect(t).not.toMatch(/\$2[aby]\$|@|ana_teste|sb_|do-hub|chave-/);
+      expect(t).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
       expect(t).not.toContain(p.id);
       expect(t).not.toContain(SEGREDO);
     }

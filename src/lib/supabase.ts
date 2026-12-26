@@ -163,16 +163,12 @@ export class Dados {
 
 /** Conta linhas de auth.users pela API de administrador. É a evidência dos casos "nenhuma conta nasceu". */
 export async function contarUsuarios(base: string, chaveServico: string): Promise<number> {
-  const r = await chamar<{ users?: unknown[] }>(`${base}/auth/v1/admin/users?page=1&per_page=1000`, {
-    headers: { apikey: chaveServico, authorization: `Bearer ${chaveServico}` },
-  });
+  const r = await chamar<{ users?: unknown[] }>(`${base}/auth/v1/admin/users?page=1&per_page=1000`, { headers: cabecalhos(chaveServico) });
   if (!r.ok || !Array.isArray(r.corpo?.users)) throw new Error(`não consegui listar usuários (${r.status})`);
   return r.corpo.users.length;
 }
 
 export async function buscarUsuario(base: string, chaveServico: string, id: string): Promise<Usuario | null> {
-  const r = await chamar<Usuario>(`${base}/auth/v1/admin/users/${id}`, {
-    headers: { apikey: chaveServico, authorization: `Bearer ${chaveServico}` },
-  });
+  const r = await chamar<Usuario>(`${base}/auth/v1/admin/users/${id}`, { headers: cabecalhos(chaveServico) });
   return r.ok ? r.corpo : null;
 }

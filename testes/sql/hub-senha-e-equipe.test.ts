@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { bancoDoHub, bancoSemMigracao, como, evento, gancho, migracao, novoUsuario, sessaoDaEquipe } from "./apoio.ts";
+import { SOBE_UM_BANCO, bancoDoHub, bancoSemMigracao, como, evento, gancho, migracao, novoUsuario, sessaoDaEquipe } from "./apoio.ts";
 import { hashDaChave } from "../../src/lib/regras.ts";
 import { MSG_SENHA_SO_PELA_PAGINA, RAIZ } from "../../src/config.ts";
 import { readFileSync } from "node:fs";
@@ -106,7 +106,7 @@ describe("a pessoa troca a senha no Hub", () => {
     await db.exec("alter table auth.users enable trigger guardar_senha");
     expect((await db.query("select nick, situacao from senhas_diferentes()")).rows).toEqual([{ nick: "ana_teste", situacao: "trocada_por_fora" }]);
   });
-  it("a instalação para se a guarda não puder ser criada", async () => {
+  it("a instalação para se a guarda não puder ser criada", SOBE_UM_BANCO, async () => {
     const b = await bancoSemMigracao();
     await b.exec(migracao("hub"));
     await b.exec("create function ocupado() returns trigger language plpgsql as $$ begin return new; end $$; create trigger guardar_senha before update on auth.users for each row execute function ocupado()");

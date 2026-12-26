@@ -2128,7 +2128,7 @@ export const GRUPOS: Grupo[] = [
             await m.cortarAvisos(s, false);
           }
           const chegouEmS = await m.esperar(() => m.mesmaSenhaNosDois(p, s), 120, 5);
-          const textos = (await m.avisosDoTime()).map((x) => x.texto).join("\n");
+          const textos = (await m.avisosDoTime()).map((x) => x.cru).join("\n");
           const vazou = [nova, p.nick, p.email, p.hubId, "$2a$", "$2b$", m.seg.vigia].filter((x) => textos.includes(x)).length;
           const evidencia = { trocou, adiantouORelogio: "5 minutos", avisouEmS, chegouQuandoOCaminhoVoltouEmS: chegouEmS, dadosNaMensagem: vazou };
           if (!trocou) reg("6.vigia.senha", { estado: "erro", evidencia, motivo: "o preparo falhou: a página do Hub não trocou a senha" });

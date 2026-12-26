@@ -220,6 +220,7 @@ O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendad
 - **O do Hub** (`src/vigia/hub.ts`) entrega avisos e senhas que não chegaram de primeira, e mede o que está errado.
 - **O de cada sistema** (`src/vigia/sistema.ts`) confere as proteções e os bloqueios, fala com o Hub, liga a reserva depois de 3 falhas em 90 segundos ou mais, e a desliga na volta, depois de acertar o estado de todos.
 - **O de fora** (`src/vigia/fora.ts`), feito para a Vercel, roda a cada minuto e só pergunta "os vigias deram sinal?". Tem uma chave que não abre mais nada. Não tem memória: guarda o que já disse nos bancos que vigia.
+- **Os 3 minutos do de fora** contam com a Vercel chamando em qualquer ponto do minuto: entre duas chamadas podem passar quase 120 segundos. Por isso, quando vê um sinal de 40 a 120 segundos, ele não vai embora: olha de 10 em 10 segundos até o sinal se renovar ou vencer. Se a Vercel pular uma chamada (ela avisa que pode), o prazo passa disso.
 - **Duas execuções ao mesmo tempo** são esperadas. Uma pega a vez, por 45 segundos renováveis; a outra sai sem fazer nada. Quem perdeu a vez no meio não consegue gravar.
 - **O sinal é o FIM de uma volta.** Vigia que começa e quebra conta como parado.
 - **O aviso** sai uma vez por problema, com um lembrete a cada 24 horas, e outro quando volta ao normal (depois de 1 minuto bom, para o que oscila não virar enxurrada). As frases são fixas, sem nome, nick, e-mail nem senha. O destino se troca por segredo do ambiente (`AVISO_TIPO`, `AVISO_URL`): um webhook do Discord ou um endereço que receba JSON. Sem destino, ou com ele fora do ar, o aviso espera.
@@ -231,7 +232,7 @@ O que anda sozinho não depende de um servidor sempre ligado. Uma tarefa agendad
 | O vigia do Hub | O que falhou na primeira entrega não é reenviado: acesso novo não chega. A consulta do sistema cobre a retirada | Cada sistema, em até 3 minutos. O de fora também |
 | Os de dentro, todos | As linhas acima, juntas | O de fora, em até 3 minutos |
 | O de fora | Nada muda para ninguém | O dia sem o recado dele ("tudo certo", depois das 9 horas de Brasília) |
-| O Hub, com o vigia do sistema de pé | A reserva liga em cerca de 2 minutos | O do sistema, na mesma volta |
+| O Hub, com o vigia do sistema de pé | A reserva liga em até cerca de 2 min 30 s. Se uma ligada à mão estava valendo e vence no meio, a automática entra no lugar; se o time a desligou, fica desligada | O do sistema, na mesma volta |
 
 Quem não virou para o Hub não é afetado por nenhuma dessas linhas.
 

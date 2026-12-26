@@ -82,6 +82,9 @@ grant usage on schema public, auth to anon, authenticated, service_role, supabas
 grant execute on function auth.jwt(), auth.uid() to anon, authenticated, service_role;
 `;
 
+/** Para o teste que sobe um banco inteiro dentro dele: com o computador carregado, passa dos 5 s do padrão. Só para esses. */
+export const SOBE_UM_BANCO = { timeout: 30_000 };
+
 export async function bancoSemMigracao(): Promise<PGlite> {
   const db = new PGlite();
   await db.exec(ESQUELETO);

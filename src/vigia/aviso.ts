@@ -7,6 +7,7 @@
 //   AVISO_TIPO=registro  só escreve no registro do servidor (para teste)
 // Sem destino, nada conta como avisado: o problema continua pendente e o registro diz que falta configurar.
 // O endereço do webhook É um segredo: quem o tem escreve no canal. Ele nunca aparece em mensagem nem em registro.
+import { ehUuid } from "../lib/formatos.ts";
 import type { Dados } from "../lib/supabase.ts";
 
 export type Destino = { tipo: "discord" | "json"; url: string } | { tipo: "registro" } | null;
@@ -74,6 +75,9 @@ export function montar(quem: string, itens: Item[]): { texto: string; cabem: Ite
   return { texto, cabem };
 }
 
+/** A chave de um problema pode trazer o número da pessoa ("grupo:alvo:<número>"). Serve ao banco; para fora, vai sem ele. */
+const semPessoa = (chave: string) => chave.split(":").filter((x) => !ehUuid(x)).join(":");
+
 const EM_CASA = new Set(["127.0.0.1", "localhost", "host.docker.internal"]);
 
 /** Manda. Verdadeiro só se o destino confirmou. Nunca lança, e nunca escreve o endereço do destino. */
@@ -93,7 +97,7 @@ export async function mandar(destino: Destino, quem: string, texto: string, iten
       return false;
     }
     if (destino.tipo === "discord") url.searchParams.set("wait", "true"); // espera o Discord confirmar que gravou
-    const corpo = destino.tipo === "discord" ? { content: texto, allowed_mentions: { parse: [] } } : { quem, texto, itens: itens.map(({ chave, tipo, texto: t }) => ({ chave, tipo, texto: semSegredo(t) })) };
+    const corpo = destino.tipo === "discord" ? { content: texto, allowed_mentions: { parse: [] } } : { quem, texto, itens: itens.map((i) => ({ chave: semPessoa(i.chave), tipo: i.tipo, texto: semSegredo(i.texto) })) };
     const r = await buscar(url.toString(), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(corpo), redirect: "error", signal: AbortSignal.timeout(6000) });
     if (!r.ok) console.error(`[${quem}] o destino dos avisos respondeu ${r.status}`);
     return r.ok;
