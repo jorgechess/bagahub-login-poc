@@ -4,7 +4,7 @@ Passo a passo para quem cuida do Hub e de um sistema ligado a ele. Cadastrar, li
 
 As rotas `/local/...` são do **sistema**: a pessoa do time entra nele com o login de sempre e confirma o código do celular em `/conta/duas-etapas`. As `/equipe/...` são do **Hub**, com a segunda etapa de lá.
 
-**Quem mexe em quem.** A equipe mexe no acesso, nas ligações e na senha de quem só joga. De quem é da equipe ou é dono, só um dono; e ninguém mexe no próprio acesso, nem o dono: quem faz é outro dono, ou o painel do banco. Desativar alguém também é pelo painel: `update public.pessoas set ativo = false where id = '<id>';`.
+**Quem mexe em quem.** A equipe mexe no acesso, nas ligações e na senha de quem só joga. De quem é da equipe ou é dono, só um dono; e ninguém mexe no próprio acesso, nem o dono: quem faz é outro dono, ou o painel do banco (roteiro 7). Desativar alguém também é pelo painel: `update public.pessoas set ativo = false where id = '<id>';`.
 
 ## 1. Liberar um jogador por vez
 
@@ -100,3 +100,40 @@ A cópia traz de volta o que havia nela: as senhas já trocadas e **o acesso de 
    ```
 
 5. **Quem virou depois da cópia e continua com acesso** está de volta ao login de sempre, com a senha antiga. Compare `GET /local/grupo` com a lista que você tinha e peça a cada uma que entre pelo Hub: a mudança se refaz sozinha.
+
+## 7. Dono único: dar ou tirar o próprio acesso
+
+Ninguém mexe no próprio acesso pelo Hub. Com dois donos, um faz o do outro. Enquanto há um só, ele usa o painel do banco **do Hub**. Troque `<nick>` pelo seu nick, `<letra>` pela letra do sistema e, no passo 2, `<papel>` por `jogador`, `coach` ou `admin`. Cada comando fica no histórico como feito pelo painel e devolve uma linha; **se não devolver nenhuma, nada mudou:** confira o nick e a letra.
+
+1. **Diga qual é a sua conta no sistema** (pule se ela já está ligada). `<conta>` é o número dela no painel do Auth do sistema. Confira que é a sua: o Hub vai tratar quem entra nela como você.
+
+   ```sql
+   with ato as (
+     insert into public.contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por)
+       select id, '<letra>', '<conta>', 'confirmada', id from public.pessoas where lower(nick) = lower('<nick>')
+       on conflict (pessoa_id, sistema_id) do update set conta_ref = excluded.conta_ref, estado = excluded.estado, confirmado_por = excluded.confirmado_por, confirmado_em = now()
+       returning pessoa_id, sistema_id)
+   insert into public.auditoria (o_que, alvo) select 'ligacao', jsonb_build_object('pessoa', pessoa_id, 'sistema', sistema_id, 'aCriar', false) from ato returning alvo;
+   ```
+
+2. **Dê o acesso**, ou troque o papel:
+
+   ```sql
+   with ato as (
+     insert into public.acessos (pessoa_id, sistema_id, papel, concedido_por)
+       select id, '<letra>', '<papel>', id from public.pessoas where lower(nick) = lower('<nick>')
+       on conflict (pessoa_id, sistema_id) do update set papel = excluded.papel, concedido_por = excluded.concedido_por
+       returning pessoa_id, sistema_id)
+   insert into public.auditoria (o_que, alvo) select 'concessao', jsonb_build_object('pessoa', pessoa_id, 'sistema', sistema_id) from ato returning alvo;
+   ```
+
+3. **Para tirar o acesso:**
+
+   ```sql
+   with ato as (
+     delete from public.acessos where sistema_id = '<letra>' and pessoa_id = (select id from public.pessoas where lower(nick) = lower('<nick>'))
+       returning pessoa_id, sistema_id)
+   insert into public.auditoria (o_que, alvo) select 'retirada', jsonb_build_object('pessoa', pessoa_id, 'sistema', sistema_id) from ato returning alvo;
+   ```
+
+O sistema fica sabendo sozinho em até 1 minuto. Conta que já existia nele ainda precisa ser aberta para o Hub, como a de qualquer jogador (roteiro 1). Se você ainda usa o login de sempre dele, a retirada no Hub não vale lá: retire também no próprio sistema.

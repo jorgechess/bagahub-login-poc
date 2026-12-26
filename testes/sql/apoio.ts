@@ -121,13 +121,19 @@ export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promis
 
 export const migracaoDoVigia = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261226000001_vigia.sql"), "utf8");
 
+export const migracaoDaTrava = () => readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261228000001_trava_da_equipe.sql"), "utf8");
+
 /** O Hub como ele passa a se instalar: as cinco migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
+  const db = await bancoDoHubAntesDaTrava();
+  await db.exec(migracaoDaTrava());
+  return db;
+}
+export async function bancoDoHubAntesDaTrava(): Promise<PGlite> {
   const db = await novoBanco("hub");
   await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261225000001_senha_e_equipe.sql"), "utf8"));
   await db.exec(migracaoDoVigia("hub"));
   await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261227000001_nome_na_entrada.sql"), "utf8"));
-  await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261228000001_trava_da_equipe.sql"), "utf8"));
   return db;
 }
 

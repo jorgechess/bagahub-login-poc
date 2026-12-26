@@ -2,6 +2,10 @@
 // Hub: vale para as rotas JSON, para as páginas e para quem fala direto com a API de dados. E não segura o que não é
 // pessoa: o sistema que confirma uma conta, os gatilhos e a entrega dos avisos.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PROVEDOR_HUB, RAIZ } from "../../src/config.ts";
+import { novoPkce } from "../../src/lib/regras.ts";
 import { Navegador } from "../../src/prova/navegador.ts";
 import { Auth, Dados } from "../../src/lib/supabase.ts";
 import { CADASTRO, subirMundo, type MundoDasTelas, type PessoaDaTela } from "./mundo-das-telas.ts";
@@ -54,6 +58,82 @@ describe("só um dono mexe no acesso e nas ligações de quem é da equipe", { t
     expect((await m.H.db.query("select pessoa_id, estado from contas_ligadas where conta_ref = $1", [conta])).rows).toEqual([{ pessoa_id: colega.p.id, estado: "confirmada" }]);
     expect(apagou).toEqual({ status: 403, corpo: { erro: "Só um dono mexe na conta de alguém do time." } });
   });
+  // O mesmo número, escrito de outro jeito. O sistema compara como uuid: para ele, é a mesma conta.
+  const FORMAS: Record<string, (c: string) => string> = { "em maiúsculas": (c) => c.toUpperCase(), "com chaves": (c) => `{${c}}`, "sem traços": (c) => c.replaceAll("-", "") };
+  /** O token de quem é da equipe, com o código do celular, para falar direto com a API de dados. */
+  async function tokenDaEquipe(nick: string, codigo: string): Promise<string> {
+    const auth = new Auth(m.H.api, "sb_p");
+    const acesso = (await auth.senha(`${nick}@contas.interno.test`, CADASTRO)).corpo.access_token;
+    const fator = (await auth.usuario(acesso)).corpo.factors![0]!.id;
+    return (await auth.conferirFator(acesso, fator, (await auth.desafiarFator(acesso, fator)).corpo.id!, codigo)).corpo.access_token;
+  }
+  const entregues = async () => {
+    const tudo = () => m.um<boolean>(m.H.db, "select not exists (select 1 from fila_avisos where entregue_em is null and tipo <> 'senha')");
+    for (let i = 0; i < 120 && !(await tudo()); i++) await new Promise((ok) => setTimeout(ok, 50));
+    expect(await tudo()).toBe(true);
+  };
+  /** Um jogador novo entra no Sistema A pelo Hub e cria a senha dele. Com `parar`, fica com o código na mão, sem abrir a página do sistema. */
+  async function entrarNoA(nick: string, senha: string, comeco = `${m.web.a}/entrar`, parar?: (d: string) => boolean) {
+    const nav = new Navegador();
+    const next = new URL((await m.ir(nav, comeco)).url).searchParams.get("next")!;
+    const criar = new URL((await m.entrar(nav, nick, senha, next)).url);
+    return m.ir(nav, `${m.web.hub}/trocar-senha`, { metodo: "POST", formulario: { senha: "barco-verde-22", repetir: "barco-verde-22", next: criar.searchParams.get("next")! }, pararEm: parar });
+  }
+  /** O mesmo, falando direto com o Auth e a API de dados do sistema: a página dele, que confere de novo, fica de fora. */
+  async function lerDiretoNoA(nick: string, senha: string): Promise<string[]> {
+    const pkce = novoPkce();
+    const auth = new Auth(m.S.a.api, "sb_p");
+    const volta = `${m.web.a}/auth/retorno`;
+    const v = await entrarNoA(nick, senha, auth.urlProvedor(PROVEDOR_HUB, volta, pkce.desafio), (d) => d.startsWith(volta));
+    const codigo = v.destino && new URL(v.destino).searchParams.get("code");
+    const t = codigo ? await auth.trocarCodigo(codigo, pkce.verificador) : null;
+    return t?.ok ? (await new Dados(m.S.a.api, "sb_p", t.corpo.access_token).ler<{ texto: string }>("registros", "select=texto")).corpo.map((l) => l.texto) : [];
+  }
+  const SENHA = "telhado-manga-91";
+  it("controle do golpe: numa conta que não é de ninguém, o mesmo caminho liga, entra e lê; em maiúsculas também, e fica gravada a forma padrão", async () => {
+    const { nav, codigo } = await m.daEquipe("time_teste");
+    const conta = await m.contaDeSempre("a", "livre_la");
+    await m.S.a.db.query("select public.liberar_para_o_hub($1)", [conta]);
+    const id = (await pedir(nav, "/equipe/pessoas", { nick: "novo_teste", senha: SENHA, email: "livre_la@contas.interno.test" })).corpo.id as string;
+    const direto = new Dados(m.H.api, "sb_p", await tokenDaEquipe("time_teste", codigo));
+    expect(await direto.rpc("ligar_conta", { p_pessoa: id, p_sistema: "a", p_conta: "x,y" })).toMatchObject({ status: 400, corpo: { message: "O número da conta não é válido." } });
+    for (const escrito of [conta.toUpperCase(), conta]) expect((await pedir(nav, "/equipe/ligacoes", { pessoa_id: id, sistema: "a", conta_ref: escrito })).status).toBe(201);
+    expect((await pedir(nav, "/equipe/acessos", { pessoa_id: id, sistema: "a" })).status).toBe(201);
+    await entregues();
+    expect(await m.um(m.H.db, "select conta_ref from contas_ligadas where pessoa_id = $1", [id])).toBe(conta);
+    expect(await m.um(m.H.db, "select count(*)::int from auditoria where o_que = 'ligacao'")).toBe(1); // a segunda não mudou nada
+    expect((await entrarNoA("novo_teste", SENHA)).texto).toContain("registro de livre_la");
+  });
+  for (const [caminho, forma] of [["pela rota", "em maiúsculas"], ["direto na função", "em maiúsculas"], ["direto na função", "com chaves"], ["direto na função", "sem traços"]] as const) {
+    it(`o golpe com o número da conta do colega ${forma}, ${caminho}: a conta e os dados continuam dele, no Hub e no sistema`, async () => {
+      const mal = await m.daEquipe("time_teste");
+      const colega = await m.daEquipe("colega_teste");
+      const conta = await m.contaDeSempre("a", "colega_la");
+      await m.H.db.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por) values ($1, 'a', $2, 'confirmada', $1)", [colega.p.id, conta]);
+      await m.H.db.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1, 'a', 'coach', $1)", [colega.p.id]);
+      await m.S.a.db.query("select public.liberar_para_o_hub($1)", [conta]);
+      await entregues();
+      const donaNoSistema = () => m.um<string>(m.S.a.db, "select hub_sub from hub_estado where user_id = $1", [conta]);
+      expect(await donaNoSistema()).toBe(colega.p.id);
+      // O colega já entra pelo Hub.
+      await m.S.a.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'custom:hub', $2)", [conta, colega.p.id]);
+      await m.S.a.db.query("update hub_convivencia set estado = 'virou' where user_id = $1", [conta]);
+
+      // Um jogador novo, com o endereço que a conta do colega tem no sistema: é por ele que o Auth acharia a conta na entrada.
+      const laranja = (await pedir(mal.nav, "/equipe/pessoas", { nick: "laranja_teste", senha: SENHA, email: "colega_la@contas.interno.test" })).corpo.id as string;
+      const escrito = FORMAS[forma]!(conta);
+      const status = caminho === "pela rota"
+        ? (await pedir(mal.nav, "/equipe/ligacoes", { pessoa_id: laranja, sistema: "a", conta_ref: escrito })).status
+        : (await new Dados(m.H.api, "sb_p", await tokenDaEquipe("time_teste", mal.codigo)).rpc("ligar_conta", { p_pessoa: laranja, p_sistema: "a", p_conta: escrito })).status;
+      expect((await pedir(mal.nav, "/equipe/acessos", { pessoa_id: laranja, sistema: "a" })).status).toBe(201);
+      await entregues();
+      await m.S.a.db.exec("update hub_quarentena set ate = now()"); // passam os 90 segundos da troca de dono
+      const leu = await lerDiretoNoA("laranja_teste", SENHA);
+
+      const ligadas = (await m.H.db.query("select pessoa_id, conta_ref from contas_ligadas where sistema_id = 'a'")).rows;
+      expect({ status, ligadas, donaNoSistema: await donaNoSistema(), leu }).toEqual({ status: 400, ligadas: [{ pessoa_id: colega.p.id, conta_ref: conta }], donaNoSistema: colega.p.id, leu: [] });
+    });
+  }
   it("pelas rotas JSON: a equipe não mexe em colega nem em dono, ninguém mexe em si, e o dono mexe nos outros", async () => {
     const equipe = await comConta("time_teste", "equipe");
     const colega = await comConta("colega_teste", "equipe");
@@ -154,5 +234,30 @@ describe("só um dono mexe no acesso e nas ligações de quem é da equipe", { t
     }
     expect(await foto()).toBe(antes);
     expect((await ver(dono.nav, `/jogador?id=${colega.p.id}`)).texto).toMatch(/\/jogador\/retirar[\s\S]*\/jogador\/provisoria/);
+    // O dono na própria conta: não é "só um dono", porque ele é um. Para o colega, continua sendo.
+    const titulo = (v: { texto: string }) => /<h1[^>]*>([^<]*)<\/h1>/.exec(v.texto)?.[1];
+    expect((await ver(dono.nav, `/jogador?id=${dono.p.id}`)).texto).toContain("Esta é a sua conta: ninguém mexe no próprio acesso. Peça a outro dono.");
+    const nele = await ver(dono.nav, `/jogador/liberar?id=${dono.p.id}&sistema=a`);
+    expect([nele.status, titulo(nele), nele.texto.includes("Peça a outro dono."), nele.texto.includes("Peça a um dono")]).toEqual([403, "Ninguém mexe no próprio acesso", true, false]);
+    expect(titulo(await ver(equipe.nav, `/jogador/liberar?id=${colega.p.id}&sistema=b`))).toBe("Só um dono faz isso");
+  });
+  it("o roteiro do dono único: pelo painel ele liga a conta, se dá acesso e o tira; o sistema fica sabendo, e fica no histórico", async () => {
+    const dono = await m.daEquipe("dono_teste", "dono");
+    const conta = await m.contaDeSempre("a", "dono_la");
+    const roteiro = readFileSync(join(RAIZ, "roteiros", "equipe.md"), "utf8").replace(/\r\n/g, "\n").split("\n## 7.")[1]!;
+    const [ligar, dar, tirar] = [...roteiro.matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]!);
+    const rodar = async (sql: string, nick: string) => (await m.H.db.query(sql.replaceAll("<nick>", nick).replaceAll("<letra>", "a").replaceAll("<papel>", "admin").replaceAll("<conta>", conta))).rows.length;
+    const noSistema = async () => (await m.S.a.db.query("select hub_sub, ativo, papel from hub_estado where user_id = $1", [conta])).rows;
+    for (const sql of [ligar!, dar!, tirar!]) expect(await rodar(sql, "ninguem_teste")).toBe(0); // nick errado: nenhuma linha
+    expect(await rodar(ligar!, "Dono_Teste")).toBe(1);
+    expect(await rodar(dar!, "Dono_Teste")).toBe(1);
+    await entregues();
+    expect(await noSistema()).toEqual([{ hub_sub: dono.p.id, ativo: true, papel: "admin" }]);
+    expect(await rodar(tirar!, "Dono_Teste")).toBe(1);
+    expect(await rodar(tirar!, "Dono_Teste")).toBe(0); // já não havia
+    await entregues();
+    expect(await noSistema()).toMatchObject([{ ativo: false }]);
+    const pagina = (await dono.nav.ir(`${m.web.hub}/jogador?id=${dono.p.id}`)).texto;
+    for (const frase of ["confirmou a conta no Sistema A", "liberou o Sistema A", "retirou do Sistema A"]) expect(pagina).toContain(`O painel do banco ${frase}`);
   });
 });

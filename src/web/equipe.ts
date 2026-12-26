@@ -105,7 +105,7 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
 
   /** Por que esta pessoa não mexe no acesso nem na senha daquela, ou null. Quem barra é o banco: aqui só se poupa o caminho. */
   const naoMexe = (quem: Quem, p: Pessoa) =>
-    p.id === quem.id ? "Esta é a sua conta: ninguém mexe no próprio acesso. Peça a um dono."
+    p.id === quem.id ? `Esta é a sua conta: ninguém mexe no próprio acesso. Peça a ${quem.papel === "dono" ? "outro" : "um"} dono.`
     : p.papel_hub !== "nenhum" && quem.papel !== "dono" ? "Ele é da equipe: só um dono mexe no acesso e na senha dele."
     : null;
 
@@ -230,7 +230,8 @@ export function rotasDaEquipe(hub: PecasDoHub): void {
   async function emQuemMexo(c: Ctx, quem: Quem, id: unknown): Promise<Jogador | null> {
     const j = await oJogador(c, id);
     const motivo = j && naoMexe(quem, j.pessoa);
-    if (motivo) aviso(c, 403, "Só um dono faz isso", motivo, link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
+    const propria = j?.pessoa.id === quem.id;
+    if (motivo) aviso(c, 403, propria ? "Ninguém mexe no próprio acesso" : "Só um dono faz isso", motivo, link(propria ? "Abrir a minha página" : "Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
     return motivo ? null : j;
   }
   async function jogadorESistema(c: Ctx, quem: Quem, f: Record<string, unknown>): Promise<{ j: Jogador; em: NoSistema } | null> {

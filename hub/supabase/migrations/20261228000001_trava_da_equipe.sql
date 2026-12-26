@@ -10,6 +10,57 @@
 -- tabelas. O que não é pessoa não muda: o aviso de um sistema (avisar_ligacao), os gatilhos e o vigia rodam como o banco, e
 -- quem administra o painel continua podendo tudo.
 
+-- 1. Uma conta, uma escrita -------------------------------------------------------------------------------------
+-- Quem impede que a conta de alguém da equipe vá para outra pessoa é a regra "uma conta, uma pessoa" de contas_ligadas, e ela
+-- compara texto. O sistema compara como uuid: o mesmo número em maiúsculas, entre chaves ou sem traços passaria aqui por
+-- outra conta, e lá a conta trocaria de dono. Por isso só entra na tabela a forma padrão, venha a gravação de onde vier.
+
+-- A forma padrão do número da conta. Nulo = não é um número de conta.
+create function public.conta_na_forma_padrao(p_conta text) returns text
+language plpgsql immutable set search_path = public as $$
+begin
+  return p_conta::uuid::text;
+exception when invalid_text_representation then
+  return null;
+end $$;
+
+create function public.padronizar_conta() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.conta_ref is null then return new; end if;
+  new.conta_ref := conta_na_forma_padrao(new.conta_ref);
+  if new.conta_ref is null then raise exception 'O número da conta não é válido.' using errcode = 'PT400'; end if;
+  return new;
+end $$;
+create trigger padronizar_conta before insert or update on public.contas_ligadas
+  for each row execute function public.padronizar_conta();
+
+-- O que já estava gravado de outro jeito. Número que não é de conta, ou duas pessoas na mesma conta: para, e quem administra o
+-- painel decide de quem é. O resto passa à forma padrão, e o sistema é avisado, como em toda mudança de ligação.
+do $$
+declare
+  quais text;
+begin
+  select string_agg(format('pessoa %s no sistema %s', pessoa_id, sistema_id), '; ' order by sistema_id, pessoa_id) into quais
+    from contas_ligadas where conta_ref is not null and conta_na_forma_padrao(conta_ref) is null;
+  if quais is not null then
+    raise exception 'INSTALAÇÃO PARADA: há ligação com um número de conta que não é válido (%). Corrija ou apague a ligação e instale de novo.', quais;
+  end if;
+  select string_agg(format('conta %s do sistema %s: pessoas %s', conta, sistema_id, pessoas), '; ' order by sistema_id, conta) into quais
+    from (select sistema_id, conta_na_forma_padrao(conta_ref) as conta, string_agg(pessoa_id::text, ' e ' order by pessoa_id) as pessoas
+            from contas_ligadas where conta_ref is not null group by 1, 2 having count(*) > 1) d;
+  if quais is not null then
+    raise exception 'INSTALAÇÃO PARADA: a mesma conta está ligada a mais de uma pessoa (%). Descubra de quem é, apague a ligação da outra e instale de novo.', quais;
+  end if;
+  update contas_ligadas set conta_ref = conta_na_forma_padrao(conta_ref) where conta_ref <> conta_na_forma_padrao(conta_ref);
+end $$;
+
+-- Segunda tranca: com o gatilho desligado, a outra forma é recusada em vez de entrar.
+alter table public.contas_ligadas add constraint contas_ligadas_conta_na_forma_padrao
+  check (conta_ref ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
+
+-- 2. Quem mexe em quem ------------------------------------------------------------------------------------------
+
 -- Para na hora, com o motivo, quem não pode. Segura a linha da pessoa: dois pedidos ao mesmo tempo sobre ela fazem fila, e o
 -- papel dela não muda no meio.
 create function public.exigir_poder_sobre(p_pessoa uuid) returns void
@@ -107,7 +158,7 @@ end $$;
 revoke insert, update, delete, truncate on public.acessos, public.contas_ligadas from service_role;
 revoke update, delete, truncate on public.pessoas from service_role;
 
-revoke execute on function public.exigir_poder_sobre(uuid), public.anotar_ato(text, jsonb), public.dar_acesso(uuid, text, text, text, boolean),
+revoke execute on function public.conta_na_forma_padrao(text), public.padronizar_conta(), public.exigir_poder_sobre(uuid), public.anotar_ato(text, jsonb), public.dar_acesso(uuid, text, text, text, boolean),
   public.retirar_acesso(uuid, text), public.ligar_conta(uuid, text, text), public.recusar_ligacao(uuid, text), public.apagar_ligacao(uuid, text)
   from public, anon, authenticated, service_role;
 grant execute on function public.dar_acesso(uuid, text, text, text, boolean), public.retirar_acesso(uuid, text), public.ligar_conta(uuid, text, text),
