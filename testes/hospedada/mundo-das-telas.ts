@@ -9,7 +9,7 @@ import { Navegador, type OpcoesDeVisita, type Visita } from "../../src/prova/nav
 import { criarHub } from "../../src/web/hub.ts";
 import { criarSistema } from "../../src/web/sistema.ts";
 import { bancoComConvivencia, bancoDoHub } from "../sql/apoio.ts";
-import { SupabaseLocal, ponte } from "./servidores.ts";
+import { SupabaseLocal, chaveDaPagina, codigoDaChave, ponte } from "./servidores.ts";
 
 /** A senha com que toda pessoa daqui é cadastrada. */
 export const CADASTRO = "velha-senha-1";
@@ -88,7 +88,28 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
     return { id, nick };
   }
 
+  /** Alguém da equipe, com senha própria, o celular ligado pelas páginas e o papel dado como o painel do banco daria. */
+  async function daEquipe(nick: string, papel: "equipe" | "dono" = "equipe"): Promise<{ p: PessoaDaTela; nav: Navegador; codigo: string }> {
+    const p = await pessoa(nick, { criouSenha: true });
+    const nav = new Navegador();
+    await ir(nav, `${web.hub}/login`, { metodo: "POST", formulario: { nick, senha: CADASTRO, next: "/" } });
+    const codigo = codigoDaChave(chaveDaPagina((await ir(nav, `${web.hub}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto));
+    await ir(nav, `${web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo } });
+    if (papel === "dono") await h.query("select public.nomear_dono_pelo_painel($1)", [p.id]);
+    else await h.query("select public.autorizar_fator($1, null), public.por_papel($1, 'equipe')", [p.id]);
+    return { p, nav, codigo };
+  }
+  /** Uma conta que só existe no sistema, com o login de sempre: ninguém do Hub está ligado a ela. */
+  async function contaDeSempre(s: Sistema, nick: string): Promise<string> {
+    const conta = await um<string>(S[s].db, "insert into auth.users (email, email_confirmed_at, encrypted_password) values ($1, now(), $2) returning id", [`${nick.toLowerCase()}@contas.interno.test`, bcrypt.hashSync(CADASTRO, 4)]);
+    await S[s].db.query("insert into perfis (id, nick) values ($1, $2)", [conta, nick]);
+    await S[s].db.query("insert into registros (dono, texto) values ($1, $2)", [conta, `registro de ${nick}`]);
+    return conta;
+  }
+
   return {
+    daEquipe,
+    contaDeSempre,
     H,
     S,
     web,
@@ -108,6 +129,7 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
     async limpar(): Promise<void> {
       for (const p of [H, S.a, S.b]) {
         p.tropeco = null;
+        p.maximoDeLinhas = 1000;
         p.noAr = true;
       }
       for (const s of ["a", "b"] as const) {
@@ -115,7 +137,7 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
         await h.query("update sistemas set nome = $2, ativo = true where id = $1", [s, nomes[s]]);
         await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, encerrada_em = null");
       }
-      await h.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
+      await h.exec("delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
     },
     fechar(): void {
       for (const p of parar) p();

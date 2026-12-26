@@ -1,6 +1,6 @@
 # Roteiros do time
 
-Passo a passo para quem cuida do Hub e de um sistema ligado a ele. As rotas daqui respondem JSON: falta uma tela para elas. **O roteiro 2 tem teste em memória. Nada disto rodou ainda com gente de verdade.**
+Passo a passo para quem cuida do Hub e de um sistema ligado a ele. Cadastrar, liberar, retirar e definir senha provisória têm tela no Hub, em `/jogadores`. As outras rotas daqui respondem JSON: dar e tirar papel, tirar o celular perdido, e tudo o que é feito dentro do sistema (`/local/...`). **O roteiro 2 tem teste em memória. Nada disto rodou ainda com gente de verdade.**
 
 As rotas `/local/...` são do **sistema**: a pessoa do time entra nele com o login de sempre e confirma o código do celular em `/conta/duas-etapas`. As `/equipe/...` são do **Hub**, com a segunda etapa de lá.
 

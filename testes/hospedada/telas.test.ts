@@ -19,7 +19,7 @@ import { exigirMarca, lerMarca, marca } from "../../src/web/marca.ts";
 import { curto, h, lista, quandoFoi } from "../../src/web/pagina.ts";
 import { como } from "../sql/apoio.ts";
 import { CADASTRO, subirMundo, type MundoDasTelas } from "./mundo-das-telas.ts";
-import { codigoDaChave } from "./servidores.ts";
+import { chaveDaPagina, codigoDaChave } from "./servidores.ts";
 
 const NOVA = "barco-verde-22";
 const HTML = `"><script>alert(1)</script>`;
@@ -298,7 +298,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       expect(lido(v)).not.toContain("provisoria"); // o nome que o banco usa não vaza para a tela
       expect(lido(v)).toContain(`em todos os aparelhos. Sair`); // sem acesso a sistema nenhum, a frase dele não aparece
       await m.H.db.query("select public.por_papel($1, 'equipe')", [p.id]);
-      expect(botoes(await nav.ir(`${m.web.hub}/conta`))).toContainEqual(["Abrir a área da equipe", "/conta/duas-etapas"]);
+      expect(botoes(await nav.ir(`${m.web.hub}/conta`))).toContainEqual(["Abrir a área da equipe", "/jogadores"]);
     });
     it("trocar porque quis: pede a atual, diz de onde a pessoa sai, e o erro da atual fica no campo dela", async () => {
       await m.pessoa("ana_teste", { conta: { a: "de sempre", b: "de sempre" }, criouSenha: true });
@@ -534,7 +534,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       const p = await m.pessoa("time_teste", { conta: { a: "de sempre" }, criouSenha: true });
       const nav = new Navegador();
       await m.entrar(nav, p.nick, CADASTRO);
-      const chave = /id="chave">([^<]+)</.exec((await nav.ir(`${m.web.hub}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+      const chave = chaveDaPagina((await nav.ir(`${m.web.hub}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto);
       expect((await nav.ir(`${m.web.hub}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoDaChave(chave) } })).status).toBe(200);
       await m.H.db.query("select public.autorizar_fator($1, null), public.por_papel($1, 'equipe')", [p.id]);
       await m.provisoria(p, "chuva-de-prata-1");
@@ -585,7 +585,7 @@ describe("as telas do jogador", { timeout: 40_000 }, () => {
       const navS = new Navegador();
       await m.pessoa("ana_teste", { conta: { a: "de sempre" } });
       await navS.ir(`${m.web.a}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "ana_teste", senha: CADASTRO } });
-      const chave = /id="chave">([^<]+)</.exec((await navS.ir(`${m.web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+      const chave = chaveDaPagina((await navS.ir(`${m.web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto);
       const c = codigoDaChave(chave);
       expect((await navS.ir(`${m.web.a}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: `${c.slice(0, 3)} ${c.slice(3)}` } })).status).toBe(200);
     });

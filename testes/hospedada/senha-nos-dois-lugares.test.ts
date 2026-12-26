@@ -13,7 +13,7 @@ import { hashDaChave } from "../../src/lib/regras.ts";
 import { Auth } from "../../src/lib/supabase.ts";
 import { Navegador, quemEsta, type OpcoesDeVisita, type Visita } from "../../src/prova/navegador.ts";
 import { bancoComConvivencia, bancoDoHub } from "../sql/apoio.ts";
-import { SupabaseLocal, abrir, codigoDaChave, ponte } from "./servidores.ts";
+import { SupabaseLocal, abrir, chaveDaPagina, codigoDaChave, ponte } from "./servidores.ts";
 
 type Obj = Record<string, unknown>;
 const VELHA = "velha-senha-1";
@@ -556,7 +556,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
   };
   /** Liga a segunda etapa pelas páginas. Devolve a chave, que é o que fica no celular. */
   async function ligarCelular(nav: Navegador): Promise<string> {
-    const chave = /id="chave">([^<]+)</.exec((await duasEtapas(nav, "/ligar")).texto)![1]!;
+    const chave = chaveDaPagina((await duasEtapas(nav, "/ligar")).texto);
     expect((await duasEtapas(nav, "/confirmar", { codigo: codigoDaChave(chave) })).status).toBe(200);
     return chave;
   }
@@ -585,7 +585,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     await pessoa("ana_teste", []);
     expect(((await ler.json()) as Obj[]).length).toBe(1);
     expect((await duasEtapas(soSenha, "/confirmar", { codigo: "000000" })).status).toBe(400);
-    expect((await duasEtapas(soSenha, "/confirmar", { codigo: codigoDaChave(chave) })).texto).toContain("nesta sessão: dono");
+    expect((await duasEtapas(soSenha, "/confirmar", { codigo: codigoDaChave(chave) })).texto).toContain(">Jogadores</h1>");
     expect((await pedir(soSenha, "/equipe/senhas")).status).toBe(200);
   });
 
@@ -845,7 +845,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
     const colega = await um<string>(S.a.db, "insert into auth.users (email, encrypted_password) values ('time@exemplo.test', $1) returning id", [bcrypt.hashSync(VELHA, 4)]);
     const navT = new Navegador();
     await ir(navT, `${web.a}/entrar-antigo`, { metodo: "POST", formulario: { identificador: "time@exemplo.test", senha: VELHA } });
-    const chave = /id="chave">([^<]+)</.exec((await ir(navT, `${web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto)![1]!;
+    const chave = chaveDaPagina((await ir(navT, `${web.a}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} })).texto);
     await ir(navT, `${web.a}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoDaChave(chave) } });
     await S.a.db.query("select public.autorizar_time_pelo_painel($1, (public.autorizar_time_pelo_painel($1) ->> 'fator_id')::uuid)", [colega]);
     const local = async (rota: string, extra: Obj = {}) => {

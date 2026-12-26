@@ -70,6 +70,8 @@ export interface Campo {
   /** Senha nunca volta preenchida. */
   valor?: string;
   classe?: string;
+  /** Pode ficar vazio. */
+  opcional?: boolean;
   /** Atributos do campo: autocomplete, inputmode... */
   atributos?: Record<string, string>;
 }
@@ -79,7 +81,7 @@ export function campo(c: Campo): Html {
   const descricao = [c.ajuda && `${id}-ajuda`, (c.erro || c.noErro) && "erro"].filter(Boolean).join(" ");
   const atributos = Object.entries(c.atributos ?? {}).map(([k, v]) => h` ${k}="${v}"`);
   return h`<div class="campo${c.classe ? ` ${c.classe}` : ""}${c.erro ? " com-erro" : ""}"><label for="${id}">${c.rotulo}</label>
-    ${c.ajuda && h`<p class="ajuda" id="${id}-ajuda">${c.ajuda}</p>`}<div class="caixa"><input id="${id}" name="${c.nome}" type="${tipo}"${tipo !== "password" && c.valor ? h` value="${c.valor}"` : ""}${atributos} required${descricao ? h` aria-describedby="${descricao}"` : ""}${c.erro || c.noErro ? h` aria-invalid="true"` : ""}${c.erro || c.foco ? h` autofocus` : ""}>${
+    ${c.ajuda && h`<p class="ajuda" id="${id}-ajuda">${c.ajuda}</p>`}<div class="caixa"><input id="${id}" name="${c.nome}" type="${tipo}"${tipo !== "password" && c.valor ? h` value="${c.valor}"` : ""}${atributos}${!c.opcional && h` required`}${descricao ? h` aria-describedby="${descricao}"` : ""}${c.erro || c.noErro ? h` aria-invalid="true"` : ""}${c.erro || c.foco ? h` autofocus` : ""}>${
       tipo === "password" && h`<button type="button" hidden data-mostrar="${id}" aria-label="Mostrar ${c.rotulo.toLowerCase()}">Mostrar</button>`
     }</div>${c.erro && h`<p class="erro" id="erro">${c.erro}</p>`}</div>`;
 }
@@ -92,6 +94,13 @@ export const campoDaSenhaNova = (c: Partial<Campo> = {}) => campoDeSenha({ id: "
 /** Quem cola "123 456" não perde número: o campo deixa passar, e quem tira os espaços é o servidor (semEspacos). */
 export const campoDoCodigo = (rotulo: string, erro?: string) => campo({ nome: "codigo", rotulo, erro, classe: "codigo", atributos: { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "20" } });
 export const semEspacos = (codigo: string | undefined) => (codigo ?? "").replace(/\s/g, "");
+
+/** Um valor para copiar: a senha sorteada ou a chave do celular. */
+export const segredo = (s: { rotulo: string; id: string; valor: string; ajuda?: string; ajudaDepois?: string; depois?: Pedaco }) => h`<div class="campo"><p class="rotulo" id="rot-${s.id}">${s.rotulo}</p>${s.ajuda && ajuda(s.ajuda)}<p class="segredo" id="${s.id}" aria-labelledby="rot-${s.id}">${s.valor}</p>${s.ajudaDepois && ajuda(s.ajudaDepois)}${s.depois}</div>`;
+/** Copia o texto de outro elemento. Só com JavaScript: sem ele o botão nem aparece, e a pessoa seleciona o texto. */
+export const copiar = (t: string, de: string, estilo: EstiloDoBotao = "") => h`<button class="${classeDoBotao(estilo)}" type="button" hidden data-copiar="${de}">${t}</button>`;
+/** Uma opção de marcar: a linha inteira é clicável. */
+export const opcao = (o: { tipo: "checkbox" | "radio"; nome: string; valor: string; texto: string; marcada?: boolean }) => h`<label class="opcao"><input type="${o.tipo}" name="${o.nome}" value="${o.valor}"${o.marcada && h` checked`}>${o.texto}</label>`;
 
 /** Quem confere é o servidor (novalidate): o erro sai com o desenho da página, no idioma dela. */
 export const formulario = (acao: string, miolo: Pedaco, classe = "form") => h`<form class="${classe}" method="post" action="${acao}" novalidate>${miolo}</form>`;

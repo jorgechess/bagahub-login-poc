@@ -82,6 +82,9 @@ a { color: inherit; }
 .opcao input[type="checkbox"]:checked { background-color: var(--preto); background-image: url("marcado.svg"); }
 .dentro { display: grid; gap: 4px; padding: 0 0 8px 36px; }
 .dentro .opcao { font-size: 1rem; font-weight: 500; }
+/* O que depende de uma opção só aparece com ela marcada. Navegador que não entende :has mostra tudo, e o servidor ignora o que sobra. */
+.opcao:has(input:not(:checked)) + :is(.dentro, .campo) { display: none; }
+fieldset { min-width: 0; }
 
 /* Texto no preto */
 .solto { padding: 24px 16px 0; }

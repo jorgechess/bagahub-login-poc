@@ -40,7 +40,7 @@ Nos nomes de constantes e de casos aparecem dois rótulos curtos: **H4** é o ga
 
 ## As telas
 
-As telas do jogador são HTML do servidor: entrar, criar e trocar a senha funcionam **sem JavaScript**. O script só mostra e esconde a senha. As que moram num sistema (a entrada dele, a emergência, o acesso retirado) são esboços cinza: o visual final é o do próprio sistema.
+As telas do jogador e da equipe são HTML do servidor e funcionam **sem JavaScript**. O script só mostra a senha digitada e copia a sorteada. As que moram num sistema (a entrada dele, a emergência, o acesso retirado) são esboços cinza: o visual final é o do próprio sistema.
 
 - **Marca.** No repositório há só uma de exemplo, em `src/web/recursos/marca-exemplo/`. A de verdade fica numa pasta fora dele, com um `marca.json` igual, o logo e o ícone; quem sobe o servidor a indica em `PASTA_DA_MARCA`. Fora do modo de teste, sem ela o servidor não sobe.
 - **O nome do sistema** vem do cadastro do Hub (`sistemas.nome`), nunca do endereço que a pessoa abriu. Antes do login, quem liga o pedido ao sistema é a função `sistema_do_pedido` (migração `20261227000001_nome_na_entrada.sql`), que lê a tabela de pedidos do Auth. Se ela não achar, só some a frase "Você vai entrar no ...". **Ainda não rodou contra o Auth de verdade.**
@@ -48,6 +48,9 @@ As telas do jogador são HTML do servidor: entrar, criar e trocar a senha funcio
 - **Um endereço só.** O Hub atende no endereço configurado. Com `www` e sem `www` são endereços diferentes: um formulário enviado pelo outro é recusado. Por isso o outro precisa redirecionar para o configurado antes de chegar aqui.
 - **Texto de fora não vai para a tela.** Quando o Auth recusa, a página mostra uma frase daqui e, no máximo, um código da lista de `src/web/recusas.ts`. O texto original vai para o registro, sem token nem segredo.
 - **"Entrando".** Depois da senha, a ida ao sistema passa por uma página que segue sozinha. Redirecionar direto do formulário para outro endereço seria barrado pela política da página.
+- **As da equipe** (`src/web/equipe.ts`) são a lista, o cadastro, a página de cada um, liberar, retirar e a senha provisória. Cada página e cada envio perguntam de novo ao banco se aquela sessão manda na equipe. Os atos são os mesmos das rotas JSON `/equipe/...`.
+- **A senha provisória é sorteada** (`src/lib/sorteio.ts`): quatro palavras de uma lista de mais de 1.600, uma entre mais de 7 trilhões. Fica só na memória do servidor, na sessão de quem sorteou, por até meia hora, e aparece uma vez. Com mais de uma cópia do servidor no ar, essa memória precisa ser comum a todas.
+- **O Hub faz duas perguntas novas a cada sistema**, com o segredo dele e só de leitura: a situação das contas que ele já conhece (`/api/hub/situacoes`) e a conta de um nick inteiro (`/api/hub/conta`). Um sistema que não responde não derruba a lista.
 - **Para abrir num navegador, sem Docker:** `testes/hospedada/mundo-das-telas.ts` sobe o Hub e os dois sistemas sobre bancos em memória, com um Auth de mentira.
 
 ## O endereço temporário do Hub

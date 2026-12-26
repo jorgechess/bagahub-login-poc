@@ -51,7 +51,7 @@ export interface Usuario {
   email_confirmed_at?: string;
   identities?: Identidade[];
   app_metadata?: Record<string, unknown>;
-  factors?: { id: string; status: string; factor_type?: string }[];
+  factors?: { id: string; status: string; factor_type?: string; created_at?: string }[];
 }
 
 export class Auth {

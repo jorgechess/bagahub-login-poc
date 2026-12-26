@@ -4,6 +4,24 @@ import { randomBytes } from "node:crypto";
 import type { Tokens } from "../lib/supabase.ts";
 import type { Recurso } from "./marca.ts";
 
+/** Uma senha sorteada que ainda não foi usada, para um ato só. `feito`: o ato que a usou, e a página do resultado. */
+export interface Sorteio {
+  para: string;
+  senha: string;
+  em: number;
+  feito?: Promise<string>;
+}
+/** O que a página do resultado mostra UMA vez. */
+export interface Entrega {
+  titulo: string;
+  nick: string;
+  pessoaId: string;
+  senha: string;
+  /** O que falta fazer, já em palavras. */
+  recados: [titulo: string, texto: string][];
+  em: number;
+}
+
 export interface Sessao {
   tokens?: Tokens;
   /** Verificador PKCE do login em andamento. */
@@ -16,6 +34,9 @@ export interface Sessao {
   provouSenha?: boolean;
   /** Quantas vezes errou a senha atual na troca. Passou do limite, a sessão acaba. */
   errosDeSenha?: number;
+  /** Só na memória deste servidor, e só na sessão de quem sorteou: some ao sair, ao confirmar o código e depois de meia hora. */
+  sorteios?: Map<string, Sorteio>;
+  entregas?: Map<string, Entrega>;
   /** A segunda etapa que está sendo ligada, até a pessoa digitar o primeiro código. */
   fatorNovo?: string;
 }

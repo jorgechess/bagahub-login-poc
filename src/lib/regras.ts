@@ -64,6 +64,8 @@ function doToken(token: string, campo: string): string | null {
 }
 /** O número da sessão escrito num token que o Auth acabou de nos dar. Só lê, não confere assinatura. Null se não há. */
 export const numeroDaSessao = (token: string) => doToken(token, "session_id");
+/** Se esta sessão passou pela segunda etapa ("aal2"). Só para escolher a tela: quem decide é o banco. */
+export const nivelDaSessao = (token: string) => doToken(token, "aal");
 /** De quem é o token. Só lê: use depois de o Auth ou a API de dados ter aceitado este mesmo token. */
 export const donoDoToken = (token: string) => doToken(token, "sub");
 

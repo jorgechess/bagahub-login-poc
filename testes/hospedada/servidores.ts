@@ -37,6 +37,9 @@ export const ponte = (buscar: (url: string, init: RequestInit) => Promise<Respon
 /** O código que o aplicativo do celular mostraria para uma chave. */
 export const codigoDaChave = (chave: string) => String(parseInt(createHash("sha256").update(chave).digest("hex").slice(0, 10), 16) % 1_000_000).padStart(6, "0");
 
+/** A chave que a página mostrou, sem os espaços com que ela a separa em grupos. */
+export const chaveDaPagina = (html: string) => /id="chave"[^>]*>([^<]+)</.exec(html)![1]!.replace(/\s/g, "");
+
 interface PedidoOAuth {
   cliente: string;
   volta: string;
@@ -50,6 +53,8 @@ export class SupabaseLocal {
   api = "";
   web = "";
   noAr = true;
+  /** O corte de linhas por pedido, que a API de dados faz sem avisar (max_rows). */
+  maximoDeLinhas = 1000;
   /** Deixa um teste interferir: se devolver uma resposta, ela vale no lugar da verdadeira. */
   tropeco: ((caminho: string, corpo: Obj) => Response | null | Promise<Response | null>) | null = null;
   /** Só no sistema: o Hub que ele aceita como forma de entrar. */
@@ -93,7 +98,7 @@ export class SupabaseLocal {
       lista = f.rows[0].l;
       sql = `select to_jsonb(r) as r from public.${alvo.slice(4)}(${Object.entries(corpo).map(([n, v]) => `${n} => ${lit(v)}`).join(",")}) r`;
     } else {
-      const q = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "on_conflict"].includes(k));
+      const q = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "offset", "on_conflict"].includes(k));
       const onde = q.map(([chave, v]) => {
         const k = chave.replace(/^([a-z_]+)->>([a-z_]+)$/, "($1->>'$2')"); // campo dentro de um jsonb, como a API de dados aceita
         if (v === "is.null" || v === "not.is.null") return `${k} ${v === "is.null" ? "is null" : "is not null"}`;
@@ -104,7 +109,7 @@ export class SupabaseLocal {
       if (metodo === "GET") {
         const ordem = url.searchParams.get("order");
         const limite = url.searchParams.get("limit");
-        sql = `select ${url.searchParams.get("select") ?? "*"} from public.${alvo} ${filtro} ${ordem ? `order by ${ordem.replace(/\./g, " ")}` : ""} ${limite ? `limit ${Number(limite)}` : ""}`;
+        sql = `select ${url.searchParams.get("select") ?? "*"} from public.${alvo} ${filtro} ${ordem ? `order by ${ordem.replace(/\./g, " ")}` : ""} limit ${Math.min(Number(limite ?? Infinity), this.maximoDeLinhas)} ${url.searchParams.get("offset") ? `offset ${Number(url.searchParams.get("offset"))}` : ""}`;
       } else if (metodo === "POST") {
         const c = Object.keys(corpo);
         const conflito = url.searchParams.get("on_conflict");
@@ -236,7 +241,7 @@ export class SupabaseLocal {
     }
     if (rota === "/user" && metodo === "GET") {
       const i = await this.db.query<Obj>("select id, id as identity_id, provider, provider_id, jsonb_build_object('sub', provider_id) as identity_data from auth.identities where user_id = $1", [eu.sub]);
-      const f = await this.db.query<Obj>("select id, status, factor_type from auth.mfa_factors where user_id = $1 order by created_at", [eu.sub]);
+      const f = await this.db.query<Obj>("select id, status, factor_type, created_at from auth.mfa_factors where user_id = $1 order by created_at", [eu.sub]);
       return resposta(200, { id: eu.sub, identities: i.rows, factors: f.rows });
     }
     if (rota === "/user" && metodo === "PUT") {

@@ -468,6 +468,35 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     json(c.res, 200, { existe: r.corpo });
   });
 
+  // Para a equipe do Hub ver em que pé está cada jogador: a situação das contas que ele PERGUNTA, e só ela. Sem nick, sem
+  // e-mail, e sem dizer que contas existem: a que não é daqui volta como a de quem ainda não foi liberado. Só leitura.
+  app.post("/api/hub/situacoes", async (c) => {
+    if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
+    if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
+    const { contas } = await c.json();
+    if (!Array.isArray(contas) || contas.length > 200 || !contas.every(ehUuid)) return json(c.res, 400, { erro: "contas inválidas" });
+    const situacoes: Record<string, string> = {};
+    // De dez em dez. Quem diz a situação é a mesma função do banco que decide a entrada.
+    for (let i = 0; i < contas.length; i += 10) {
+      await Promise.all((contas as string[]).slice(i, i + 10).map(async (conta) => void (situacoes[conta] = await situacaoDe(conta))));
+    }
+    json(c.res, 200, { situacoes });
+  });
+
+  // A equipe do Hub vai ligar uma pessoa a uma conta daqui e só sabe o nick. Só o nick INTEIRO acha, sem diferenciar
+  // maiúsculas, como no login; parecido não acha nada. Devolve o número da conta e o nick como está escrito aqui, para uma
+  // pessoa conferir. Nada é ligado por esta rota.
+  app.post("/api/hub/conta", async (c) => {
+    if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
+    if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
+    const nick = String((await c.json()).nick ?? "");
+    if (!nickValido(nick)) return json(c.res, 400, { erro: "nick inválido" });
+    const r = await banco.ler<{ id: string; nick: string }>("perfis", `select=id,nick&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
+    if (!r.ok || !Array.isArray(r.corpo)) return json(c.res, 500, { erro: "não consegui procurar" });
+    const achada = r.corpo.find((l) => l.nick.toLowerCase() === nick.toLowerCase());
+    json(c.res, 200, achada ? { conta: achada.id, nick: achada.nick } : {});
+  });
+
   // -------------------------------------------------------------------------- o time, no próprio sistema
   // Cada pessoa do time entra com o login de sempre dela, neste sistema, e com o código do celular. As duas coisas moram no
   // Auth daqui, e quem diz que ela é do time é o banco daqui, pelo token da sessão: nada depende do Hub, e é com ele fora

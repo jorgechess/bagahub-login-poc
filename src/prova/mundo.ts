@@ -157,7 +157,7 @@ export class Mundo {
    */
   async ligarSegundaEtapa(nav: Navegador, papel: Papel = "hub"): Promise<{ chave: string | null; status: number }> {
     const v = await nav.ir(`${urlWeb(papel)}/conta/duas-etapas/ligar`, { metodo: "POST", formulario: {} });
-    const chave = /id="chave">([^<]+)</.exec(v.texto)?.[1] ?? null;
+    const chave = /id="chave"[^>]*>([^<]+)</.exec(v.texto)?.[1]?.replace(/\s/g, "") ?? null; // a página a mostra em grupos
     return chave ? { chave, status: (await this.confirmarSegundaEtapa(nav, chave, papel)).status } : { chave: null, status: v.status };
   }
   confirmarSegundaEtapa = (nav: Navegador, chave: string, papel: Papel = "hub") => nav.ir(`${urlWeb(papel)}/conta/duas-etapas/confirmar`, { metodo: "POST", formulario: { codigo: codigoTotp(chave) } });

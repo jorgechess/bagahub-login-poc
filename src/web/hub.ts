@@ -2,14 +2,15 @@
 import { Auth, Dados, buscarUsuario } from "../lib/supabase.ts";
 import { PROVEDOR_GOOGLE_FALSO, retornoDoSistema, type Sistema } from "../config.ts";
 import { randomBytes } from "node:crypto";
-import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, embaralharCom, escaparIlike, nickValido, novoPkce, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
+import { destinoSeguro, ehEmbaralhado, ehUuid, embaralhar, enderecoInterno, enderecoQueNaoExiste, embaralharCom, escaparIlike, nickValido, novoPkce, nivelDaSessao, numeroDaSessao, problemaDaSenha, senhaConfere } from "../lib/regras.ts";
 import type { Destino } from "../vigia/aviso.ts";
 import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
-import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, paginaDeErro, placa, quandoFoi, recado, responder, secao, semEspacos, solto, type Html } from "./pagina.ts";
+import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, copiar, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, paginaDeErro, placa, quandoFoi, recado, responder, secao, segredo, semEspacos, solto, type Html } from "./pagina.ts";
+import { rotasDaEquipe } from "./equipe.ts";
 import { recusaNaResposta, recusaNoEndereco } from "./recusas.ts";
 
 export { depoisDaTentativa } from "../vigia/hub.ts";
@@ -30,7 +31,7 @@ export interface ConfigHub {
   modoTeste: boolean;
 }
 
-interface Pessoa {
+export interface Pessoa {
   id: string;
   nick: string;
   papel_hub: string;
@@ -40,11 +41,16 @@ interface Pessoa {
 
 const SISTEMAS = ["a", "b"] as const satisfies readonly Sistema[];
 const ehSistema = (v: unknown): v is Sistema => (SISTEMAS as readonly unknown[]).includes(v);
+/** O que um ato da equipe responde: a rota JSON o devolve como está, e a página o põe em palavras. */
+export interface Saida {
+  status: number;
+  corpo: Record<string, unknown>;
+}
 const PAPEIS_NO_SISTEMA = ["jogador", "coach", "admin"];
 /** Quantas vezes errar a senha atual, ou o código do celular, antes de a sessão acabar. */
 const ERROS_ATE_SAIR = 5;
 
-interface SistemaDoCadastro {
+export interface SistemaDoCadastro {
   id: Sistema;
   nome: string;
   client_id?: string;
@@ -231,6 +237,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     });
   }
 
+  /** O caminho para confirmar o código. `next`: para onde ir depois. Só caminho do próprio Hub, conferido ao chegar e ao sair. */
+  const etapaPara = (next: string) => (next === "/" ? "/conta/duas-etapas" : `/conta/duas-etapas?next=${encodeURIComponent(next)}`);
   /** Um aviso, no preto: o que houve e o que fazer. */
   const aviso = (c: Ctx, status: number, titulo: string, texto: string | string[], acao: Html, topo: { texto: string; para: string } | null = MINHA_CONTA) => {
     const [primeiro, ...resto] = [texto].flat();
@@ -270,18 +278,25 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     aviso(c, 400, "O pedido de entrada venceu", s ? "Ele vale por poucos minutos. É só começar de novo." : "Ele vale por poucos minutos. Volte ao sistema em que você ia entrar e comece de novo.", s ? link(`Entrar no ${s.nome}`, entradaDo(s.id)) : VOLTAR_AO_HUB);
   }
 
-  /** Identificadores de fora: pessoa é UUID, sistema é da lista. Responde 400 e devolve null se não forem. */
+  /** Identificadores de fora: pessoa é UUID, sistema é da lista. Null se não forem. */
+  const idsDe = (f: Record<string, unknown>) => (ehUuid(f.pessoa_id) && ehSistema(f.sistema) ? { pessoaId: f.pessoa_id, sistema: f.sistema } : null);
+  const IDS_RUINS: Saida = { status: 400, corpo: { erro: "pessoa ou sistema inválido" } };
+  /** O mesmo, já respondendo 400. */
   function pessoaESistema(c: Ctx, f: Record<string, unknown>): { pessoaId: string; sistema: Sistema } | null {
-    if (ehUuid(f.pessoa_id) && ehSistema(f.sistema)) return { pessoaId: f.pessoa_id, sistema: f.sistema };
-    json(c.res, 400, { erro: "pessoa ou sistema inválido" });
-    return null;
+    const ids = idsDe(f);
+    if (!ids) json(c.res, IDS_RUINS.status, IDS_RUINS.corpo);
+    return ids;
   }
-  /** Repassa a resposta de uma função que o banco executou com o token da pessoa: a recusa dele já vem com o motivo. */
-  function responderDoBanco(c: Ctx, r: { ok: boolean; status: number; corpo: unknown }, certo: unknown): void {
-    if (r.ok) return json(c.res, 200, certo);
+  /** A resposta de uma função que o banco executou com o token da pessoa: a recusa dele já vem com o motivo. */
+  function doBanco(r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>): Saida {
+    if (r.ok) return { status: 200, corpo: certo };
     const motivo = (r.corpo as { message?: unknown } | null)?.message;
-    json(c.res, [400, 403, 404, 409].includes(r.status) ? r.status : 500, { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" });
+    return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" } };
   }
+  const responderDoBanco = (c: Ctx, r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>) => {
+    const s = doBanco(r, certo);
+    json(c.res, s.status, s.corpo);
+  };
   /** Conta um erro de senha ou de código nesta sessão. Passou do limite, a sessão acaba, aqui e no Auth. */
   async function errou(c: Ctx, next: string, mostrar: () => Promise<void> | void): Promise<void> {
     c.sessao.errosDeSenha = (c.sessao.errosDeSenha ?? 0) + 1;
@@ -439,33 +454,62 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // ------------------------------------------------------------------------------------ a segunda etapa do time
   // Qualquer pessoa pode ligar. Ela só dá poder a quem tem papel, e só o aparelho que um dono conferiu.
 
-  /** `next`: para onde ir depois de confirmar. Só caminho do próprio Hub, conferido ao chegar e ao sair. */
-  const etapaPara = (next: string) => (next === "/" ? "/conta/duas-etapas" : `/conta/duas-etapas?next=${encodeURIComponent(next)}`);
-  const pedirCodigo = (rotulo: string, enviar: string, next: string, erro?: string) => formulario("/conta/duas-etapas/confirmar", [escondido("next", next), campoDoCodigo(rotulo, erro), botao(enviar)]);
+  const TITULO_DO_CODIGO = "Código do celular";
+  const telaDoCodigo = (c: Ctx, status: number, next: string, erro?: string) =>
+    responder(c.res, status, {
+      titulo: TITULO_DO_CODIGO,
+      topo: VOLTAR,
+      corpo: placa(TITULO_DO_CODIGO, guia(`Abra o aplicativo de códigos e digite os 6 números do ${marca.nome}.`), formulario("/conta/duas-etapas/confirmar", [
+        escondido("next", next),
+        campoDoCodigo("Código", erro),
+        botao("Confirmar"),
+        // Fora da equipe, a conta deixa de mostrar a porta: por isso o endereço tem de vir de novo.
+        depois("Perdeu o celular?", "Peça a um dono para tirar o código antigo e mandar de novo o endereço desta página. Você fica fora da equipe até ligar o novo e um dono liberar."),
+      ])),
+    });
+  /** A chave que o aplicativo do celular recebe, em grupos de 4 para dar para digitar. */
+  const emGrupos = (chave: string) => (chave.match(/.{1,4}/g) ?? []).join(" ");
 
+  // A página diz o que falta a esta sessão: ligar o código, confirmá-lo, ou um dono liberar. Quem já pode, segue.
   app.get("/conta/duas-etapas", async (c) => {
     const p = await pessoaDaSessao(c);
     const next = destinoSeguro(c.url.searchParams.get("next"));
     if (!p) return redirecionar(c.res, `/login?next=${encodeURIComponent(etapaPara(next))}`);
-    const u = await auth.usuario(c.sessao.tokens!.access_token);
-    const ligada = (u.corpo.factors ?? []).some((x) => x.status === "verified");
-    const papel = await papelEmVigor(c);
+    if ((await papelEmVigor(c)) !== "nenhum") return redirecionar(c.res, next === "/" ? "/jogadores" : next);
+    const acesso = c.sessao.tokens!.access_token;
+    const fator = (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified");
+    if (!fator) {
+      return responder(c.res, 200, {
+        titulo: "Ligar o código do celular",
+        topo: VOLTAR,
+        corpo: placa("Ligar o código do celular", guia("Quem é da equipe entra com a senha e um código que muda no celular."), formulario("/conta/duas-etapas/ligar", [escondido("next", next), ajuda("Tenha à mão um aplicativo de códigos, como o Google Authenticator. A chave aparece só uma vez."), botao("Ligar no meu celular")])),
+      });
+    }
+    // O nível da sessão só escolhe a tela: quem decide o que ela pode é o banco (papel_em_vigor).
+    if (nivelDaSessao(acesso) !== "aal2") return telaDoCodigo(c, 200, next);
+    if (p.trocar_senha) return redirecionar(c.res, trocarAntesDe(next));
     responder(c.res, 200, {
-      titulo: "Código do celular",
-      topo: VOLTAR,
-      corpo: placa("Código do celular", h`<p class="guia" id="papel">nesta sessão: ${papel === "nenhum" ? "jogador" : papel}</p>`, ligada ? pedirCodigo("Código", "Confirmar", next) : formulario("/conta/duas-etapas/ligar", [escondido("next", next), botao("Ligar no meu celular")])),
+      titulo: "Falta um dono liberar",
+      topo: MINHA_CONTA,
+      corpo: solto("Falta um dono liberar", [guia(fator.created_at ? `O código está ligado desde ${quandoFoi(fator.created_at)}.` : "O código está ligado."), guia("Avise um dono. Ele confirma com você esse horário e abre a área da equipe.")], link("Ver se já liberou", etapaPara(next))),
     });
   });
 
   app.post("/conta/duas-etapas/ligar", async (c) => {
     if (!(await pessoaDaSessao(c))) return redirecionar(c.res, "/login?next=/conta/duas-etapas");
+    const next = destinoSeguro((await c.corpo()).next);
     const r = await auth.ligarFator(c.sessao.tokens!.access_token, `aparelho-${randomBytes(4).toString("hex")}`);
-    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return aviso(c, 400, "Não ligou", "Não consegui ligar o código do celular. Se você já tem um e perdeu o celular, fale com um dono.", link("Voltar", "/conta/duas-etapas"));
+    if (!r.ok || !ehUuid(r.corpo?.id) || !r.corpo.totp?.secret) return aviso(c, 400, "Não ligou", "Não consegui ligar o código do celular. Se você já tem um e perdeu o celular, fale com um dono.", link("Voltar", etapaPara(next)));
     c.sessao.fatorNovo = r.corpo.id;
     responder(c.res, 200, {
       titulo: "Ligar o código do celular",
       topo: VOLTAR,
-      corpo: placa("Ligar o código do celular", guia("Ponha esta chave no aplicativo de códigos do celular:"), h`<p class="segredo" id="chave">${r.corpo.totp.secret}</p>${pedirCodigo("Código que apareceu", "Ligar", destinoSeguro((await c.corpo()).next))}`),
+      corpo: placa("Ligar o código do celular", guia("Quem é da equipe entra com a senha e um código que muda no celular."), formulario("/conta/duas-etapas/confirmar", [
+        escondido("next", next),
+        segredo({ rotulo: "1. Copie esta chave", ajuda: "Cole em um aplicativo de códigos, como o Google Authenticator. Não mostre a ninguém.", id: "chave", valor: emGrupos(r.corpo.totp.secret), depois: copiar("Copiar a chave", "chave", "linha") }),
+        campoDoCodigo("2. Digite o código que apareceu"),
+        botao("Ligar"),
+      ])),
     });
   });
 
@@ -475,16 +519,16 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const next = destinoSeguro(f.next);
     const acesso = c.sessao.tokens!.access_token;
     const fator = c.sessao.fatorNovo ?? (await auth.usuario(acesso)).corpo.factors?.find((x) => x.status === "verified")?.id;
-    if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", "/conta/duas-etapas"));
-    const errado = (texto: string) => errou(c, etapaPara(next), () => responder(c.res, 400, { titulo: "Código do celular", topo: VOLTAR, corpo: placa("Código do celular", null, pedirCodigo("Código", "Confirmar", next, texto)) }));
+    if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", etapaPara(next)));
+    const errado = (texto: string) => errou(c, etapaPara(next), () => telaDoCodigo(c, 400, next, `${texto} Com ${ERROS_ATE_SAIR} erros, você precisa entrar outra vez.`));
     const codigo = semEspacos(f.codigo);
     if (!/^\d{6}$/.test(codigo)) return errado("O código tem 6 números.");
     const d = await auth.desafiarFator(acesso, fator);
     const r = d.ok && d.corpo.id ? await auth.conferirFator(acesso, fator, d.corpo.id, codigo) : null;
-    if (!r?.ok || !r.corpo.access_token) return errado("O código não confere.");
+    if (!r?.ok || !r.corpo.access_token) return errado("O código não confere. Espere o próximo aparecer no aplicativo e digite de novo.");
     // O Auth sobe esta sessão de nível e encerra as outras. O número do cookie também troca.
     c.trocarSessao({ tokens: r.corpo, provouSenha: c.sessao.provouSenha });
-    redirecionar(c.res, next === "/" ? "/conta/duas-etapas" : next);
+    redirecionar(c.res, etapaPara(next));
   });
 
   // Consentimento. Cortesia, não trava: quem chamar a API direto pula esta página. A trava é o gancho do token.
@@ -545,7 +589,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       titulo: "Minha conta",
       topo: marca.portal ? { texto: "Voltar", para: marca.portal } : null,
       corpo: h`${alertaDaSenha(mudancas)}<div class="duas"><div><section class="solto"><h1 class="nick-titulo" id="quem">${p.nick}</h1>${ajuda(`O seu nick no ${marca.nome}.`)}</section>
-        ${p.papel_hub !== "nenhum" && secao("Área da equipe", ajuda("Para cadastrar, liberar e retirar jogadores, com o código do celular."), link("Abrir a área da equipe", "/conta/duas-etapas"))}
+        ${p.papel_hub !== "nenhum" && secao("Área da equipe", ajuda("Para cadastrar, liberar e retirar jogadores, com o código do celular."), link("Abrir a área da equipe", "/jogadores"))}
         ${secao("Senha", outras, link("Trocar a senha", "/trocar-senha", "creme"))}</div>
         <div>${secao("Sair", [ajuda(`Você sai do ${marca.nome} em todos os aparelhos.${nomes.length > 0 ? ` D${lista("do", nomes).slice(1)}, saia por lá.` : ""}`), formulario("/sair", botao("Sair", "linha"), "acoes")])}</div></div>`,
     });
@@ -606,24 +650,31 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     }
   }
 
+  /** Cada ato é uma função só. A rota JSON confere quem pede e devolve a saída; a página (equipe.ts) confere do mesmo jeito. */
+  type Ato = (quem: Pessoa, f: Record<string, unknown>, c: Ctx) => Promise<Saida>;
+  const rotaDaEquipe = (caminho: string, ato: Ato) =>
+    app.post(caminho, async (c) => {
+      const quem = await exigirEquipe(c);
+      if (!quem) return;
+      const s = await ato(quem, await c.json(), c);
+      json(c.res, s.status, s.corpo);
+    });
+
   // Cadastro: endereço autorizado -> conta no Auth -> linha em pessoas. Se algo falha, desfaz e dá baixa.
-  app.post("/equipe/pessoas", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
+  const cadastrarPessoa: Ato = async (quem, f) => {
     const nick = String(f.nick ?? "");
-    if (!nickValido(nick)) return json(c.res, 400, { erro: "nick fora do formato" });
+    if (!nickValido(nick)) return { status: 400, corpo: { erro: "nick fora do formato" } };
     // Ninguém nasce com papel: a pessoa liga a segunda etapa, e só então um dono o dá (/equipe/papel).
-    if (f.papel_hub !== undefined && f.papel_hub !== "nenhum") return json(c.res, 400, { erro: "cadastre como jogador; o papel é dado depois, por um dono, com a segunda etapa ligada" });
-    if (f.password_hash !== undefined && !ehEmbaralhado(f.password_hash)) return json(c.res, 400, { erro: "a senha trazida precisa estar embaralhada em bcrypt" });
+    if (f.papel_hub !== undefined && f.papel_hub !== "nenhum") return { status: 400, corpo: { erro: "cadastre como jogador; o papel é dado depois, por um dono, com a segunda etapa ligada" } };
+    if (f.password_hash !== undefined && !ehEmbaralhado(f.password_hash)) return { status: 400, corpo: { erro: "a senha trazida precisa estar embaralhada em bcrypt" } };
     if (f.password_hash === undefined) {
       const problema = problemaDaSenha(String(f.senha ?? ""), nick);
-      if (problema) return json(c.res, 400, { erro: problema });
+      if (problema) return { status: 400, corpo: { erro: problema } };
     }
     const email = typeof f.email === "string" ? f.email.toLowerCase() : enderecoInterno(nick);
 
     const jaExiste = await banco.ler("pessoas", `select=id&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
-    if (jaExiste.corpo.length > 0) return json(c.res, 409, { erro: "nick já cadastrado no Hub" });
+    if (jaExiste.corpo.length > 0) return { status: 409, corpo: { erro: "nick já cadastrado no Hub" } };
 
     await banco.gravar("enderecos_autorizados", { email, criado_por: quem.id }, "email");
     const corpo: Record<string, unknown> = { email, email_confirm: cfg.modoTeste && f.sem_confirmar === true ? false : true };
@@ -632,7 +683,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     const u = await admin.criarUsuario(corpo);
     if (!u.ok || !u.corpo.id) {
       await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
-      return json(c.res, 400, { erro: `conta não criada (${u.status})` });
+      return { status: 400, corpo: { erro: `conta não criada (${u.status})` } };
     }
     const p = await banco.inserir<Pessoa>("pessoas", {
       id: u.corpo.id,
@@ -645,39 +696,37 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!p.ok) {
       await admin.apagarUsuario(u.corpo.id);
       await banco.apagar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`);
-      return json(c.res, 400, { erro: "pessoa não gravada; conta desfeita", detalhe: p.corpo });
+      return { status: 400, corpo: { erro: "pessoa não gravada; conta desfeita", detalhe: p.corpo } };
     }
     await banco.mudar("enderecos_autorizados", `email=eq.${encodeURIComponent(email)}`, { usado_em: new Date().toISOString() });
     await banco.inserir("auditoria", { quem: quem.id, o_que: "cadastro", alvo: { pessoa: u.corpo.id, nick } });
-    json(c.res, 201, { id: u.corpo.id, nick, email });
-  });
+    return { status: 201, corpo: { id: u.corpo.id, nick, email } };
+  };
+  rotaDaEquipe("/equipe/pessoas", cadastrarPessoa);
 
   // Ligação "pessoa do Hub = conta no sistema". Checa colisão no sistema nos dois casos: com a_criar, de
   // nick e de endereço, contra qualquer conta; com conta_ref, de endereço, contra qualquer OUTRA conta (é
   // nela que o Auth do sistema ligaria a pessoa pelo endereço, em vez da conta que o time confirmou).
   // É um aviso cedo para o time. Quem barra de fato a ligação errada é o banco do sistema.
-  app.post("/equipe/ligacoes", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
-    const ids = pessoaESistema(c, f);
-    if (!ids) return;
+  const ligarConta: Ato = async (quem, f) => {
+    const ids = idsDe(f);
+    if (!ids) return IDS_RUINS;
     const { pessoaId, sistema } = ids;
     const aCriar = f.a_criar === true;
-    if (!aCriar && !ehUuid(f.conta_ref)) return json(c.res, 400, { erro: "informe conta_ref (o número da conta no sistema) ou a_criar" });
+    if (!aCriar && !ehUuid(f.conta_ref)) return { status: 400, corpo: { erro: "informe conta_ref (o número da conta no sistema) ou a_criar" } };
 
     if (!(cfg.modoTeste && f.pular_colisao === true)) {
       const p = await banco.ler<Pessoa>("pessoas", `select=id,nick&id=eq.${pessoaId}`);
       const u = await buscarUsuario(cfg.api, cfg.servico, pessoaId);
-      if (!p.corpo[0] || !u?.email) return json(c.res, 404, { erro: "pessoa não encontrada" });
+      if (!p.corpo[0] || !u?.email) return { status: 404, corpo: { erro: "pessoa não encontrada" } };
       const existe = await existeNoSistema(sistema, p.corpo[0].nick, u.email, aCriar ? undefined : String(f.conta_ref));
-      if (existe === null) return json(c.res, 503, { erro: "não consegui checar a colisão no sistema; nada gravado" });
+      if (existe === null) return { status: 503, corpo: { erro: "não consegui checar a colisão no sistema; nada gravado" } };
       if (existe) {
-        return json(c.res, 409, {
+        return { status: 409, corpo: {
           erro: aCriar
             ? "colisão: já existe conta com esse nick ou endereço no sistema"
             : "colisão: outra conta do sistema tem o endereço desta pessoa; nada gravado",
-        });
+        } };
       }
     }
     const r = await banco.gravar(
@@ -685,11 +734,12 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       { pessoa_id: pessoaId, sistema_id: sistema, conta_ref: aCriar ? null : f.conta_ref, estado: aCriar ? "a_criar" : "confirmada", confirmado_por: quem.id },
       "pessoa_id,sistema_id",
     );
-    if (!r.ok) return json(c.res, 400, { erro: "ligação não gravada", detalhe: r.corpo });
+    if (!r.ok) return { status: 400, corpo: { erro: "ligação não gravada", detalhe: r.corpo } };
     await banco.inserir("auditoria", { quem: quem.id, o_que: "ligacao", alvo: { pessoa: pessoaId, sistema, aCriar } });
     void entregarAvisos(); // a mudança na ligação gera aviso no banco (gatilho em contas_ligadas)
-    json(c.res, 201, { ok: true });
-  });
+    return { status: 201, corpo: { ok: true } };
+  };
+  rotaDaEquipe("/equipe/ligacoes", ligarConta);
 
   // Recusa uma ligação (o time descobriu que a conta não é da pessoa). O sistema é avisado pelo gatilho.
   app.post("/equipe/ligacoes/recusar", async (c) => {
@@ -718,36 +768,32 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     json(c.res, 200, { ok: true });
   });
 
-  app.post("/equipe/acessos", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
-    if (!pessoaESistema(c, f)) return;
+  const darAcesso: Ato = async (quem, f) => {
+    if (!idsDe(f)) return IDS_RUINS;
     const papel = f.papel ?? "jogador";
-    if (!PAPEIS_NO_SISTEMA.includes(papel as string) || !["undefined", "string"].includes(typeof (f.nivel ?? undefined))) return json(c.res, 400, { erro: "papel ou nível inválido" });
+    if (!PAPEIS_NO_SISTEMA.includes(papel as string) || !["undefined", "string"].includes(typeof (f.nivel ?? undefined))) return { status: 400, corpo: { erro: "papel ou nível inválido" } };
     const r = await banco.gravar(
       "acessos",
       { pessoa_id: f.pessoa_id, sistema_id: f.sistema, papel, nivel: f.nivel ?? null, concedido_por: quem.id },
       "pessoa_id,sistema_id",
     );
-    if (!r.ok) return json(c.res, 400, { erro: "acesso não gravado", detalhe: r.corpo });
+    if (!r.ok) return { status: 400, corpo: { erro: "acesso não gravado", detalhe: r.corpo } };
     await banco.inserir("auditoria", { quem: quem.id, o_que: "concessao", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
     void entregarAvisos();
-    json(c.res, 201, { ok: true });
-  });
+    return { status: 201, corpo: { ok: true } };
+  };
+  rotaDaEquipe("/equipe/acessos", darAcesso);
 
   // Retirada: apagar a linha dispara, no banco, o aviso, a revogação do consentimento e das sessões do cliente.
-  app.post("/equipe/acessos/retirar", async (c) => {
-    const quem = await exigirEquipe(c);
-    if (!quem) return;
-    const f = await c.json();
-    if (!pessoaESistema(c, f)) return;
+  const retirarAcesso: Ato = async (quem, f) => {
+    if (!idsDe(f)) return IDS_RUINS;
     const r = await banco.apagar("acessos", `pessoa_id=eq.${f.pessoa_id}&sistema_id=eq.${f.sistema}`);
-    if (!r.ok) return json(c.res, 400, { erro: "acesso não retirado", detalhe: r.corpo });
+    if (!r.ok) return { status: 400, corpo: { erro: "acesso não retirado", detalhe: r.corpo } };
     await banco.inserir("auditoria", { quem: quem.id, o_que: "retirada", alvo: { pessoa: f.pessoa_id, sistema: f.sistema } });
     void entregarAvisos();
-    json(c.res, 200, { retirados: r.corpo.length });
-  });
+    return { status: 200, corpo: { retirados: r.corpo.length } };
+  };
+  rotaDaEquipe("/equipe/acessos/retirar", retirarAcesso);
 
   // As três rotas abaixo rodam no banco com o token de quem pede: é ele que confere a segunda etapa e o papel.
 
@@ -782,19 +828,18 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // Manda alguém trocar a senha. `senha`: uma provisória, para quem esqueceu a dela; quem digita é o time, e a resposta
   // não a repete. Sem ela, a pessoa entra com a de agora e só consegue criar outra.
-  app.post("/equipe/senha", async (c) => {
-    if (!(await exigirEquipe(c))) return;
-    const f = await c.json();
-    if (!ehUuid(f.pessoa_id)) return json(c.res, 400, { erro: "pessoa inválida" });
+  const exigirTroca: Ato = async (_quem, f, c) => {
+    if (!ehUuid(f.pessoa_id)) return { status: 400, corpo: { erro: "pessoa inválida" } };
     if (f.senha !== undefined) {
       const dela = await banco.ler<{ nick: string }>("pessoas", `select=nick&id=eq.${f.pessoa_id}`);
       const problema = typeof f.senha === "string" ? problemaDaSenha(f.senha, dela.ok ? dela.corpo[0]?.nick : "") : "senha inválida";
-      if (problema) return json(c.res, 400, { erro: problema });
+      if (problema) return { status: 400, corpo: { erro: problema } };
     }
     const r = await comoAPessoa(c).rpc<string>("exigir_troca_de_senha", { p_pessoa: f.pessoa_id, p_hash: f.senha === undefined ? null : await embaralhar(f.senha as string) });
     if (r.ok) void entregarAvisos();
-    responderDoBanco(c, r, { exigida: true });
-  });
+    return doBanco(r, { exigida: true });
+  };
+  rotaDaEquipe("/equipe/senha", exigirTroca);
 
   // Quem fez o quê. É aqui que um dono vê se alguém da equipe anda pondo senha provisória sem ninguém pedir.
   app.get("/equipe/auditoria", async (c) => {
@@ -843,6 +888,19 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       })),
     });
   });
+
+  /** Pergunta a um sistema, com o segredo dele, algo que só ele sabe. Null: não respondeu, ou não do jeito esperado. */
+  async function perguntar(s: Sistema, caminho: string, corpo: unknown): Promise<Record<string, unknown> | null> {
+    if (caminhoCortado[s]) return null;
+    try {
+      const r = await fetch(`${cfg.webDoSistema[s]}/api/hub/${caminho}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` }, body: JSON.stringify(corpo), redirect: "error", signal: AbortSignal.timeout(4000) });
+      const v: unknown = r.ok ? await r.json() : null;
+      return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  rotasDaEquipe({ app, banco, pessoaDaSessao, papelEmVigor, cadastro, etapaPara, trocarAntesDe, aviso, perguntar, cadastrarPessoa, ligarConta, darAcesso, retirarAcesso, exigirTroca });
 
   // ------------------------------------------------------------------------------------- entrega de avisos
 
