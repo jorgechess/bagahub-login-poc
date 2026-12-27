@@ -76,12 +76,12 @@ drop function if exists
   public.queda_acertou(uuid, uuid), public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir();
 
 -- As sessões das páginas. Quem estava dentro entra de novo.
-drop table if exists public.paginas_guardados, public.paginas_sessoes, public.paginas_vezes;
+drop table if exists public.paginas_guardados, public.paginas_sessoes, public.paginas_vezes, public.paginas_freio;
 drop function if exists
   public.paginas_limpar(), public.sessao_ler(text), public.sessao_criar(text, text, int, text), public.sessao_gravar(text, text, int),
   public.sessao_apagar(text), public.sessao_tentar(text), public.sessao_acertou(text, boolean), public.sessao_devolver(text), public.guardado_por(text, text, text, int, int),
   public.guardado_ver(text, text), public.guardado_tirar(text, text), public.guardado_comecar(text, text), public.guardado_terminar(text, text, text),
-  public.paginas_de_vez_em_quando(text, int);
+  public.paginas_de_vez_em_quando(text, int), public.freio_limpar(), public.freio_passar(text, int, int);
 
 -- Os ganchos ficam neutros.
 create or replace function public.gancho_token(event jsonb) returns jsonb

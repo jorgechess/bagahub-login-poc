@@ -3,6 +3,7 @@
 import type { Sistema } from "../config.ts";
 import { exigirHttps } from "../lib/formatos.ts";
 import { destinoDoAmbiente, type Ler } from "../vigia/aviso.ts";
+import { visitanteDaVercel } from "../web/freio.ts";
 import { chaveDaSessao } from "../web/guarda.ts";
 import { criarHub } from "../web/hub.ts";
 import { exigirMarca } from "../web/marca.ts";
@@ -49,6 +50,7 @@ export function montarDoAmbiente(ler: Ler): App {
     segredoDoVigia: ler("VIGIA_SEGREDO"),
     aviso: destinoDoAmbiente(ler),
     semProcesso: true,
+    visitante: visitanteDaVercel,
     modoTeste: false,
   };
   const montar =

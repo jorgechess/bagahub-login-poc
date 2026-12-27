@@ -17,6 +17,7 @@ import { donoDoToken, ehEmbaralhado, ehUuid, embaralhar, enderecoQueNaoExiste, e
 import { consultarUsuario } from "../lib/supabase.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
 import { ESPERE, NINGUEM, NaoRespondeu, TENTE_JA, firme, passageira, semLancar } from "./firme.ts";
+import { MUITAS, abriuAPagina, criarFreio, type Visitante } from "./freio.ts";
 import { Guarda, armarioNoBanco } from "./guarda.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
@@ -42,6 +43,8 @@ export interface ConfigSistema {
   chaveDaSessao?: Buffer;
   /** Roda na Vercel: sem relógio, e o trabalho de depois da resposta termina antes dela. */
   semProcesso?: boolean;
+  /** Como saber o endereço de quem visita, onde alguém o garante (Vercel). Sem isto, não há freio por endereço. */
+  visitante?: Visitante;
   /** Intervalo do vigia, em segundos. */
   vigiaS?: number;
   /** Para onde vão os avisos ao time. */
@@ -98,6 +101,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   const banco = new Dados(cfg.api, cfg.servico);
   const app = criarApp(`sid_${cfg.sistema}`, cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(nome), terminarAntes: cfg.semProcesso, guarda: cfg.chaveDaSessao && new Guarda(armarioNoBanco(banco), cfg.chaveDaSessao) });
   const hub = new Dados(cfg.hubApi, cfg.hubAnon);
+  /** Conta no banco daqui: com o Hub fora do ar, a entrada de emergência segue com o mesmo freio. */
+  const freio = criarFreio(banco, cfg.chaveDaSessao, cfg.visitante);
   const chave = { p_sistema: cfg.sistema, p_chave: cfg.chaveSistema };
   let hubCortado = false;
   /** Ligações desfeitas pelo passo 9 (só para os testes conferirem que a ligação errada existiu). */
@@ -277,14 +282,15 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     return r?.ok === true && r.corpo === true;
   }
   /** Entrar: os dois caminhos, ou, com o Hub fora do ar, só o login direto. O erro é sempre o mesmo, exista a conta ou não. */
-  async function telaDeEntrar(c: Ctx, status = 200, erro?: { identificador: string; semResposta?: boolean }): Promise<void> {
+  async function telaDeEntrar(c: Ctx, status = 200, erro?: { identificador: string; semResposta?: boolean; muitas?: boolean }): Promise<void> {
     const emergencia = await reservaLigada();
     const noErro = erro !== undefined;
     const porEmail = cfg.sistema === "b" && !emergencia;
     const identificador = erro?.identificador.slice(0, 200);
     const entrar = formulario("/entrar-antigo", [
       erro?.semResposta && recado(TENTE_JA, ESPERE),
-      noErro && !erro.semResposta && recado(`${porEmail ? "E-mail" : "Nick"} ou senha incorretos.`, emergencia ? "Confira os dois e tente de novo." : `Confira os dois e tente de novo. Se já foi avisado para usar o ${marca.nome}, entre por ele, aqui embaixo.`),
+      erro?.muitas && recado(MUITAS),
+      noErro && !erro.semResposta && !erro.muitas && recado(`${porEmail ? "E-mail" : "Nick"} ou senha incorretos.`, emergencia ? "Confira os dois e tente de novo." : `Confira os dois e tente de novo. Se já foi avisado para usar o ${marca.nome}, entre por ele, aqui embaixo.`),
       campoDoNick({ nome: "identificador", rotulo: porEmail ? "E-mail" : "Nick", valor: identificador, noErro, foco: noErro && !identificador }),
       campoDeSenha({ auto: "current-password", ultimo: true, noErro, foco: noErro && !!identificador }),
       botao("Entrar"),
@@ -340,7 +346,12 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     json(c.res, 200, { ativo: naoVirou(s.situacao) || (s.linha?.ativo ?? false) });
   });
 
-  app.get("/entrar", (c) => {
+  const telaDeMuitas = (c: Ctx, para: string) => tela(c, 429, "Espere um minuto", h`${motivo(MUITAS)}<div class="acoes">${link("Tentar de novo", para)}</div>`);
+
+  app.get("/entrar", async (c) => {
+    // Antes de criar a linha de quem ainda não entrou.
+    if (!abriuAPagina(c.req)) return json(c.res, 403, { erro: "abra esta página direto" });
+    if (!(await freio(c.req, "visita"))) return telaDeMuitas(c, "/entrar");
     const pkce = novoPkce();
     c.sessao.verificador = pkce.verificador;
     c.sessao.fluxo = "entrar";
@@ -375,6 +386,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       if (veioErro && !(await hubAtende())) return telaDoHubMudo(c);
       return recusa(c, 403, "Não entrou", recusaNoEndereco(c.url.searchParams), AJUDA);
     }
+    if (!(await freio(c.req, "entrar"))) return telaDeMuitas(c, `${c.url.pathname}${c.url.search}`);
     const r = await firme(auth.trocarCodigo(codigo, c.sessao.verificador)); // sem resposta, o código ainda pode valer: recarregar tenta de novo
     c.sessao.verificador = undefined;
     if (!r.ok) {
@@ -402,6 +414,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   app.post("/entrar-antigo", async (c) => {
     const f = await c.corpo();
     const ident = (f.identificador ?? "").trim();
+    if (!(await freio(c.req, "entrar"))) return telaDeEntrar(c, 429, { identificador: ident, muitas: true });
     /** O nick que não existe faz as mesmas perguntas do que existe: uma falha no meio não conta quem tem conta aqui. */
     const enderecoDe = async (): Promise<string> => {
       if (ident.includes("@")) return ident.toLowerCase();
@@ -791,6 +804,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     const fator = c.sessao.fatorNovo ?? (await firme(auth.usuario(acesso))).corpo.factors?.find((x) => x.status === "verified")?.id;
     if (!fator) return recusa(c, 400, "Não confirmou", "Ligue a segunda etapa primeiro.");
     const codigo = semEspacos((await c.corpo()).codigo);
+    const inteiro = /^\d{6}$/.test(codigo);
+    if (inteiro && !(await freio(c.req, "codigo"))) return tela(c, 429, "Não confirmou", pedirCodigo("Código do celular", MUITAS)); // não conta como erro dela
     // Cinco erros, e a sessão acaba aqui e no Auth: chutar o código exige acertar a senha de novo a cada cinco. A tentativa
     // conta antes de ser conferida, em todas as cópias.
     const vez = await c.tentar();
@@ -801,7 +816,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     if (vez > 5) return recusa(c, 401, "Não confirmou", "Erros demais. Entre de novo.");
     let r: Awaited<ReturnType<Auth["conferirFator"]>> | null = null;
     try {
-      const d = /^\d{6}$/.test(codigo) ? await firme(auth.desafiarFator(acesso, fator)) : null;
+      const d = inteiro ? await firme(auth.desafiarFator(acesso, fator)) : null;
       r = d?.ok && d.corpo.id ? await firme(auth.conferirFator(acesso, fator, d.corpo.id, codigo)) : null;
     } catch (e) {
       if (!(e instanceof NaoRespondeu)) throw e;

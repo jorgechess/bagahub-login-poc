@@ -122,13 +122,15 @@ export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promis
 export const migracaoDoVigia = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261226000001_vigia.sql"), "utf8");
 
 export const migracaoDasSessoes = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261229000001_sessoes_das_paginas.sql"), "utf8");
+export const migracaoDoFreio = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261230000001_freio_por_endereco.sql"), "utf8");
 export const migracaoDaTrava = () => readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261228000001_trava_da_equipe.sql"), "utf8");
 
-/** O Hub como ele passa a se instalar: as seis migrações. */
+/** O Hub como ele passa a se instalar: as sete migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
   const db = await bancoDoHubAntesDaTrava();
   await db.exec(migracaoDaTrava());
   await db.exec(migracaoDasSessoes("hub"));
+  await db.exec(migracaoDoFreio("hub"));
   return db;
 }
 export async function bancoDoHubAntesDaTrava(): Promise<PGlite> {
@@ -155,13 +157,14 @@ export async function sessaoDaEquipe(db: PGlite, pessoa: string): Promise<Record
   return { sub: pessoa, role: "authenticated", session_id: sessao, aal: "aal2" };
 }
 
-/** O sistema como ele passa a se instalar: as quatro migrações, e nenhuma conta liberada. */
+/** O sistema como ele passa a se instalar: as cinco migrações, e nenhuma conta liberada. */
 export async function bancoComConvivencia(): Promise<PGlite> {
   const db = await bancoSemMigracao();
   await db.exec(migracao("sistema-a"));
   await db.exec(migracaoDaConvivencia());
   await db.exec(migracaoDoVigia("sistema-a"));
   await db.exec(migracaoDasSessoes("sistema-a"));
+  await db.exec(migracaoDoFreio("sistema-a"));
   return db;
 }
 

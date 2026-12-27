@@ -1,17 +1,11 @@
 // Duas cópias de cada servidor sobre o mesmo banco, e cada pedido numa: é como a Vercel atende. O percurso inteiro, o que
 // decide segurança (erros, uso único, sair) e cópias que reiniciam. Os servidores e os bancos são de verdade; só o Auth é de
 // mentira. PGlite tem uma conexão só: a corrida entre duas transações do Postgres não é provada aqui, só a ordem dos pedidos.
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Navegador, quemEsta, type Visita } from "../../src/prova/navegador.ts";
-import { montar } from "../../src/vercel/montar.ts";
-import type { ConfigHub } from "../../src/web/hub.ts";
-import type { ConfigSistema } from "../../src/web/sistema.ts";
 import { como } from "../sql/apoio.ts";
-import { CADASTRO, subirMundo, type Copia, type Fabrica, type MundoDasTelas } from "./mundo-das-telas.ts";
+import { fabricaDaVercel } from "./fabrica-da-vercel.ts";
+import { CADASTRO, subirMundo, type MundoDasTelas } from "./mundo-das-telas.ts";
 import { chaveDaPagina, codigoDaChave } from "./servidores.ts";
 
 const NOVA = "barco-verde-22";
@@ -20,33 +14,6 @@ const provisoria = (v: Visita) => /id="prov"[^>]*>([^<]+)</.exec(v.texto)?.[1];
 const escondidos = (v: Visita) => Object.fromEntries([...v.texto.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((x) => [x[1]!, x[2]!]));
 /** O cookie deste navegador num servidor, como alguém que o tivesse copiado. */
 const cookieDe = (nav: Navegador, base: string) => [...((nav as unknown as { cookies: Map<string, Map<string, string>> }).cookies.get(new URL(base).host) ?? [])].map(([n, v]) => `${n}=${v}`).join("; ");
-
-/** O pacote da Vercel no lugar do servidor local: carregado do arquivo montado, com tudo vindo do ambiente. */
-async function fabricaDaVercel(): Promise<Fabrica> {
-  const saida = join(mkdtempSync(join(tmpdir(), "vercel-")), "output");
-  await montar(saida, { comVigia: false, regiao: "gru1" });
-  const pacote = pathToFileURL(join(saida, "functions", "paginas.func", "index.mjs")).href;
-  let n = 0;
-  async function carregar(ambiente: Record<string, string>): Promise<Copia> {
-    const antes = { ...process.env };
-    // O que a Vercel não tem: a pasta da marca e o modo de teste. O que ela tem: só isto.
-    for (const k of ["PASTA_DA_MARCA", "POC_TESTE"]) delete process.env[k];
-    Object.assign(process.env, ambiente, { MARCA: "exemplo" });
-    try {
-      // Cada endereço diferente carrega o arquivo de novo, com memória própria: é outra cópia.
-      const { default: funcao } = (await import(/* @vite-ignore */ `${pacote}?copia=${n++}`)) as { default: (req: unknown, res: unknown) => Promise<void> };
-      return { servidor: { emit: (_e: string, req: unknown, res: unknown) => (void funcao(req, res), true) } as Copia["servidor"], parar: () => undefined };
-    } finally {
-      for (const k of Object.keys(process.env)) if (!(k in antes)) delete process.env[k];
-      Object.assign(process.env, antes);
-    }
-  }
-  const comum = (c: ConfigHub | ConfigSistema) => ({ ENDERECO: c.web, SUPABASE_URL: c.api, SUPABASE_PUBLICA: c.anon, SUPABASE_SECRETA: c.servico, SESSAO_CHAVE: c.chaveDaSessao!.toString("base64url") });
-  return {
-    hub: (c) => carregar({ ...comum(c), PAPEL: "hub", HUB_SISTEMAS: JSON.stringify(Object.fromEntries((["a", "b"] as const).map((s) => [s, { web: c.webDoSistema[s], segredo: c.hubParaSistema[s], api: new URL(c.voltaDoSistema![s]!).origin }]))) }),
-    sistema: (c) => carregar({ ...comum(c), PAPEL: c.sistema, SISTEMA_NOME: c.nome!, HUB_API: c.hubApi, HUB_ANON: c.hubAnon, HUB_CHAVE: c.chaveSistema, HUB_SEGREDO: c.segredoDoHub }),
-  };
-}
 
 /** O percurso inteiro de um jogador novo, com a equipe do outro lado. Lança no primeiro passo que não sai como deve. */
 async function percurso(m: MundoDasTelas, aCadaPasso: () => Promise<void> = async () => undefined): Promise<void> {
@@ -268,7 +235,7 @@ describe("o mesmo percurso no pacote montado para a Vercel", { timeout: 90_000 }
   let m: MundoDasTelas;
   beforeAll(async () => {
     // As chaves do ensaio são curtas; a entrada da Vercel exige 16 caracteres.
-    m = await subirMundo({ copias: 2, fabrica: await fabricaDaVercel(), chavesLongas: true, voltaDeVerdade: true });
+    m = await subirMundo({ copias: 2, fabrica: await fabricaDaVercel(), chavesLongas: true, voltaDeVerdade: true, borda: true });
     vi.spyOn(console, "error").mockImplementation(() => undefined);
   }, 90_000);
   afterAll(() => {

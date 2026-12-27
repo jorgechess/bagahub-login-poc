@@ -8,6 +8,7 @@ import { criarVigiaDoHub } from "../vigia/hub.ts";
 import { atender } from "../vigia/pedido.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
 import { ESPERE, NINGUEM, NaoRespondeu, TENTE_JA, firme, passageira, semLancar } from "./firme.ts";
+import { MUITAS, abriuAPagina, criarFreio, type Visitante } from "./freio.ts";
 import { Guarda, armarioNoBanco } from "./guarda.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
@@ -31,6 +32,8 @@ export interface ConfigHub {
   chaveDaSessao?: Buffer;
   /** Roda na Vercel: sem relógios, e o trabalho de depois da resposta termina antes dela. */
   semProcesso?: boolean;
+  /** Como saber o endereço de quem visita, onde alguém o garante (Vercel). Sem isto, não há freio por endereço. */
+  visitante?: Visitante;
   /** Para onde vão os avisos ao time. */
   aviso?: Destino;
   /** O segredo com que a tarefa agendada acorda o vigia por aqui (POST /vigia). Sem ele, a rota recusa tudo. */
@@ -111,6 +114,13 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   const admin = new Auth(cfg.api, cfg.servico);
   const banco = new Dados(cfg.api, cfg.servico);
   const app = criarApp("sid_hub", cfg.web.startsWith("https://"), { origem: () => cfg.web, recursos, paginaDeErro: paginaDeErro(), terminarAntes: cfg.semProcesso, guarda: cfg.chaveDaSessao && new Guarda(armarioNoBanco(banco), cfg.chaveDaSessao) });
+  const freio = criarFreio(banco, cfg.chaveDaSessao, cfg.visitante);
+  /** Antes de criar uma linha para quem ainda não entrou. Falso: a pessoa já tem a resposta. */
+  async function podeVisitar(c: Ctx): Promise<boolean> {
+    if (!abriuAPagina(c.req)) return json(c.res, 403, { erro: "abra esta página direto" }), false;
+    if (await freio(c.req, "visita")) return true;
+    return aviso(c, 429, "Espere um minuto", MUITAS, link("Voltar", "/login"), null), false;
+  }
   /** Os sistemas ligados a este Hub, dos que ele conhece. */
   const ligados = SISTEMAS.filter((s) => cfg.hubParaSistema[s] !== undefined);
   const caminhoCortado: Record<Sistema, boolean> = { a: false, b: false };
@@ -375,6 +385,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   app.post("/login", async (c) => {
     const f = await c.corpo();
     const next = destinoSeguro(f.next);
+    if (!(await freio(c.req, "entrar"))) return telaDeEntrar(c, 429, { next, nick: f.nick, erro: MUITAS });
     let r: Awaited<ReturnType<Auth["senha"]>>;
     try {
       r = await firme(auth.senha(await enderecoDoLogin(f.nick ?? ""), f.senha ?? ""));
@@ -390,7 +401,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     redirecionar(c.res, next);
   });
 
-  app.get("/login/google", (c) => {
+  app.get("/login/google", async (c) => {
+    if (!(await podeVisitar(c))) return;
     const pkce = novoPkce();
     c.sessao.verificador = pkce.verificador;
     c.sessao.depois = destinoSeguro(c.url.searchParams.get("next"));
@@ -404,6 +416,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       console.error(`[hub] retorno sem código: ${paraRegistro(c.url.search)}`);
       return aviso(c, 403, "Não entrou", recusaNoEndereco(c.url.searchParams), VOLTAR_AO_HUB, null);
     }
+    if (!(await freio(c.req, "entrar"))) return aviso(c, 429, "Espere um minuto", MUITAS, link("Tentar de novo", `${c.url.pathname}${c.url.search}`), null);
     const r = await firme(auth.trocarCodigo(codigo, c.sessao.verificador)); // sem resposta, o código ainda pode valer: recarregar tenta de novo
     c.sessao.verificador = undefined;
     if (!r.ok) {
@@ -575,6 +588,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!fator) return aviso(c, 400, "Não confirmou", "Ligue o código do celular primeiro.", link("Voltar", etapaPara(next)));
     const codigo = semEspacos(f.codigo);
     const inteiro = /^\d{6}$/.test(codigo);
+    if (inteiro && !(await freio(c.req, "codigo"))) return telaDoCodigo(c, 429, next, MUITAS); // não conta como erro dela
     let tokens: Tokens | null = null;
     const confere = async () => {
       if (!inteiro) return false;
@@ -673,7 +687,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   // Mesmas duas portas do Google: entrar com ele e ligá-lo à conta que está logada.
   const PROVEDOR_DISCORD_FALSO = "gitlab";
 
-  app.get("/login/discord", (c) => {
+  app.get("/login/discord", async (c) => {
+    if (!(await podeVisitar(c))) return;
     const pkce = novoPkce();
     c.sessao.verificador = pkce.verificador;
     c.sessao.depois = destinoSeguro(c.url.searchParams.get("next"));

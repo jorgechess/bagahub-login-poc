@@ -8,6 +8,7 @@ import { PORTAS, retornoDoSistema, urlApi, type Sistema } from "../../src/config
 import { hashDaChave } from "../../src/lib/regras.ts";
 import { Navegador, type OpcoesDeVisita, type Visita } from "../../src/prova/navegador.ts";
 import { criarHub, type ConfigHub } from "../../src/web/hub.ts";
+import { visitanteDaVercel } from "../../src/web/freio.ts";
 import { criarSistema, type ConfigSistema } from "../../src/web/sistema.ts";
 import { bancoComConvivencia, bancoDoHub } from "../sql/apoio.ts";
 import { SupabaseLocal, chaveDaPagina, codigoDaChave, ponte } from "./servidores.ts";
@@ -32,8 +33,10 @@ export type Fabrica = { hub: (cfg: ConfigHub) => Copia | Promise<Copia>; sistema
  * `copias`: quantas cópias de cada servidor. Atendem uma depois da outra, no mesmo endereço: dois pedidos seguidos da mesma
  * pessoa nunca caem na mesma. `sessao`: "memoria" é cada cópia com a sua, como era antes. `fabrica`: de onde vêm as cópias.
  * `voltaDeVerdade`: o Auth de cada sistema volta no endereço dele, como no ar. Sem ela, no endereço fixo da prova.
+ * `borda`: faz o papel da borda da Vercel: troca o cabeçalho do endereço pelo de quem se conectou, que o teste diz em
+ * x-teste-endereco. Os outros cabeçalhos passam como vieram. `freio`: liga o freio por endereço nos servidores locais.
  * `portasFixas`: a volta do login no Sistema A atende no endereço cadastrado, como um navegador de verdade precisa. */
-export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean; copias?: number; sessao?: "memoria"; fabrica?: Fabrica; chavesLongas?: boolean; voltaDeVerdade?: boolean } = {}) {
+export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFixas?: boolean; copias?: number; sessao?: "memoria"; fabrica?: Fabrica; chavesLongas?: boolean; voltaDeVerdade?: boolean; borda?: boolean; freio?: boolean } = {}) {
   const fim = op.chavesLongas ? "-de-mentira-longa" : "";
   const fabrica = op.fabrica ?? { hub: criarHub, sistema: criarSistema };
   const chaveDaSessao = op.sessao === "memoria" ? undefined : randomBytes(32);
@@ -44,6 +47,7 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
     let doHub = 0;
     return escutar(createServer((req, res) => {
       const { todas } = copias[papel];
+      if (op.borda) req.headers["x-vercel-forwarded-for"] = String(req.headers["x-teste-endereco"] ?? "198.51.100.1");
       // Os pedidos do Hub ao sistema têm a conta deles: não podem acertar, por acaso, o passo de quem navega.
       const n = req.url?.startsWith("/api/hub/") ? doHub++ : vez++;
       todas[n % todas.length]!.servidor.emit("request", req, res);
@@ -67,14 +71,15 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
   for (const s of ["a", "b"] as const) S[s].api = await escutar(ponte((u, i) => S[s].buscar(u, i)), op.portasFixas ? PORTAS[s].api : 0);
 
   const web = { hub: "", a: "", b: "" };
-  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: `sb_s${fim}`, hubParaSistema: { a: `do-hub-a${fim}`, b: `do-hub-b${fim}` }, webDoSistema: { a: "", b: "" }, voltaDoSistema: {} as Partial<Record<Sistema, string>>, modoTeste: true, chaveDaSessao };
+  const visitante = op.freio ? visitanteDaVercel : undefined;
+  const cfgHub = { api: H.api, web: "", anon: "sb_p", servico: `sb_s${fim}`, hubParaSistema: { a: `do-hub-a${fim}`, b: `do-hub-b${fim}` }, webDoSistema: { a: "", b: "" }, voltaDoSistema: {} as Partial<Record<Sistema, string>>, modoTeste: true, chaveDaSessao, visitante };
   for (const s of ["a", "b"] as const) {
     const cliente = (await h.query<{ c: string }>("insert into sistemas (id, nome, client_id, chave_hash) values ($1, $2, gen_random_uuid(), $3) returning client_id c", [s, nomes[s], hashDaChave(`chave-${s}${fim}`)])).rows[0]!.c;
     const volta = op.voltaDeVerdade ? `${S[s].api}/auth/v1/callback` : retornoDoSistema(s);
     if (op.voltaDeVerdade) cfgHub.voltaDoSistema[s] = volta;
     S[s].hub = { auth: H, cliente, volta };
     web[s] = cfgHub.webDoSistema[s] = await abrirFrente(s);
-    const cfg = { sistema: s, nome: nomes[s], api: S[s].api, web: web[s], anon: "sb_p", servico: `sb_s${fim}`, hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}${fim}`, segredoDoHub: `do-hub-${s}${fim}`, modoTeste: true, vigiaS: 3600, chaveDaSessao };
+    const cfg = { sistema: s, nome: nomes[s], api: S[s].api, web: web[s], anon: "sb_p", servico: `sb_s${fim}`, hubApi: H.api, hubAnon: "sb_p", chaveSistema: `chave-${s}${fim}`, segredoDoHub: `do-hub-${s}${fim}`, modoTeste: true, vigiaS: 3600, chaveDaSessao, visitante };
     await subirCopias(s, () => fabrica.sistema(cfg));
   }
   web.hub = cfgHub.web = H.web = await abrirFrente("hub");
@@ -170,9 +175,9 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
       for (const s of ["a", "b"] as const) {
         cfgHub.webDoSistema[s] = web[s];
         await h.query("update sistemas set nome = $2, ativo = true where id = $1", [s, nomes[s]]);
-        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; delete from paginas_sessoes; delete from paginas_vezes; update hub_reserva set ligado = false, encerrada_em = null");
+        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; delete from paginas_sessoes; delete from paginas_vezes; delete from paginas_freio; update hub_reserva set ligado = false, encerrada_em = null");
       }
-      await h.exec("delete from paginas_sessoes; delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
+      await h.exec("delete from paginas_sessoes; delete from paginas_freio; delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
     },
     fechar(): void {
       for (const { todas } of Object.values(copias)) for (const c of todas) c.parar();

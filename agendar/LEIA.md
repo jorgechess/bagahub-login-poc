@@ -6,7 +6,7 @@
 
 **Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
-1. As migrações, na ordem do nome, até `20261229000001_sessoes_das_paginas.sql`: as do Hub antes das de qualquer sistema.
+1. As migrações, na ordem do nome, até `20261230000001_freio_por_endereco.sql`: as do Hub antes das de qualquer sistema.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
 
    | Onde | Segredo | O que é |
@@ -104,5 +104,12 @@ Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova,
 4. **Conferir:** `<endereço>/login` abre com o estilo certo; `<endereço>/README.md` dá "Página não encontrada".
 
 A entrega aos sistemas começa na própria página, por poucos segundos. O que não couber fica na fila, e **quem termina é o vigia da parte 1**: sem ele no ar, um sistema que falhe na hora fica sem saber.
+
+**Se muita gente de lugares diferentes atacar o login.** O freio por endereço segura até uns dez insistindo juntos. Acima disso, em cada projeto da Vercel:
+
+1. **Firewall**, os três pontos no alto à direita, **Enable Attack Mode**, por 1 hora. [É grátis em todos os planos](https://vercel.com/docs/vercel-firewall/attack-mode): cada visitante passa por uma conferência do navegador antes de abrir a página. Os pedidos entre o Hub e os sistemas passam, se estiverem na mesma conta da Vercel. O que vem de fora dela sem navegador, como um vigia no Supabase chamando uma página, pode ser barrado.
+2. Se voltar a acontecer, uma regra de **Rate Limit** no Firewall para `/login` e `/entrar-antigo`. [Conta por endereço e por região, e no plano Pro é cobrada pelo uso](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting).
+
+O bloqueio automático de ataque em massa já vem ligado em todos os planos.
 
 **Para tirar do ar:** apagar os projetos da Vercel. Nada fica no banco além das sessões, que vencem sozinhas em até 12 horas.
