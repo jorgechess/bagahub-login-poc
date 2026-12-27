@@ -22,11 +22,15 @@ export type Balde = "entrar" | "codigo" | "visita";
 export type Visitante = (req: IncomingMessage) => string;
 
 /**
- * Na Vercel, e só nela: ela sobrescreve este cabeçalho com o endereço de quem se conectou, e não repassa o que veio de fora
- * (https://vercel.com/docs/headers/request-headers). Os outros nomes do mesmo dado (x-forwarded-for, x-real-ip) um
+ * Na Vercel, e só nela: ela o escreve com o endereço de quem se conectou (https://vercel.com/docs/headers/request-headers).
+ * Que descarta o mesmo cabeçalho vindo de fora, a medida 3b do ensaio confirma. Os outros nomes do mesmo dado (x-forwarded-for, x-real-ip) um
  * intermediário pode trocar. Fora da Vercel qualquer pessoa o escreve: por isso só src/vercel/ambiente.ts liga isto.
  */
 export const visitanteDaVercel: Visitante = (req) => String(req.headers["x-vercel-forwarded-for"] ?? "");
+
+export const SEM_ENDERECO = "sem endereço";
+/** Cada cópia diz isto no máximo uma vez por minuto: quem insiste não enche o registro. */
+const DE_QUANTO_EM_QUANTO_MS = 60_000;
 
 /**
  * A rede de um endereço. IPv4: o endereço. IPv6: os primeiros 56 bits, o que um provedor costuma dar a uma casa; dentro disso
@@ -36,7 +40,7 @@ export function redeDe(endereco: string): string {
   const e = endereco.trim().toLowerCase();
   const v4 = e.replace(/^::ffff:(?=\d+\.)/, "");
   if (isIP(v4) === 4) return v4;
-  if (isIP(e) !== 6 || e.includes("%")) return "sem endereço";
+  if (isIP(e) !== 6 || e.includes("%")) return SEM_ENDERECO;
   const [inicio, fim] = new URL(`http://[${e}]/`).hostname.slice(1, -1).split("::"); // a forma padrão, que é uma só
   const partes = inicio ? inicio.split(":") : [];
   const resto = fim ? fim.split(":") : [];
@@ -67,8 +71,14 @@ export function criarFreio(banco: Dados, chave: Buffer | undefined, visitante: V
   // Uma chave só para isto, tirada da que cifra as sessões: não é preciso outro segredo no ambiente.
   const doFreio = createHmac("sha256", chave ?? randomBytes(32)).update("freio por endereço").digest();
   const naMemoria = baldesNaMemoria();
+  let avisouEm = -Infinity;
   return async (req, balde) => {
-    const id = createHmac("sha256", doFreio).update(`${balde}|${redeDe(visitante(req))}`).digest("hex");
+    const rede = redeDe(visitante(req));
+    if (rede === SEM_ENDERECO && Date.now() - avisouEm >= DE_QUANTO_EM_QUANTO_MS) {
+      avisouEm = Date.now();
+      console.error("[freio] pedido sem endereço legível"); // nunca o que veio: pode ser o endereço de alguém
+    }
+    const id = createHmac("sha256", doFreio).update(`${balde}|${rede}`).digest("hex");
     const r = await banco.rpc<boolean>("freio_passar", { p_id: id, p_cabem: CABEM, p_volta_s: VOLTA_S }, 2000).catch(() => null);
     if (r?.ok && typeof r.corpo === "boolean") return r.corpo;
     console.error(`[freio] o banco não contou (${r?.status ?? "sem resposta"}); esta cópia conta sozinha`);

@@ -101,6 +101,7 @@ Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova,
    | sistema | `SISTEMA_NOME`, `HUB_API`, `HUB_ANON`, `HUB_CHAVE`, `HUB_SEGREDO` | o nome dele, o endereço e a chave pública do Hub, a chave dele no Hub e o segredo que o Hub lhe apresenta |
 
 3. **Publicar em produção.** Prévia não funciona, de propósito: sem as variáveis, ela não sobe, e assim não mexe no banco de verdade.
+   **O domínio aponta direto para a Vercel, sem proxy na frente** (como o da Cloudflare, com a nuvem laranja ligada). Com um proxy, a Vercel vê o endereço dele, e não o de quem visita: muita gente cai na mesma conta do freio, e um só insistindo trancaria os outros.
 4. **Conferir:** `<endereço>/login` abre com o estilo certo; `<endereço>/README.md` dá "Página não encontrada".
 
 A entrega aos sistemas começa na própria página, por poucos segundos. O que não couber fica na fila, e **quem termina é o vigia da parte 1**: sem ele no ar, um sistema que falhe na hora fica sem saber.
@@ -112,4 +113,4 @@ A entrega aos sistemas começa na própria página, por poucos segundos. O que n
 
 O bloqueio automático de ataque em massa já vem ligado em todos os planos.
 
-**Para tirar do ar:** apagar os projetos da Vercel. Nada fica no banco além das sessões, que vencem sozinhas em até 12 horas.
+**Para tirar do ar:** apagar os projetos da Vercel. No banco ficam as sessões, que vencem em até 12 horas, e os resumos do freio, que perdem o uso em até 7 minutos. As linhas dos dois só saem com um novo pedido ou com a volta do vigia.

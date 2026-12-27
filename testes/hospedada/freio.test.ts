@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Navegador } from "../../src/prova/navegador.ts";
-import { CABEM, MUITAS, redeDe } from "../../src/web/freio.ts";
+import { CABEM, MUITAS, criarFreio, redeDe } from "../../src/web/freio.ts";
 import { bancoDoHub, como, migracaoDoFreio } from "../sql/apoio.ts";
 import { fabricaDaVercel } from "./fabrica-da-vercel.ts";
 import { CADASTRO, subirMundo, type MundoDasTelas } from "./mundo-das-telas.ts";
@@ -198,6 +198,27 @@ describe("controle: sem o freio, que é como era antes", { timeout: 60_000 }, ()
 });
 
 describe("a rede de um endereço", () => {
+  it("sem endereço legível: o registro diz, sem o valor, uma vez por minuto; e o freio continua contando", async () => {
+    const dito: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...x: unknown[]) => void dito.push(x.join(" ")));
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    try {
+      const banco = { rpc: async () => ({ ok: true, status: 200, corpo: true }) } as unknown as Parameters<typeof criarFreio>[0];
+      const veio = ["203.0.113.7, 10.0.0.1", "", "203.0.113.7"];
+      const freio = criarFreio(banco, undefined, (req) => String((req as unknown as { de: string }).de));
+      const pedir = (de: string) => freio({ de } as unknown as Parameters<typeof freio>[0], "entrar");
+      await pedir(veio[2]!);
+      expect(dito).toEqual([]);
+      for (let i = 0; i < 50; i++) expect(await pedir(veio[i % 2]!)).toBe(true);
+      expect(dito).toEqual(["[freio] pedido sem endereço legível"]);
+      vi.setSystemTime(Date.now() + 60_000);
+      await pedir(veio[0]!);
+      expect(dito).toEqual(Array(2).fill("[freio] pedido sem endereço legível"));
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
   it.each([
     ["203.0.113.7", "203.0.113.7"],
     [" ::ffff:203.0.113.7 ", "203.0.113.7"],
