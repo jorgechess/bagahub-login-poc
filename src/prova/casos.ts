@@ -644,11 +644,12 @@ export const GRUPOS: Grupo[] = [
       {
         const ana = m.pessoa("ana_teste");
         const fins: string[] = [];
-        for (const next of ["https://fora.test/roubo", "//fora.test/roubo", "/\\fora.test"]) {
+        for (const next of ["https://fora.test/roubo", "//fora.test/roubo", "/\\fora.test", "/.//fora.test"]) {
           const nav = new Navegador();
           fins.push((await m.entrarNoHub(nav, ana.nick, ana.senha, next)).url);
         }
-        reg("4i", veredito(fins.every((u) => u === `${urlWeb("hub")}/`), { fins }, "o login mandou para fora do Hub"));
+        // Destino recusado vira "/", e a página inicial do Hub é a própria conta.
+        reg("4i", veredito(fins.every((u) => u === `${urlWeb("hub")}/conta`), { fins }, "o login mandou para fora do Hub"));
       }
     },
   },
