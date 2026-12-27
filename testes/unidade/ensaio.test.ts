@@ -17,6 +17,7 @@ const [H, S] = [banco("h"), banco("s")];
 const E: Enderecos = { hub: `https://${H}`, "hub-publica": "sb_publishable_hub", "hub-pagina": "https://p-hub.vercel.app/", sistema: `https://${S}`, "sistema-publica": "sb_publishable_sis", "sistema-pagina": "https://p-sis.vercel.app" };
 const [HUB, SIS] = ["mentira_do_hub", "mentira_do_sis"].map((x) => ["sb", "secret", x].join("_")) as [string, string];
 const DO_CLIENTE = "segredo-do-cliente-de-mentira";
+const ANTIGA = ["eyJ" + "h".repeat(20), "p".repeat(40), "a".repeat(30)].join("."); // a forma da chave service_role antiga
 const DA_PESSOA = "a lista de compras da pessoa";
 type Obj = Record<string, string>;
 
@@ -112,7 +113,7 @@ async function andar(t: Mesa, ate = PONTOS.length) {
 /** Tudo o que é segredo: as chaves, o do cliente e os sorteados que foram para os textos. */
 const segredos = (t: Mesa) => [HUB, SIS, DO_CLIENTE, ...t.escritos.flatMap((x) => [...x.matchAll(/^(?:SESSAO_CHAVE|HUB_CHAVE|HUB_SEGREDO)='(.*)'$/gm)].map((m) => m[1]!))];
 function nadaVazou(t: Mesa) {
-  for (const s of segredos(t)) expect([t.tela.includes(s), t.copiado.includes(s)]).toEqual([false, false]);
+  for (const s of [...segredos(t), ANTIGA]) expect([t.tela.includes(s), t.copiado.includes(s)]).toEqual([false, false]);
   expect(t.tela).toContain("Windows + V");
 }
 /** O que a Vercel guardaria do texto colado. */
@@ -191,6 +192,62 @@ describe("a área de transferência", () => {
     nadaVazou(t);
   });
 
+  it("a chave do formato antigo é recusada com a frase dela, sai da área e não aparece na tela", async () => {
+    supabase();
+    const t = sentar();
+    await andar(t, 1);
+    await t.ate("Abra o projeto do Hub");
+    t.copiado = ` ${ANTIGA}\r\n`;
+    t.enter();
+    await t.ate("Copie a chave secreta do projeto do Hub");
+    expect(t.tela).toContain("Essa é a chave do formato antigo. Já a apaguei daqui. Copie a que começa por sb_secret_.");
+    expect(t.copiado).toBe(" ");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    t.copiado = HUB;
+    t.enter();
+    await t.ate("Abra o projeto do sistema"); // e a certa, em seguida, serve
+    t.entrada.end();
+    await t.fim;
+    nadaVazou(t);
+  });
+  it("parou com a chave do formato antigo copiada, sem apertar Enter: ela sai", async () => {
+    supabase();
+    const t = sentar();
+    await andar(t, 1);
+    await t.ate("Abra o projeto do Hub");
+    t.copiado = ANTIGA;
+    t.entrada.write("\x03");
+    expect(await t.fim).toBe(1);
+    expect(t.copiado).toBe(" ");
+    nadaVazou(t);
+  });
+  it.each(["HUB_CHAVE", "SESSAO_CHAVE", "HUB_SEGREDO", "SUPABASE_SECRETA"])("copiou à mão só um pedaço do texto da Vercel (%s): a linha, o valor ou parte dele saem", async (nome) => {
+    for (const parte of [(l: string) => l, (l: string) => l.split("'")[1]!, (l: string) => l.split("'")[1]!.slice(-14)]) {
+      supabase();
+      const t = sentar();
+      await andar(t, 4);
+      await t.ate("O texto do sistema");
+      const pedaco = parte(t.copiado.split("\n").find((l) => l.startsWith(`${nome}=`))!);
+      t.copiado = pedaco;
+      t.entrada.write("\x03");
+      expect(await t.fim).toBe(1);
+      expect(t.copiado).toBe(" ");
+      expect(t.tela).not.toContain(pedaco);
+      nadaVazou(t);
+      vi.restoreAllMocks();
+    }
+  });
+  it("o que está no texto da Vercel e não é segredo, como um endereço, fica copiado", async () => {
+    supabase();
+    const t = sentar();
+    await andar(t, 4);
+    await t.ate("O texto do sistema");
+    t.copiado = "ENDERECO='https://p-sis.vercel.app'";
+    t.entrada.write("\x03");
+    await t.fim;
+    expect(t.copiado).toBe("ENDERECO='https://p-sis.vercel.app'");
+  });
+
   const PARADAS: [string, (t: Mesa) => void][] = [
     ["Ctrl+C", (t) => void t.entrada.write("\x03")],
     ["entrada fechada", (t) => void t.entrada.end()],
@@ -247,7 +304,7 @@ describe("a área de transferência", () => {
       } else {
         expect(await t.fim).toBe(1);
         expect(t.tela).toContain("ATENÇÃO: não consegui limpar");
-        expect(t.tela).not.toContain("Não ficou nenhuma chave");
+        expect(t.tela).not.toContain("Conferi o texto");
         expect(t.tela).not.toContain(HUB);
       }
       vi.restoreAllMocks();

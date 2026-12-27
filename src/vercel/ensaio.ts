@@ -38,6 +38,8 @@ interface Mesa {
   colado: () => string;
   copiar: (texto: string) => void;
   limpar: () => void;
+  /** Segredos desta execução, para reconhecê-los se forem copiados, mesmo em parte. */
+  guardar: (...segredos: string[]) => void;
 }
 
 /** Projetos de verdade, em que este comando nunca pode mexer: um código por linha. Fora do git, porque o repositório é público. */
@@ -104,10 +106,14 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
       await mesa.esperar(`${pedido} e aperte Enter aqui.`);
       const chave = mesa.colado().trim();
       if (/^sb_secret_\S{10,}$/.test(chave)) {
+        mesa.guardar(chave);
         const r = await rede(nomeDoProjeto, vazio(chave));
         if (r.ok && !r.vazio) throw new Parada(`o projeto ${nomeDoProjeto} já tem gente cadastrada. Este comando é só para projeto de ensaio, vazio. ${NADA_MUDOU}`);
         if (r.ok) return chave;
         pedido = `Essa chave não abriu o projeto ${nomeDoProjeto} (resposta ${r.status}). Confira se é a dele, copie de novo`;
+      } else if (FORMATO_ANTIGO.test(chave)) {
+        mesa.dizer("Essa é a chave do formato antigo. Já a apaguei daqui. Copie a que começa por sb_secret_.");
+        pedido = `Copie a chave secreta do projeto ${nomeDoProjeto}`;
       } else pedido = `O que está copiado não é uma chave secreta. Copie a do projeto ${nomeDoProjeto}`;
     }
   }
@@ -121,7 +127,8 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
     return { ...r, vazio: r.ok && r.corpo.length === 0 };
   });
 
-  const [chaveDoSistema, segredoDoHub] = [segredoAleatorio(), segredoAleatorio()];
+  const [chaveDoSistema, segredoDoHub, sessaoDoHub, sessaoDoSistema] = [segredoAleatorio(), segredoAleatorio(), segredoAleatorio(32), segredoAleatorio(32)];
+  mesa.guardar(chaveDoSistema, segredoDoHub, sessaoDoHub, sessaoDoSistema);
   const [authDoHub, dadosDoHub] = [new Auth(origem("hub"), secretaDoHub), new Dados(origem("hub"), secretaDoHub)];
   const volta = `${origem("sistema")}/auth/v1/callback`;
   const falhou = (oQue: string, status: number) => new Parada(`${oQue} (resposta ${status}). ${DE_NOVO}`);
@@ -137,8 +144,8 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
   mesa.dizer("Os dois projetos já se conhecem. Falta colar o texto de cada um na Vercel.");
 
   const textos: [string, Record<string, string>][] = [
-    ["do Hub (teste-hub-paginas)", { PAPEL: "hub", ENDERECO: origem("hub-pagina"), SUPABASE_URL: origem("hub"), SUPABASE_PUBLICA: e["hub-publica"], SUPABASE_SECRETA: secretaDoHub, SESSAO_CHAVE: segredoAleatorio(32), MARCA: "exemplo", HUB_SISTEMAS: JSON.stringify({ a: { web: origem("sistema-pagina"), segredo: segredoDoHub, api: origem("sistema") } }) }],
-    ["do sistema (teste-sistema-paginas)", { PAPEL: "a", ENDERECO: origem("sistema-pagina"), SUPABASE_URL: origem("sistema"), SUPABASE_PUBLICA: e["sistema-publica"], SUPABASE_SECRETA: secretaDoSistema, SESSAO_CHAVE: segredoAleatorio(32), MARCA: "exemplo", SISTEMA_NOME: "Sistema A", HUB_API: origem("hub"), HUB_ANON: e["hub-publica"], HUB_CHAVE: chaveDoSistema, HUB_SEGREDO: segredoDoHub }],
+    ["do Hub (teste-hub-paginas)", { PAPEL: "hub", ENDERECO: origem("hub-pagina"), SUPABASE_URL: origem("hub"), SUPABASE_PUBLICA: e["hub-publica"], SUPABASE_SECRETA: secretaDoHub, SESSAO_CHAVE: sessaoDoHub, MARCA: "exemplo", HUB_SISTEMAS: JSON.stringify({ a: { web: origem("sistema-pagina"), segredo: segredoDoHub, api: origem("sistema") } }) }],
+    ["do sistema (teste-sistema-paginas)", { PAPEL: "a", ENDERECO: origem("sistema-pagina"), SUPABASE_URL: origem("sistema"), SUPABASE_PUBLICA: e["sistema-publica"], SUPABASE_SECRETA: secretaDoSistema, SESSAO_CHAVE: sessaoDoSistema, MARCA: "exemplo", SISTEMA_NOME: "Sistema A", HUB_API: origem("hub"), HUB_ANON: e["hub-publica"], HUB_CHAVE: chaveDoSistema, HUB_SEGREDO: segredoDoHub }],
   ];
   for (const [onde, valores] of textos) {
     mesa.copiar(paraColar(valores));
@@ -158,13 +165,21 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
   mesa.dizer("Pronto. Nos dois projetos da Vercel: Deployments, os três pontos do mais novo, Redeploy.");
 }
 
-/** Toda chave deste comando, sozinha ou dentro de um texto para a Vercel, tem isto. O que não tem é da pessoa, e fica. */
-const temSegredo = (texto: string) => texto.includes("sb_secret_");
+/** A chave antiga do Supabase (anon ou service_role): um JWT, em três partes. */
+const FORMATO_ANTIGO = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/;
+/** Quem seleciona à mão pode copiar só um pedaço: este tanto seguido de um segredo já conta. */
+const PEDACO = 12;
+/** Chave do Supabase, nova ou antiga, ou qualquer pedaço de um segredo desta execução. O que não é isso é da pessoa, e fica. */
+function temSegredo(texto: string, conhecidos: Set<string>): boolean {
+  if (texto.includes("sb_secret_") || FORMATO_ANTIGO.test(texto)) return true;
+  for (const s of conhecidos) for (let i = 0; i + PEDACO <= s.length; i++) if (texto.includes(s.slice(i, i + PEDACO))) return true;
+  return false;
+}
 /** Tira da área o que for segredo e confere que saiu. Se não der nem para ler, limpa assim mesmo. */
-function limparArea(area: Area): boolean {
+function limparArea(area: Area, conhecidos: Set<string>): boolean {
   for (let vez = 0; vez < 4; vez++) {
     try {
-      if (!temSegredo(area.ler())) return true;
+      if (!temSegredo(area.ler(), conhecidos)) return true;
     } catch {
       /* não deu para ler: limpa e tenta de novo */
     }
@@ -190,6 +205,7 @@ export async function rodar(
   const dizer = (t: string) => void saida.write(`\n${t}\n`);
   const interrompido = () => new Parada(`o comando foi interrompido antes do fim. Para recomeçar, cole o mesmo comando.`);
   let acabou = false;
+  const conhecidos = new Set<string>();
   const parada = new Promise<never>((_, recusar) => {
     const parar = () => recusar(interrompido());
     for (const quando of ["SIGINT", "close"]) linha.on(quando, parar); // Ctrl+C no teclado; entrada fechada
@@ -208,7 +224,7 @@ export async function rodar(
     }
   };
   const limpar = () => {
-    if (!limparArea(area)) throw new Parada("não consegui limpar a área de transferência.");
+    if (!limparArea(area, conhecidos)) throw new Parada("não consegui limpar a área de transferência.");
   };
   const mesa: Mesa = {
     dizer,
@@ -218,11 +234,12 @@ export async function rodar(
     },
     colado: () => {
       const texto = naArea(area.ler);
-      if (temSegredo(texto)) limpar();
+      if (temSegredo(texto, conhecidos)) limpar();
       return texto;
     },
     copiar: (t) => naArea(() => area.escrever(t)),
     limpar,
+    guardar: (...segredos) => segredos.forEach((s) => conhecidos.add(s)),
   };
   async function tudo(): Promise<void> {
     let valores: Partial<Record<string, string>>;
@@ -244,12 +261,12 @@ export async function rodar(
     erro = e;
   }
   acabou = true;
-  const limpa = limparArea(area);
+  const limpa = limparArea(area, conhecidos);
   linha.close();
   if (erro) dizer(erro instanceof Parada ? erro.message : `PAREI: aconteceu um erro que este comando não esperava. ${DE_NOVO}`);
   dizer(
     limpa
-      ? "Não ficou nenhuma chave na área de transferência. O histórico do Windows pode ter guardado: aperte Windows + V e clique em Limpar tudo."
+      ? "Conferi o texto que está copiado agora: não há nele chave secreta do Supabase nem segredo criado por este comando. O histórico do Windows pode ter guardado os que passaram por ali: aperte Windows + V e clique em Limpar tudo."
       : "ATENÇÃO: não consegui limpar a área de transferência, e pode haver uma chave nela. Antes de colar qualquer coisa em qualquer lugar, copie uma palavra qualquer. Depois aperte Windows + V e clique em Limpar tudo.",
   );
   return erro || !limpa ? 1 : 0;
