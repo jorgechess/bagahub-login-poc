@@ -124,7 +124,12 @@ describe("duas cópias de cada servidor, um pedido em cada", { timeout: 90_000 }
     m.H.tropeco = (c) => (c.endsWith("/verify") && conferidos++, null);
     const errados = await Promise.all(Array.from({ length: 20 }, () => comCookie(nav, "/conta/duas-etapas/confirmar", { codigo: "000000" })));
     expect(conferidos).toBeLessThanOrEqual(5);
-    expect(errados.filter((r) => r.status === 401).length).toBeGreaterThanOrEqual(15);
+    // Duas recusas valem o mesmo: 401 ("Erros demais" ou "Sua entrada mudou") e, para o chute que chega depois de a sessão já ter
+    // acabado, a volta para a página do código, que manda entrar. Quantos caem em cada uma depende da pressa da máquina.
+    const status = errados.map((r) => r.status);
+    expect(status.filter((s) => ![400, 401, 302].includes(s))).toEqual([]);
+    expect(status.filter((s) => s === 400).length).toBeLessThanOrEqual(5);
+    expect(await m.um(m.H.db, "select count(*)::int from auth.sessions")).toBe(0); // nenhum entrou: a sessão acabou no Auth
     expect((await comCookie(nav, "/conta/duas-etapas/confirmar", { codigo })).headers.get("location")).toBe("/conta/duas-etapas");
     expect((await comCookie(nav, "/conta/duas-etapas")).headers.get("location")).toBe("/login?next=%2Fconta%2Fduas-etapas");
   });
