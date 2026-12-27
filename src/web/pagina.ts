@@ -43,7 +43,7 @@ export const espera = h`<div class="espera" aria-hidden="true">${NAIPES.map(([c,
 
 export const guia = (t: Pedaco) => h`<p class="guia">${t}</p>`;
 /** Por que não deu, num aviso. */
-export const motivo = (t: string) => h`<p class="guia" id="erro">${t}</p>`;
+export const motivo = (t: Pedaco) => h`<p class="guia" id="erro">${t}</p>`;
 export const ajuda = (t: Pedaco) => h`<p class="ajuda">${t}</p>`;
 /** Uma pergunta em negrito e a resposta embaixo, depois do formulário. */
 export const depois = (pergunta: string, resposta: string) => h`<p class="depois"><strong>${pergunta}</strong> ${resposta}</p>`;
@@ -112,6 +112,8 @@ export const placa = (titulo: string, cabeca: Pedaco, miolo: Pedaco, grande = fa
 /** Texto no preto: aviso e leitura. */
 export const solto = (titulo: string, miolo: Pedaco, acoes?: Pedaco) => h`<section class="solto"><h1 class="titulo titulo--medio">${titulo}</h1>${miolo}${acoes && h`<div class="acoes">${acoes}</div>`}</section>`;
 export const secao = (titulo: string, miolo: Pedaco, acoes?: Pedaco) => h`<section class="secao"><h2>${titulo}</h2>${miolo}${acoes && h`<div class="acoes">${acoes}</div>`}</section>`;
+/** O que um botão vai fazer, em pares de título e texto. Sem título, só o texto. */
+export const efeitos = (...pares: ([titulo: string, texto: string] | false)[]) => h`<div class="efeitos">${pares.map((p) => p && h`<p>${p[0] && h`<strong>${p[0]}</strong>`}${p[1]}</p>`)}</div>`;
 export const alerta = (miolo: Pedaco) => h`<section class="alerta" id="alerta" role="note">${miolo}</section>`;
 
 // --------------------------------------------------------------------------------------------------- página

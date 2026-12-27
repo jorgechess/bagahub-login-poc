@@ -65,6 +65,10 @@ a { color: inherit; }
 .oculto { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }
 .codigo input { font-size: 1.75rem; font-weight: 700; letter-spacing: .24em; font-variant-numeric: tabular-nums; }
 .segredo { padding: 12px; background: #fff; border: 2px solid var(--preto); font-size: 1.25rem; font-weight: 700; overflow-wrap: anywhere; }
+.segredo--longo { font-size: 1.0625rem; }
+.segredo--longo + .botao { margin-top: 4px; }
+.com-nota .ajuda { margin-top: 4px; }
+.placa .acoes { margin-top: 16px; }
 .par { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
 
 .botao { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; min-height: 54px; padding: 10px 20px; border: 0; background: var(--vermelho); color: var(--preto); font: 700 1.1875rem/1.25 var(--texto); text-align: center; text-decoration: none; cursor: pointer; }
@@ -103,6 +107,7 @@ fieldset { min-width: 0; }
 .alerta strong { font-size: 1.125rem; }
 .placa + .alerta, .alerta + .placa { margin-top: 8px; }
 .busca + .alerta { margin-top: 20px; }
+.cabeca + .alerta, .solto + .alerta { margin-top: 24px; }
 
 /* Entrando: os quatro naipes do logo acendem em sequência */
 .espera { display: flex; gap: 14px; margin: 28px 0 24px; }

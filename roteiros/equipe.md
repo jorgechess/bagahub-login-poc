@@ -1,6 +1,6 @@
 # Roteiros do time
 
-Passo a passo para quem cuida do Hub e de um sistema ligado a ele. Cadastrar, liberar, retirar e definir senha provisória têm tela no Hub, em `/jogadores`. As outras rotas daqui respondem JSON: dar e tirar papel, tirar o celular perdido, e tudo o que é feito dentro do sistema (`/local/...`). **O roteiro 2 tem teste em memória. Nada disto rodou ainda com gente de verdade.**
+Passo a passo para quem cuida do Hub e de um sistema ligado a ele. Cadastrar, liberar, retirar e definir senha provisória têm tela no Hub, em `/jogadores`; pôr e tirar da equipe, o celular perdido e a conta invadida, em `/equipe-e-donos`, que só um dono abre. O que é feito dentro do sistema (`/local/...`) responde JSON. **O roteiro 2 tem teste em memória. Nada disto rodou ainda com gente de verdade.**
 
 As rotas `/local/...` são do **sistema**: a pessoa do time entra nele com o login de sempre e confirma o código do celular em `/conta/duas-etapas`. As `/equipe/...` são do **Hub**, com a segunda etapa de lá.
 
@@ -22,7 +22,7 @@ Quem souber a senha antiga de alguém pode chegar antes do dono da conta e fazer
    Tem de aparecer o nick dela. Apareceu outro, ou nenhum: **não abra**, e descubra por quê.
 4. **Com ela esperando, libere:** `POST /local/grupo/liberar`.
 5. **Acompanhe:** em `GET /local/grupo`, a conta passa de `liberado` para `virou`.
-6. **Confirme com ela, pelo mesmo canal:** foi você quem entrou agora? Está vendo os seus dados? **Se a conta virou e não foi ela, trate como invasão:** `POST /local/retirar` no sistema, na hora; no Hub, `POST /equipe/senha` com uma provisória, dita a ela pelo canal de sempre; só devolva (`POST /local/liberar`) depois que ela criar a senha dela.
+6. **Confirme com ela, pelo mesmo canal:** foi você quem entrou agora? Está vendo os seus dados? **Se a conta virou e não foi ela, trate como invasão:** `POST /local/retirar` no sistema, na hora; no Hub, um dono abre `/equipe-e-donos/nao-foi-ele?id=<pessoa>`, que troca a senha e tira o código do celular que o invasor possa ter ligado; a senha é dita a ela por voz ou vídeo; só devolva (`POST /local/liberar`) depois que ela criar a senha dela.
 7. Se ela não entrar em uns 15 minutos, tire do grupo (`POST /local/grupo/tirar`) e marque outra hora. O login de sempre dela não mudou.
 
 ## 2. Senha vencida com o Hub fora do ar
@@ -49,9 +49,9 @@ Um dono sozinho que perde o celular só volta pelo painel do banco. Com dois, um
 No Hub:
 
 1. A pessoa entra no Hub como jogador, com a senha dela já trocada, e liga o celular em `/conta/duas-etapas`.
-2. O dono vê a hora em que o aparelho foi ligado: `GET /equipe/papel?pessoa_id=...`.
-3. **Confirma com ela, por outro meio, que foi ela, naquela hora.** Se não foi, alguém tem a senha dela: não dê o papel; troque a senha dela em `POST /equipe/senha`.
-4. `POST /equipe/papel` com `papel: "dono"` e o `fator_id` que apareceu no passo 2. Sem ele, nada muda.
+2. O dono abre **Jogadores > Equipe e donos**. A pessoa aparece em "Esperando um dono", com a hora em que ligou.
+3. **Confirma com ela, por outro meio, que foi ela, naquela hora.** Se não foi, alguém tem a senha dela: toque em "Não foi ele".
+4. Toque em "Foi ele: pôr como dono". Se ela ligou outro código nesse meio-tempo, nada muda, e a página avisa.
 5. O primeiro dono de todos nasce no painel do banco: `select public.aparelho_da_pessoa('<id>');` mostra a hora, e `select public.nomear_dono_pelo_painel('<id>');` nomeia.
 
 Em cada sistema:
@@ -62,7 +62,7 @@ Em cada sistema:
 
 ## 4. Perdeu o celular
 
-**No Hub:** outro dono chama `POST /equipe/duas-etapas/tirar`. A pessoa sai do time, entra como jogador, liga o aparelho novo, e volta pelo roteiro 3, a partir do passo 2.
+**No Hub:** outro dono abre a página dela em **Equipe e donos** e toca em "Perdeu o celular". A pessoa sai do time, entra como jogador, liga o aparelho novo, e volta pelo roteiro 3, a partir do passo 2.
 
 **No sistema, inclusive com o Hub fora do ar:** um colega do time chama `POST /local/time/celular`. A pessoa entra com a senha, liga o novo, e o colega vê a hora em `GET /local/time`, confirma com ela, e chama `POST /local/time/autorizar` com o `fator_id`.
 

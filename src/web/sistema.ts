@@ -536,6 +536,17 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     json(c.res, 200, achada ? { conta: achada.id, nick: achada.nick } : {});
   });
 
+  // O nick de UMA conta que o Hub já tem ligada, para a equipe dele perceber uma ligação errada. Só leitura, e só o nick.
+  app.post("/api/hub/nick", async (c) => {
+    if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
+    if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
+    const { conta } = await c.json();
+    if (!ehUuid(conta)) return json(c.res, 400, { erro: "conta inválida" });
+    const r = await banco.ler<{ nick: string }>("perfis", `select=nick&id=eq.${conta}`);
+    if (!r.ok || !Array.isArray(r.corpo)) return json(c.res, 500, { erro: "não consegui procurar" });
+    json(c.res, 200, r.corpo[0] ? { nick: r.corpo[0].nick } : {});
+  });
+
   // -------------------------------------------------------------------------- o time, no próprio sistema
   // Cada pessoa do time entra com o login de sempre dela, neste sistema, e com o código do celular. As duas coisas moram no
   // Auth daqui, e quem diz que ela é do time é o banco daqui, pelo token da sessão: nada depende do Hub, e é com ele fora

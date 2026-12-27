@@ -125,12 +125,13 @@ export const migracaoDasSessoes = (qual: "hub" | "sistema-a" | "sistema-b") => r
 export const migracaoDoFreio = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261230000001_freio_por_endereco.sql"), "utf8");
 export const migracaoDaTrava = () => readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261228000001_trava_da_equipe.sql"), "utf8");
 
-/** O Hub como ele passa a se instalar: as sete migrações. */
+/** O Hub como ele passa a se instalar: as oito migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
   const db = await bancoDoHubAntesDaTrava();
   await db.exec(migracaoDaTrava());
   await db.exec(migracaoDasSessoes("hub"));
   await db.exec(migracaoDoFreio("hub"));
+  await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261231000001_telas_do_dono.sql"), "utf8"));
   return db;
 }
 export async function bancoDoHubAntesDaTrava(): Promise<PGlite> {

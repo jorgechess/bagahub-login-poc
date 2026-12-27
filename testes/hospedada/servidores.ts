@@ -80,8 +80,8 @@ export class SupabaseLocal {
       if (url.pathname.startsWith("/rest/v1/")) return await this.dados(url, init.method ?? "GET", corpo, cab);
       return await this.auth(url.pathname.replace("/auth/v1", ""), url.searchParams, init.method ?? "GET", corpo, cab, cab.get("apikey") === this.servico);
     } catch (e) {
-      const { code, message } = e as { code?: string; message: string };
-      return resposta(code?.startsWith("PT") ? Number(code.slice(2)) : code === "42501" ? 403 : ["23514", "23505", "22P02", "28000"].includes(code ?? "") ? 400 : 500, { code, message });
+      const { code, message, hint } = e as { code?: string; message: string; hint?: string };
+      return resposta(code?.startsWith("PT") ? Number(code.slice(2)) : code === "42501" ? 403 : ["23514", "23505", "22P02", "28000"].includes(code ?? "") ? 400 : 500, { code, message, hint: hint ?? null });
     }
   };
 

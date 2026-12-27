@@ -13,6 +13,7 @@ import { Guarda, armarioNoBanco } from "./guarda.ts";
 import { exigirMarca, marca, recursos } from "./marca.ts";
 import { criarApp, json, redirecionar, type App, type Ctx } from "./mini.ts";
 import { EQUIPE, ajuda, alerta, botao, campoDaSenhaNova, campoDeSenha, campoDoCodigo, campoDoNick, copiar, curto, depois, escondido, espera, formulario, guia, h, link, lista, motivo, paginaDeErro, placa, quandoFoi, recado, responder, secao, segredo, semEspacos, solto, type Html } from "./pagina.ts";
+import { rotasDosDonos } from "./donos.ts";
 import { rotasDaEquipe } from "./equipe.ts";
 import { recusaNaResposta, recusaNoEndereco } from "./recusas.ts";
 
@@ -264,7 +265,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   /** O caminho para confirmar o código. `next`: para onde ir depois. Só caminho do próprio Hub, conferido ao chegar e ao sair. */
   const etapaPara = (next: string) => (next === "/" ? "/conta/duas-etapas" : `/conta/duas-etapas?next=${encodeURIComponent(next)}`);
   /** Um aviso, no preto: o que houve e o que fazer. */
-  const aviso = (c: Ctx, status: number, titulo: string, texto: string | string[], acao: Html, topo: { texto: string; para: string } | null = MINHA_CONTA) => {
+  const aviso = (c: Ctx, status: number, titulo: string, texto: string | Html | (string | Html)[], acao: Html, topo: { texto: string; para: string } | null = MINHA_CONTA) => {
     const [primeiro, ...resto] = [texto].flat();
     responder(c.res, status, { titulo, topo, corpo: solto(titulo, [motivo(primeiro!), resto.map((t) => guia(t))], acao) });
   };
@@ -311,11 +312,12 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
     if (!ids) json(c.res, IDS_RUINS.status, IDS_RUINS.corpo);
     return ids;
   }
-  /** A resposta de uma função que o banco executou com o token da pessoa: a recusa dele já vem com o motivo. */
+  /** A resposta de uma função que o banco executou com o token da pessoa: a recusa dele já vem com a frase e, onde a página precisa, com o nome do caso. */
   function doBanco(r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>): Saida {
     if (r.ok) return { status: 200, corpo: certo };
-    const motivo = (r.corpo as { message?: unknown } | null)?.message;
-    return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: r.status < 500 && typeof motivo === "string" ? motivo : "não gravado" }, incerto: r.status >= 500 };
+    const { message, hint } = (r.corpo ?? {}) as { message?: unknown; hint?: unknown };
+    const dito = r.status > 0 && r.status < 500;
+    return { status: [400, 403, 404, 409].includes(r.status) ? r.status : 500, corpo: { erro: dito && typeof message === "string" ? message : "não gravado", ...(dito && typeof hint === "string" && hint ? { motivo: hint } : {}) }, incerto: !dito };
   }
   /**
    * Um ato que o banco não gravou. Recusa escrita por nós (PT4xx): o motivo e o status dela. O resto: o erro da rota, com o
@@ -825,13 +827,14 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // Apaga uma ligação: a conta do sistema deixa de ser daquela pessoa. É o primeiro passo para o time dar
   // a mesma conta a outra pessoa (uma conta só cabe a uma pessoa por vez). O sistema é avisado pelo gatilho.
-  rotaDaEquipe("/equipe/ligacoes/apagar", async (_quem, f, c) => {
+  const apagarLigacao: Ato = async (_quem, f, c) => {
     if (!idsDe(f)) return IDS_RUINS;
     const r = await comoAPessoa(c).rpc<boolean>("apagar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
     if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não apagada");
     avisarSistemas(c);
     return { status: 200, corpo: { ok: true } };
-  });
+  };
+  rotaDaEquipe("/equipe/ligacoes/apagar", apagarLigacao);
 
   /** `so_se_faltar`: quem já tem acesso fica com o papel que tem. */
   const darAcesso: Ato = async (_quem, f, c) => {
@@ -867,24 +870,28 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
   });
 
   // Um dono dá ou tira o papel de alguém. Para dar, manda o fator_id que a rota acima mostrou: sem ele, nada muda.
-  app.post("/equipe/papel", async (c) => {
-    if (!(await exigirEquipe(c))) return;
-    const f = await c.json();
-    if (!ehUuid(f.pessoa_id) || !["nenhum", "equipe", "dono"].includes(f.papel as string)) return json(c.res, 400, { erro: "pessoa ou papel inválido" });
-    const r = await comoAPessoa(c).rpc<{ segunda_etapa_ligada_em?: string | null }>("mudar_papel", { p_pessoa: f.pessoa_id, p_papel: f.papel, p_fator: ehUuid(f.fator_id) ? f.fator_id : null });
-    responderDoBanco(c, r, { papel: f.papel, segunda_etapa_ligada_em: r.ok ? (r.corpo.segunda_etapa_ligada_em ?? null) : null });
-  });
+  const mudarPapel: Ato = async (_quem, f, c) => {
+    if (!ehUuid(f.pessoa_id) || !["nenhum", "equipe", "dono"].includes(f.papel as string)) return { status: 400, corpo: { erro: "pessoa ou papel inválido" } };
+    const r = await semLancar(comoAPessoa(c).rpc<{ papel: string; segunda_etapa_ligada_em?: string | null }>("mudar_papel", { p_pessoa: f.pessoa_id, p_papel: f.papel, p_fator: ehUuid(f.fator_id) ? f.fator_id : null }));
+    // O papel é o que o banco devolve, e não o que foi pedido.
+    return doBanco(r, r.ok ? { papel: r.corpo.papel, segunda_etapa_ligada_em: r.corpo.segunda_etapa_ligada_em ?? null } : {});
+  };
+  rotaDaEquipe("/equipe/papel", mudarPapel);
 
   // Alguém do time perdeu o celular: a segunda etapa sai, e a pessoa sai do time até um dono devolver o papel.
-  app.post("/equipe/duas-etapas/tirar", async (c) => {
-    if (!(await exigirEquipe(c))) return;
-    const f = await c.json();
-    if (!ehUuid(f.pessoa_id)) return json(c.res, 400, { erro: "pessoa inválida" });
-    const r = await comoAPessoa(c).rpc<string[]>("tirar_segunda_etapa", { p_pessoa: f.pessoa_id });
-    const sobraram: number[] = [];
-    if (r.ok && Array.isArray(r.corpo)) for (const id of r.corpo) if (ehUuid(id) && !(await admin.apagarFator(f.pessoa_id, id)).ok) sobraram.push(1);
-    responderDoBanco(c, r, sobraram.length > 0 ? { tirada: false, erro: "a pessoa já saiu do time, mas o aparelho antigo não saiu da conta; repita" } : { tirada: true, proximo: "ela entra com a senha, liga o celular novo, e um dono devolve o papel" });
-  });
+  const tirarCodigo: Ato = async (_quem, f, c) => {
+    if (!ehUuid(f.pessoa_id)) return { status: 400, corpo: { erro: "pessoa inválida" } };
+    const r = await semLancar(comoAPessoa(c).rpc<string[]>("tirar_segunda_etapa", { p_pessoa: f.pessoa_id }));
+    let sobraram = 0;
+    if (r.ok && Array.isArray(r.corpo)) {
+      for (const id of r.corpo) {
+        const apagou = ehUuid(id) ? await semLancar(admin.apagarFator(f.pessoa_id, id)) : { ok: true, status: 200 };
+        if (!apagou.ok && apagou.status !== 404) sobraram++; // 404: outro pedido já o tirou
+      }
+    }
+    return doBanco(r, sobraram > 0 ? { tirada: false, erro: "a pessoa já saiu do time, mas o aparelho antigo não saiu da conta; repita" } : { tirada: true, proximo: "ela entra com a senha, liga o celular novo, e um dono devolve o papel" });
+  };
+  rotaDaEquipe("/equipe/duas-etapas/tirar", tirarCodigo);
 
   // Manda alguém trocar a senha. `senha`: uma provisória, para quem esqueceu a dela; quem digita é o time, e a resposta
   // não a repete. Sem ela, a pessoa entra com a de agora e só consegue criar outra.
@@ -960,7 +967,8 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       return null;
     }
   }
-  rotasDaEquipe({ app, banco, pessoaDaSessao, papelEmVigor, cadastro, etapaPara, trocarAntesDe, aviso, perguntar, cadastrarPessoa, ligarConta, darAcesso, retirarAcesso, exigirTroca });
+  const pecas = { app, banco, comoAPessoa, web: () => cfg.web, pessoaDaSessao, papelEmVigor, cadastro, etapaPara, trocarAntesDe, aviso, perguntar, cadastrarPessoa, ligarConta, apagarLigacao, darAcesso, retirarAcesso, exigirTroca, mudarPapel, tirarCodigo };
+  rotasDosDonos(pecas, rotasDaEquipe(pecas));
 
   // ------------------------------------------------------------------------------------- entrega de avisos
 
