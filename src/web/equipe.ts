@@ -761,9 +761,12 @@ export function rotasDaEquipe(hub: PecasDoHub) {
     const { j, em } = x;
     const feita = `/jogador/desfeita?id=${j.pessoa.id}&sistema=${em.sistema.id}`;
     if (!em.conta) return redirecionar(c.res, feita); // o outro toque no botão já fez
-    if (em.conta !== f.conta) return aviso(c, 409, "A conta ligada mudou", "Outra pessoa da equipe mexeu nela enquanto você olhava. Nada foi desfeito agora.", link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
+    const mudou = () => aviso(c, 409, "A conta ligada mudou", "Outra pessoa da equipe mexeu nela enquanto você olhava. Nada foi desfeito agora.", link("Abrir a página dele", paginaDe(j.pessoa.id)), JOGADORES);
+    if (em.conta !== f.conta) return mudou();
     const nick = await nickDaConta(em.sistema.id, em.conta);
-    const r = await hub.apagarLigacao(quem, { pessoa_id: j.pessoa.id, sistema: em.sistema.id }, c);
+    // O banco confere a conta de novo, com a linha presa: entre a leitura daqui e ele, a ligação pode mudar.
+    const r = await hub.apagarLigacao(quem, { pessoa_id: j.pessoa.id, sistema: em.sistema.id, conta_ref: em.conta }, c);
+    if (r.corpo.motivo === "outra_conta") return mudou();
     if (r.status !== 200) {
       const agora = r.status === 403 || r.status === 409 ? null : await jogadorESistema(c, quem, f);
       if (agora && !agora.em.conta) return redirecionar(c.res, feita);

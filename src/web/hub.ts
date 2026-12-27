@@ -827,9 +827,11 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
   // Apaga uma ligação: a conta do sistema deixa de ser daquela pessoa. É o primeiro passo para o time dar
   // a mesma conta a outra pessoa (uma conta só cabe a uma pessoa por vez). O sistema é avisado pelo gatilho.
+  // `conta_ref`: a conta que a pessoa da equipe viu. Com ela, o banco só apaga se ainda for essa.
   const apagarLigacao: Ato = async (_quem, f, c) => {
     if (!idsDe(f)) return IDS_RUINS;
-    const r = await comoAPessoa(c).rpc<boolean>("apagar_ligacao", { p_pessoa: f.pessoa_id, p_sistema: f.sistema });
+    const alvo = { p_pessoa: f.pessoa_id, p_sistema: f.sistema };
+    const r = await (f.conta_ref === undefined ? comoAPessoa(c).rpc<boolean>("apagar_ligacao", alvo) : comoAPessoa(c).rpc<boolean>("desfazer_ligacao", { ...alvo, p_conta: String(f.conta_ref) }));
     if (!r.ok || r.corpo !== true) return naoGravou(r, "ligação não apagada");
     avisarSistemas(c);
     return { status: 200, corpo: { ok: true } };

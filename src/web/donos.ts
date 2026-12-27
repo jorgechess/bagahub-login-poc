@@ -306,11 +306,13 @@ export function rotasDosDonos(hub: PecasDoHub, equipe: PecasDaEquipe): void {
   const cancelar = (x: Membro) => link("Cancelar", da("pessoa", x.id), "linha");
   const voltarPara = (x: Membro) => ({ texto: "Voltar", para: da("pessoa", x.id) });
 
-  // Dono para equipe. O banco pede o código de agora também aqui: a página o leva, sem perguntar nada a ele.
+  // Dono para equipe. O banco pede o código de agora também aqui, e só aceita o que já foi autorizado: esta página não pergunta
+  // nada a ele. Se o código mudou, confere-se primeiro.
   pagina("/mudar", async (c, quem) => {
     const x = await alvo(c, quem, doPedido(c));
     if (!x) return;
     if (x.papel !== "dono") return redirecionar(c.res, da(x.papel === "nenhum" ? "conferir" : "pessoa", x.id));
+    if (!x.autorizado) return redirecionar(c.res, da("conferir", x.id));
     const agora = await codigoOuTela(c, x);
     const sozinho = agora && (await ficaSozinho(c, quem, x));
     if (!agora || sozinho === undefined) return;
@@ -452,7 +454,7 @@ export function rotasDosDonos(hub: PecasDoHub, equipe: PecasDaEquipe): void {
       if (!r || r.incerto) {
         console.error(`[hub] a troca de senha parou no meio: ${paraRegistro(r?.corpo ?? (e instanceof Error ? e.message : String(e)))}`);
         await c.guardados.tirar(s.id);
-        return aviso(c, 500, "Não sei se a senha mudou", "O código não foi tirado. Comece de novo: a senha nova vai valer no lugar desta.", link("Começar de novo", da("nao-foi-ele", x.id)), EQUIPE);
+        return aviso(c, 500, "Não sei se a senha mudou", "Não sei se o código saiu. Comece de novo: a senha nova vai valer no lugar desta.", link("Começar de novo", da("nao-foi-ele", x.id)), EQUIPE);
       }
       await c.guardados.terminar(s.id, null); // não aconteceu: o mesmo sorteio ainda serve
       if (r.status === 403) return soUmDono(c);

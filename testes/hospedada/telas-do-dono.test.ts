@@ -214,6 +214,39 @@ describe("as telas do dono, em duas cópias", { timeout: 60_000 }, () => {
     expect([await papelDe(p), await atos("papel", p)]).toEqual(["nenhum", 0]);
     expect(titulo(await seguir(dono.nav, await abrir(dono.nav, `${D}/conferir?id=${p.id}`), `${D}/papel`, { papel: "equipe" }))).toBe("Ele é da equipe");
   });
+  it("baixar um dono para equipe não autoriza um código que ninguém conferiu: nem pela página, nem pela rota, nem no banco", async () => {
+    const dono = await m.daEquipe("dono_teste", "dono");
+    const dois = await m.daEquipe("dono_dois", "dono");
+    const mudar = () => abrir(dono.nav, `${D}/mudar?id=${dois.p.id}`);
+    const aberta = await mudar(); // com o código certo ainda ligado
+    expect(titulo(aberta)).toBe("Mudar para equipe?");
+    // Quem invadiu a conta troca o código pelo dele.
+    await m.H.db.query("delete from auth.mfa_factors where user_id = $1", [dois.p.id]);
+    const invasor = await ligar(dois.p);
+    const novo = await sql<string>("select id from auth.mfa_factors where user_id = $1 and status = 'verified'", [dois.p.id]);
+    const autorizado = () => sql<number>("select count(*)::int from fatores_da_equipe where fator_id = $1", [novo]);
+    const antes = await atos("papel", dois.p);
+
+    const levou = await mudar();
+    expect([titulo(levou), new URL(levou.url).pathname]).toEqual(["Foi ele quem ligou?", `${D}/conferir`]);
+    expect(levou.texto).not.toContain('value="equipe"');
+    for (const fator of [campos(aberta).fator!, novo]) {
+      const v = await enviar(dono.nav, `${D}/papel`, { id: dois.p.id, papel: "equipe", fator });
+      expect([v.status, titulo(v)]).toEqual([409, "Foi ligado outro código"]);
+    }
+    const visto = JSON.parse((await dono.nav.ir(`${m.web.hub}/equipe/papel?pessoa_id=${dois.p.id}`)).texto) as { fator_id: string };
+    const json = await dono.nav.ir(`${m.web.hub}/equipe/papel`, { metodo: "POST", json: { pessoa_id: dois.p.id, papel: "equipe", fator_id: visto.fator_id } });
+    expect([json.status, (JSON.parse(json.texto) as { motivo?: string }).motivo]).toEqual([409, "outro_codigo"]);
+    const sessao = await sql<string>("select id from auth.sessions where user_id = $1 and aal = 'aal2'", [dono.p.id]);
+    const noBanco = await como(m.H.db, "authenticated", { sub: dono.p.id, role: "authenticated", session_id: sessao, aal: "aal2" }, `select public.mudar_papel('${dois.p.id}', 'equipe', '${novo}')`);
+    expect(noBanco.erro).toMatch(/confira antes/);
+    expect([await papelDe(dois.p), await autorizado(), await atos("papel", dois.p)]).toEqual(["dono", 0, antes]);
+    expect(titulo(await abrir(invasor, "/jogadores"))).not.toBe("Jogadores");
+
+    // Tirar da equipe continua livre, e não autoriza nada.
+    await seguir(dono.nav, await abrir(dono.nav, `${D}/tirar?id=${dois.p.id}`), `${D}/papel`);
+    expect([await papelDe(dois.p), await autorizado()]).toEqual(["nenhum", 0]);
+  });
   it("falta a senha, falta o código, há dois códigos: cada um a sua tela, também se faltar só na hora do envio", async () => {
     const dono = await m.daEquipe("dono_teste", "dono");
     const p = await m.pessoa("trinca77");
@@ -382,6 +415,19 @@ describe("as telas do dono, em duas cópias", { timeout: 60_000 }, () => {
     // A página de desfazer que ficou aberta falava de outra conta: não desfaz a certa.
     expect(titulo(await seguir(equipe.nav, desfazer, "/jogador/desfazer"))).toBe("A conta ligada mudou");
     expect(await sql("select conta_ref from contas_ligadas where pessoa_id = $1", [p.id])).toBe(certa);
+  });
+  it("a ligação muda entre a página conferir e o banco apagar: nada sai, e a tela diz que mudou", async () => {
+    const equipe = await m.daEquipe("time_teste");
+    const p = await m.pessoa("river.tardio", { criouSenha: true, conta: { a: "de sempre" } });
+    const outra = await m.contaDeSempre("a", "river_certo");
+    const tela = await abrir(equipe.nav, `/jogador/desfazer?id=${p.id}&sistema=a`);
+    m.H.tropeco = async (c) => {
+      if (/\/rpc\/(apagar|desfazer)_ligacao$/.test(c)) await m.H.db.query("update contas_ligadas set conta_ref = $2 where pessoa_id = $1", [p.id, outra]);
+      return null;
+    };
+    const v = await seguir(equipe.nav, tela, "/jogador/desfazer");
+    expect([v.status, titulo(v)]).toEqual([409, "A conta ligada mudou"]);
+    expect([await sql("select conta_ref from contas_ligadas where pessoa_id = $1", [p.id]), await atos("ligacao_apagada", p)]).toEqual([outra, 0]);
   });
   it("na conta de quem é da equipe, ou na de um dono, só um dono; na própria, ninguém", async () => {
     const equipe = await m.daEquipe("time_teste");

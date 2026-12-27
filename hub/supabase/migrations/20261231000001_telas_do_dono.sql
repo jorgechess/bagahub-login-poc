@@ -77,12 +77,38 @@ begin
     if antes = p_papel and exists (select 1 from fatores_da_equipe where pessoa_id = p_pessoa and fator_id = p_fator) then
       raise exception 'A pessoa já tem esse papel. Nada mudou.' using errcode = 'PT409', hint = 'ja_tem';
     end if;
-    em := autorizar_fator(p_pessoa, auth.uid());
+    if antes = 'dono' and p_papel = 'equipe' then
+      -- Baixar o papel não confere ninguém, e por isso não autoriza código nenhum: só passa com o que um dono já conferiu.
+      -- Se ele mudou, pode ser de quem invadiu a conta: confere-se antes, ou tira-se da equipe, que não depende do código.
+      if not exists (select 1 from fatores_da_equipe where pessoa_id = p_pessoa and fator_id = p_fator) then
+        raise exception 'Nada mudou: o código desta pessoa não é o autorizado; confira antes com ela quando ligou a segunda etapa.' using errcode = 'PT409', hint = 'outro_codigo';
+      end if;
+      em := (a ->> 'segunda_etapa_ligada_em')::timestamptz;
+    else
+      em := autorizar_fator(p_pessoa, auth.uid());
+    end if;
   end if;
   perform por_papel(p_pessoa, p_papel);
   insert into auditoria (quem, o_que, alvo) values (auth.uid(), 'papel', jsonb_build_object('pessoa', p_pessoa, 'papel', p_papel));
   return jsonb_build_object('papel', (select papel_hub from pessoas where id = p_pessoa), 'segunda_etapa_ligada_em', em);
 end $$;
 
-revoke execute on function public.ver_equipe(uuid) from public, anon, authenticated, service_role;
-grant execute on function public.ver_equipe(uuid) to authenticated;
+-- 4. Desfazer a ligação que se viu ------------------------------------------------------------------------------
+-- Como apagar_ligacao, mas só se a conta ligada ainda for p_conta. Conferido com a linha presa: se outra pessoa da equipe
+-- acabou de ligar a certa, ela não sai no lugar da errada. Falso = não havia ligação.
+create function public.desfazer_ligacao(p_pessoa uuid, p_sistema text, p_conta text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  ligada text;
+begin
+  perform exigir_poder_sobre(p_pessoa);
+  select conta_ref into ligada from contas_ligadas where pessoa_id = p_pessoa and sistema_id = p_sistema for update;
+  if not found then return false; end if;
+  if ligada is null or ligada is distinct from conta_na_forma_padrao(p_conta) then
+    raise exception 'A conta ligada mudou. Nada foi desfeito.' using errcode = 'PT409', hint = 'outra_conta';
+  end if;
+  return apagar_ligacao(p_pessoa, p_sistema);
+end $$;
+
+revoke execute on function public.ver_equipe(uuid), public.desfazer_ligacao(uuid, text, text) from public, anon, authenticated, service_role;
+grant execute on function public.ver_equipe(uuid), public.desfazer_ligacao(uuid, text, text) to authenticated;
