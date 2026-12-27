@@ -85,7 +85,9 @@ A desinstalação do sistema (`desinstalar/sistema.sql`) faz sozinha o passo 2 e
 Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova, os dois a partir deste repositório. São separados de propósito: o do Hub não pode ter a chave secreta do banco de um sistema, nem o contrário.
 
 1. **Criar o projeto** a partir do repositório. Não mude nada na montagem: `vercel.json` já diz o que rodar.
-   Num ensaio, com projetos vazios, `npm run preparar-ensaio` sorteia os segredos, cadastra um lado no outro e entrega os dois textos prontos para colar. As variáveis abaixo são as mesmas.
+   Num ensaio, com projetos vazios, `npm run preparar-ensaio` sorteia os segredos, cadastra um lado no outro e entrega os dois textos prontos para colar. As variáveis abaixo são as mesmas. No Windows, chame `npm.cmd`.
+   Antes, ponha os códigos dos seus projetos de verdade em `.projetos-proibidos.txt`, na raiz (fora do git, um por linha): o comando os recusa. Sem o arquivo ele avisa, e segue só com o seu "sim".
+   Se ele parar, rode de novo: refaz o que ficou pela metade, até a primeira pessoa entrar e criar a própria senha.
 2. **As variáveis, só no ambiente de produção** e do tipo Secret. Sem uma delas a função não sobe, e o registro diz o nome da que falta, sem o valor.
 
    | Onde | Variável | O que é |

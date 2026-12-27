@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { RAIZ } from "../config.ts";
 
-const IGNORAR = new Set(["node_modules", ".segredos", "resultados", ".git", "docs", "package-lock.json", ".termos-proibidos.txt"]);
+const IGNORAR = new Set(["node_modules", ".segredos", "resultados", ".git", "docs", "package-lock.json", ".termos-proibidos.txt", ".projetos-proibidos.txt"]);
 // Arquivos gerados a cada execução, fora do git: não entram na varredura.
 const GERADOS = new Set(["signing_keys.json", ".env"]);
 /** O nome do pacote e do repositório é o único lugar em que o nome do projeto pode aparecer. */

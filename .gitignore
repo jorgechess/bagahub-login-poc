@@ -6,6 +6,8 @@ resultados/
 docs/
 # Lista local de termos que não podem aparecer nos arquivos públicos (usada por "npm run busca").
 .termos-proibidos.txt
+# Lista local dos projetos de verdade, em que "npm run preparar-ensaio" nunca pode mexer.
+.projetos-proibidos.txt
 .env
 .env.*
 *.pem
