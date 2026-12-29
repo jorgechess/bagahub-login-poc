@@ -195,7 +195,8 @@ async function principal(): Promise<void> {
   console.log("Preparo certo: o provedor próprio foi aceito nos dois sistemas.");
 }
 
-if (process.argv[1]?.endsWith("preparar.ts")) {
+// Só quando ESTE arquivo é o programa: o ensaio do pacote tem um preparar.ts próprio, que importa daqui.
+if (/[\\/]prova[\\/]preparar\.ts$/.test(process.argv[1] ?? "")) {
   principal().catch((e: unknown) => {
     console.error("PREPARO PAROU:", e instanceof Error ? e.message : e);
     process.exit(1);

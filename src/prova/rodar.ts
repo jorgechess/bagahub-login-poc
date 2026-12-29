@@ -115,7 +115,7 @@ export function avisoDoGatilho(casos: ResultadoCaso[]): string {
   return `${linha} **Atenção: sem o gatilho há um caminho aberto conhecido para entrar na conta de outra pessoa (ver o README). Nenhum "passou" abaixo desmente isso.**`;
 }
 
-if (process.argv[1]?.endsWith("rodar.ts")) {
+if (/[\\/]prova[\\/]rodar\.ts$/.test(process.argv[1] ?? "")) {
   mkdirSync(PASTA_RESULTADOS, { recursive: true });
   const modo = lerModo(process.env);
   console.log(`Modo da prova: ${modo}`);
