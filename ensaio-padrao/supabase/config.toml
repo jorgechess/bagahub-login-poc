@@ -1,0 +1,64 @@
+# Ensaio do pacote de padrao/: um sistema inventado que JÁ tem gente. Só dados fictícios.
+# As portas são as do Sistema A da prova: os dois nunca sobem juntos.
+# maquina.ts muda DUAS linhas daqui durante o ensaio, só na cópia de trabalho: a dos esquemas da API e a do gancho.
+project_id = "padrao"
+
+[api]
+port = 55321
+schemas = ["public", "graphql_public"]
+
+[db]
+port = 55322
+shadow_port = 55320
+
+[db.pooler]
+enabled = false
+port = 55329
+
+[studio]
+enabled = false
+port = 55323
+
+[local_smtp]
+enabled = true
+port = 55324
+
+[analytics]
+enabled = false
+port = 55327
+
+[realtime]
+enabled = false
+
+[storage]
+enabled = false
+
+[edge_runtime]
+enabled = false
+inspector_port = 8183
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:3101"
+additional_redirect_urls = ["http://127.0.0.1:3101/auth/retorno"]
+jwt_expiry = 3600
+# Aberto de propósito: é o caso difícil. Quem pede o link sem ter conta ganha uma, e o botão do Hub não pode criar nenhuma.
+enable_signup = true
+enable_manual_linking = true
+
+# Tudo vem de um endereço só: com os limites de sempre, o próprio ensaio se barraria.
+[auth.rate_limit]
+sign_in_sign_ups = 3000
+token_refresh = 3000
+token_verifications = 3000
+
+[auth.email]
+enable_signup = true
+enable_confirmations = true
+double_confirm_changes = true
+max_frequency = "1s"
+
+# Começa desligado: o gancho só existe depois de o pacote entrar.
+[auth.hook.custom_access_token]
+enabled = false
+uri = "pg-functions://postgres/hub_login/gancho_token"

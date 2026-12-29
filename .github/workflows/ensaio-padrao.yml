@@ -1,0 +1,163 @@
+# O ensaio do pacote de padrao/ contra um Supabase local de verdade. Só dados fictícios; nenhum segredo do GitHub é usado.
+# Roda só quando alguém pede. Este repositório é público: os registros e o artefato são visíveis a qualquer pessoa. Por isso a saída do
+# "supabase start" é descartada e os registros passam por uma limpeza antes de sair.
+#
+# O Hub ganha um endereço temporário, como no poc.yml: o provedor próprio só aceita emissor HTTPS público. Ver ensaio-padrao/LEIA.md.
+name: Ensaio do pacote padrao
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ensaio-padrao
+  cancel-in-progress: true
+
+jobs:
+  ensaio:
+    runs-on: ubuntu-latest
+    # Estimativa: 5 a 7 minutos até os dois Supabase de pé, e 12 a 18 de ensaio, com seis reinícios do sistema. É conta, não medida.
+    timeout-minutes: 50
+    env:
+      POC_TESTE: "1"
+      CLOUDFLARED_VERSAO: "2026.12.2"
+      CLOUDFLARED_SHA256: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
+    steps:
+      # As portas caem na faixa de saída do Linux: reservadas, nenhuma conexão passageira as ocupa. Antes de tudo.
+      - name: Reservar as portas do ensaio
+        run: |
+          ja="$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)"
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports="${ja:+$ja,}54320-54329,55320-55329"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar pacotes (versões fixas)
+        run: npm ci
+
+      # O mesmo ensaio em memória, antes de gastar tempo com o de verdade: um defeito do roteiro para aqui.
+      - name: Tipos, o pacote e o ensaio em memória, e busca por segredo
+        run: |
+          npm run tipos
+          npm run teste -- testes/padrao/ensaio.test.ts testes/padrao/pacote.test.ts
+          npm run busca
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: 3.8.0
+
+      - name: Anotar o ambiente
+        run: |
+          mkdir -p resultados
+          {
+            echo "## CLI"; supabase --version
+            echo "## Máquina"; nproc; free -m
+            echo "## Docker"; docker version --format '{{.Server.Version}}'
+            echo "## psql"; psql --version
+          } | tee resultados/ambiente.txt
+
+      - name: Mesmo nome para a máquina, de dentro e de fora dos contêineres
+        run: echo "127.0.0.1 host.docker.internal" | sudo tee -a /etc/hosts
+
+      - name: Gerar os segredos desta execução
+        run: npm run segredos
+
+      # Fonte oficial (página de versões do projeto no GitHub), versão fixa e soma conferida.
+      # Se a soma não bater, o trabalho para aqui.
+      - name: Baixar o cloudflared
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSAO}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum --check --strict -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          "$RUNNER_TEMP/cloudflared" --version | tee -a resultados/ambiente.txt
+
+      # A ordem importa: o endereço só existe depois que o túnel abre, e o Hub precisa dele ANTES de subir
+      # (é o emissor que ele publica). O túnel aponta para o porteiro, não para o Supabase.
+      # Até três tentativas de abrir o túnel; sem endereço, o trabalho para aqui.
+      - name: Abrir o endereço temporário do Hub (porteiro + túnel)
+        run: |
+          nohup npm run porteiro --silent > resultados/porteiro.log 2>&1 &
+          for i in $(seq 1 20); do curl -s -o /dev/null "http://127.0.0.1:3300/" && break || sleep 1; done
+          for tentativa in 1 2 3; do
+            : > "$RUNNER_TEMP/tunel.log"
+            nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:3300 > "$RUNNER_TEMP/tunel.log" 2>&1 &
+            echo $! > "$RUNNER_TEMP/tunel.pid"
+            for i in $(seq 1 30); do
+              if npm run tunel --silent -- "$RUNNER_TEMP/tunel.log" > "$RUNNER_TEMP/tunel.saida" 2>&1; then
+                cat "$RUNNER_TEMP/tunel.saida" | tee -a resultados/ambiente.txt
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Tentativa $tentativa: o túnel não informou o endereço em 60 s."
+            kill "$(cat "$RUNNER_TEMP/tunel.pid")" 2>/dev/null || true
+            sleep 5
+          done
+          echo "O túnel não abriu em três tentativas. Últimas linhas do registro:"
+          tail -n 30 "$RUNNER_TEMP/tunel.log"
+          exit 1
+
+      - name: Subir o Hub
+        # A saída normal do "supabase start" imprime as chaves locais: vai para o lixo. Os erros continuam visíveis.
+        run: supabase start --workdir hub > /dev/null
+
+      - name: Subir o sistema inventado
+        run: |
+          supabase start --workdir ensaio-padrao > /dev/null
+          { echo "## Depois dos dois"; free -m; docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}'; } | tee -a resultados/ambiente.txt
+
+      # O endereço público responde, e o Auth do sistema aceita o Hub como provedor? Se não, para aqui.
+      - name: Preparar e checar o provedor (para cedo se for recusado)
+        run: npm run preparar-padrao
+
+      - name: Subir as páginas do Hub
+        run: |
+          PAPEL=hub nohup npm run web > resultados/web-hub.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS -o /dev/null "http://127.0.0.1:3100/login" && exit 0 || sleep 1; done
+          echo "As páginas do Hub não subiram:"; tail -n 20 resultados/web-hub.log
+          exit 1
+
+      # Único passo que decide o resultado: termina com erro se algum item falhou ou não rodou. Parcial não derruba.
+      - name: Rodar o ensaio
+        run: npm run ensaio-padrao
+
+      - name: Fechar o endereço temporário
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/tunel.pid" ]; then kill "$(cat "$RUNNER_TEMP/tunel.pid")" 2>/dev/null || true; fi
+          pkill -f cloudflared || true
+
+      - name: Guardar os registros do Auth
+        if: always()
+        run: |
+          mkdir -p resultados
+          for c in $(docker ps -a --format '{{.Names}}' | grep -iE 'auth|rest'); do
+            docker logs --tail 800 "$c" > "resultados/$c.log" 2>&1 || true
+          done
+
+      # Os registros podem trazer chave ou token. Sem esta limpeza, nada é publicado.
+      - name: Tirar chaves e tokens dos registros
+        id: limpeza
+        if: always()
+        run: npm run limpar-registros
+
+      - name: Publicar os resultados
+        if: always() && steps.limpeza.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-do-ensaio
+          path: resultados/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Derrubar tudo
+        if: always()
+        run: |
+          supabase stop --no-backup --workdir hub || true
+          supabase stop --no-backup --workdir ensaio-padrao || true

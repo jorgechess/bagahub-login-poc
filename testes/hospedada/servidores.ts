@@ -53,6 +53,13 @@ export class SupabaseLocal {
   api = "";
   web = "";
   noAr = true;
+  /** A função que o Auth chama a cada token. Nula = nenhum gancho ligado. */
+  gancho: string | null = "public.gancho_token";
+  /** Os e-mails que o Auth mandou. */
+  readonly caixa: { para: string; token: string; tipo: string }[] = [];
+  /** Para o ensaio do pacote: cadastro público aberto, provedor que precisa estar cadastrado, e trocar a senha encerra as outras sessões. */
+  comoNoAr = false;
+  private readonly linksMandados = new Map<string, { usuario: string; tipo: string; desafio?: string }>();
   /** Os esquemas que a API de dados entrega. Os outros ela recusa, com 406. */
   expostos = ["public"];
   /** O corte de linhas por pedido, que a API de dados faz sem avisar (max_rows). */
@@ -61,7 +68,7 @@ export class SupabaseLocal {
   tropeco: ((caminho: string, corpo: Obj) => Response | null | Promise<Response | null>) | null = null;
   /** Só no sistema: o Hub que ele aceita como forma de entrar. */
   hub: { auth: SupabaseLocal; cliente: string; volta: string } | null = null;
-  private readonly fluxos = new Map<string, { desafio: string; usuario: string }>();
+  private readonly fluxos = new Map<string, { desafio: string; usuario: string; metodo?: string }>();
   private readonly idas = new Map<string, { desafio: string; volta: string; ligar?: string }>();
   private readonly renovacoes = new Map<string, { sessao: string; usuario: string; amr: Obj[] }>();
   private readonly pedidos = new Map<string, PedidoOAuth>();
@@ -139,7 +146,7 @@ export class SupabaseLocal {
     if (nova) await this.db.query("insert into auth.sessions (id, user_id, oauth_client_id) values ($1, $2, $3)", [sessao, usuario, cliente ?? null]);
     const aal = await this.um<string>("select aal from auth.sessions where id = $1", [sessao]);
     const claims: Obj = { sub: usuario, role: "authenticated", session_id: sessao, aal, amr, ...(cliente ? { client_id: cliente } : {}) };
-    const g = (await this.um<{ claims?: Obj; error?: { http_code: number; message: string } }>("select public.gancho_token($1::jsonb)", [JSON.stringify({ user_id: usuario, authentication_method: metodo, claims, ...(cliente ? { client_id: cliente } : {}) })]))!;
+    const g = this.gancho === null ? { claims, error: undefined } : (await this.um<{ claims?: Obj; error?: { http_code: number; message: string } }>(`select ${this.gancho}($1::jsonb)`, [JSON.stringify({ user_id: usuario, authentication_method: metodo, claims, ...(cliente ? { client_id: cliente } : {}) })]))!;
     if (g.error) {
       if (nova) await this.db.query("delete from auth.sessions where id = $1", [sessao]);
       return { r: resposta(g.error.http_code, { code: g.error.http_code, msg: g.error.message }) };
@@ -197,9 +204,50 @@ export class SupabaseLocal {
       const f = this.fluxos.get(String(corpo.auth_code));
       if (!f || !(await this.um("select 1 from auth.flow_state where auth_code = $1", [corpo.auth_code]))) return resposta(404, { error_code: "flow_state_not_found", msg: "invalid flow state" });
       if (createHash("sha256").update(String(corpo.code_verifier)).digest("base64url") !== f.desafio) return resposta(400, { msg: "bad verifier" });
-      const { r } = await this.nasce(f.usuario, "oauth");
+      const { r } = await this.nasce(f.usuario, f.metodo ?? "oauth");
       if (r.ok) await this.db.query("delete from auth.flow_state where auth_code = $1", [corpo.auth_code]);
       return r;
+    }
+    if (rota === "/health") return resposta(200, { version: "imitado" });
+    if (rota.startsWith("/admin/custom-providers")) {
+      if (metodo === "DELETE") await this.db.query("delete from auth.custom_oauth_providers where identifier = $1", [rota.split("/")[3]]);
+      else await this.db.query("insert into auth.custom_oauth_providers (identifier) values ($1)", [corpo.identifier]);
+      return resposta(200, {});
+    }
+    // O link no e-mail. Quem não tem conta ganha uma. Com PKCE, o fim é um código; sem, os tokens vêm no endereço.
+    if (rota === "/otp") {
+      let id = await this.um<string>("select id from auth.users where email = $1", [corpo.email]);
+      const tipo = id ? "magiclink" : "signup";
+      if (!id) {
+        id = (await this.um<string>("insert into auth.users (email, encrypted_password) values ($1, '') returning id", [corpo.email]))!;
+        await this.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'email', $2)", [id, id]);
+      }
+      const t = randomUUID();
+      this.linksMandados.set(t, { usuario: id, tipo, ...(corpo.code_challenge ? { desafio: String(corpo.code_challenge) } : {}) });
+      this.caixa.push({ para: String(corpo.email), token: t, tipo });
+      return resposta(200, {});
+    }
+    if (rota === "/verify") {
+      const l = this.linksMandados.get(q.get("token")!);
+      this.linksMandados.delete(q.get("token")!);
+      const volta = q.get("redirect_to")!;
+      if (!l) return ir(`${volta}?error=access_denied&error_code=otp_expired`);
+      await this.db.query("update auth.users set email_confirmed_at = coalesce(email_confirmed_at, now()), last_sign_in_at = now() where id = $1", [l.usuario]);
+      if (l.desafio) {
+        const codigo = randomUUID();
+        await this.db.query("insert into auth.flow_state (user_id, auth_code) values ($1, $2)", [l.usuario, codigo]);
+        this.fluxos.set(codigo, { desafio: l.desafio, usuario: l.usuario, metodo: "magiclink" });
+        return ir(`${volta}?code=${codigo}`);
+      }
+      const { r } = await this.nasce(l.usuario, "otp");
+      const c = (await r.json()) as { access_token?: string; refresh_token?: string; msg?: string };
+      return ir(c.access_token ? `${volta}#access_token=${c.access_token}&refresh_token=${c.refresh_token}` : `${volta}?${new URLSearchParams({ error: "access_denied", error_description: c.msg ?? "" })}`);
+    }
+    if (rota === "/user/identities/authorize") {
+      if (!(await viva())) return resposta(403, { error_code: "session_not_found" });
+      const state = randomUUID();
+      this.idas.set(state, { desafio: q.get("code_challenge")!, volta: q.get("redirect_to")!, ligar: eu.sub! });
+      return resposta(200, { url: `${this.hub!.auth.api}/auth/v1/oauth/authorize?${new URLSearchParams({ client_id: this.hub!.cliente, redirect_uri: this.hub!.volta, state })}` });
     }
     // O sistema como cliente do Hub.
     if (rota === "/authorize") {
@@ -212,7 +260,20 @@ export class SupabaseLocal {
       const erro = (t: string) => ir(`${ida.volta}?${new URLSearchParams({ error: "server_error", error_description: t })}`);
       const pessoa = q.get("code") ? await this.hub!.auth.trocarNoHub(q.get("code")!, this.hub!.cliente) : null;
       if (!pessoa) return erro("Unable to exchange external code");
-      const conta = (await this.um<string>("select user_id from auth.identities where provider = 'custom:hub' and provider_id = $1", [pessoa.sub])) ?? (await this.um<string>("select id from auth.users where email = $1", [pessoa.email]));
+      if (this.comoNoAr && !(await this.um("select 1 from auth.custom_oauth_providers where identifier = 'custom:hub'"))) return erro("Unsupported provider");
+      const conta = ida.ligar ?? (await this.um<string>("select user_id from auth.identities where provider = 'custom:hub' and provider_id = $1", [pessoa.sub])) ?? (await this.um<string>("select id from auth.users where email = $1", [pessoa.email]));
+      if (!conta && this.comoNoAr) {
+        // Cadastro aberto: a conta e a identidade nascem na mesma transação, ou nenhuma das duas.
+        try {
+          await this.db.transaction(async (tx) => {
+            const id = (await tx.query<{ id: string }>("insert into auth.users (email, email_confirmed_at) values ($1, now()) returning id", [pessoa.email])).rows[0]!.id;
+            await tx.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'custom:hub', $2)", [id, pessoa.sub]);
+          });
+          return erro("a conta nasceu");
+        } catch {
+          return erro("Database error saving new user");
+        }
+      }
       if (!conta) return erro("Signups not allowed for this instance");
       try {
         return ir(`${ida.volta}?code=${await this.voltaDoHub(pessoa.sub, conta, ida.desafio)}`);
@@ -250,6 +311,7 @@ export class SupabaseLocal {
     }
     if (rota === "/user" && metodo === "PUT") {
       await this.db.query("update auth.users set encrypted_password = $2 where id = $1", [eu.sub, bcrypt.hashSync(String(corpo.password), 4)]);
+      if (this.comoNoAr) await this.db.query("delete from auth.sessions where user_id = $1 and id <> $2", [eu.sub, eu.session_id]);
       return resposta(200, { id: eu.sub });
     }
     if (rota === "/logout") {

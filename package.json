@@ -19,6 +19,8 @@
     "falso": "tsx src/falso/servidor.ts",
     "agenda": "tsx src/prova/conferir-agenda.ts",
     "prova": "tsx src/prova/rodar.ts",
+    "preparar-padrao": "tsx ensaio-padrao/preparar.ts",
+    "ensaio-padrao": "tsx ensaio-padrao/rodar.ts",
     "busca": "tsx src/prova/busca-segredos.ts",
     "juntar": "tsx src/prova/juntar.ts",
     "limpar-registros": "tsx src/prova/limpar-registros.ts"

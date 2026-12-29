@@ -54,7 +54,7 @@ export function problemasDaDescoberta(doc: Descoberta, emissor: string): string[
 }
 
 /** Busca com novas tentativas: o nome do endereço temporário pode levar alguns segundos para existir. */
-async function buscar(url: string, tentativas = 30): Promise<{ status: number; texto: string }> {
+export async function buscar(url: string, tentativas = 30): Promise<{ status: number; texto: string }> {
   let ultimo = "sem resposta";
   for (let i = 0; i < tentativas; i++) {
     try {

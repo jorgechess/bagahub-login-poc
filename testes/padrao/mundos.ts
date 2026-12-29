@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PGlite } from "@electric-sql/pglite";
 import { RAIZ } from "../../src/config.ts";
+import { SQL_DA_ESTRUTURA } from "../../ensaio-padrao/estrutura.ts";
 import { bancoSemMigracao } from "../sql/apoio.ts";
 
 export const doPadrao = (arquivo: string) => readFileSync(join(RAIZ, "padrao", arquivo), "utf8");
@@ -212,26 +213,20 @@ export class Mundo {
   ler = async (s: Sessao) => (await this.como<{ texto: string }>("authenticated", s.claims, `select texto from ${DADO[this.jeito]} order by id`)).map((l) => l.texto);
 }
 
-export async function mundo(jeito: Jeito): Promise<Mundo> {
+export async function bancoComoNoSupabase(): Promise<PGlite> {
   const db = await bancoSemMigracao();
   await db.exec(COMO_NO_SUPABASE);
+  return db;
+}
+export async function mundo(jeito: Jeito): Promise<Mundo> {
+  const db = await bancoComoNoSupabase();
   await db.exec(`set role instalador; ${O_QUE_JA_TINHA[jeito]} reset role;`); // no Supabase, as tabelas são de "postgres"
   return new Mundo(jeito, db);
 }
 
 /** Tudo o que há de estrutura fora do pacote: tabelas, colunas, regras, gatilhos, funções, permissões e padrões. */
 export async function estrutura(db: PGlite): Promise<string[]> {
-  const r = await db.query<{ x: string }>(`
-    select 'esquema ' || nspname || ' ' || coalesce(nspacl::text, '') x from pg_namespace where nspname !~ '^pg_'
-    union all select concat_ws(' ', 'relação', c.oid::regclass, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relowner::regrole, c.relacl, c.reloptions) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
-    union all select concat_ws(' ', 'coluna', a.attrelid::regclass, a.attname, a.atttypid::regtype, a.attnotnull, a.attacl) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and a.attnum > 0
-    union all select concat_ws(' ', 'regra', schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check) from pg_policies
-    union all select 'gatilho ' || pg_get_triggerdef(oid) || ' ' || tgenabled::text from pg_trigger
-    union all select concat_ws(' ', 'limite', conrelid::regclass, conname, pg_get_constraintdef(oid)) from pg_constraint where conrelid <> 0 and connamespace::regnamespace::text !~ '^(pg_|information_schema)'
-    union all select concat_ws(' ', 'função', p.oid::regprocedure, p.proacl, p.proconfig, p.prosecdef, p.provolatile, md5(p.prosrc)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
-    union all select concat_ws(' ', 'padrão', defaclrole::regrole, defaclnamespace::regnamespace, defaclobjtype, defaclacl) from pg_default_acl
-    union all select concat_ws(' ', 'papel', rolname, rolsuper, rolbypassrls, rolconfig) from pg_roles where rolname !~ '^pg_'
-    union all select 'extensão ' || extname from pg_extension order by 1`);
+  const r = await db.query<{ x: string }>(SQL_DA_ESTRUTURA);
   return r.rows.map((l) => l.x);
 }
 /** Uma soma de tudo o que há nas tabelas deles e nas do Auth, linha por linha. */

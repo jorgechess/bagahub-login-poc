@@ -324,7 +324,7 @@ Aqui o Auth é imitado. Cada linha abaixo passou em memória, e ainda pode falha
 
 **O menor ensaio que fecha isso,** com sistemas inventados:
 
-1. **De graça, no GitHub:** os mesmos passos contra o Supabase local do roteiro da prova, com um sistema de cada jeito de entrar. Fecha o gancho fora de `public`, a trava, o link, a corrida e a instalação com gente entrando.
+1. **De graça, no GitHub:** está escrito em `ensaio-padrao/` e ainda não rodou lá. São os mesmos passos contra o Supabase local, num sistema com contas dos três jeitos de entrar. Fecha o gancho fora de `public`, a trava, o link, a corrida e a instalação com gente entrando.
 2. **Pago, no ar:** dois projetos temporários, um Hub e um sistema que tem, no mesmo banco, contas dos três jeitos. Colar os arquivos no painel, os passos 2 a 4, a trava em `storage.objects`, medir o gancho com 5.000 contas (em memória, menos de 1 milésimo de segundo por entrada), desinstalar e comparar a estrutura. O link se tira pela API de administrador, sem depender de e-mail.
    Tempo: cerca de 3 horas. Custo: 2 projetos × 3 horas × US$ 0,01344 = **US$ 0,08**. Teto sugerido: US$ 0,50, para poder repetir. No fim, apagar os dois.
 
