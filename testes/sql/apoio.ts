@@ -106,13 +106,14 @@ export const migracaoDaConvivencia = (qual: "sistema-a" | "sistema-b" = "sistema
  * mudar uma linha, com a segunda migração instalada e TODA conta já virada. É a prova de que quem virou tem
  * todas as proteções de antes. A marcação é um gatilho só do teste; não existe no que se instala.
  */
-export const mundo = { todosViraram: false };
+export const mundo = { todosViraram: false, pacote: false };
 const TODA_CONTA_NASCE_VIRADA = `
 create function public.teste_nasce_virada() returns trigger language plpgsql security definer set search_path = public as $$
 begin insert into hub_convivencia (user_id, estado) values (new.id, 'virou'); perform marcar_no_auth(new.id, true); return null; end $$;
 create trigger teste_nasce_virada after insert on auth.users for each row execute function public.teste_nasce_virada();`;
 
 export async function novoBanco(qual: "hub" | "sistema-a" | "sistema-b"): Promise<PGlite> {
+  if (mundo.pacote && qual !== "hub") return bancoDoPacote(mundo.todosViraram);
   const db = await bancoSemMigracao();
   await db.exec(migracao(qual));
   if (mundo.todosViraram && qual !== "hub") await db.exec(migracaoDaConvivencia(qual) + TODA_CONTA_NASCE_VIRADA);
@@ -142,12 +143,44 @@ export async function bancoDoHubAntesDaTrava(): Promise<PGlite> {
   return db;
 }
 
+/**
+ * O pacote de padrao/ no lugar das migrações da prova, com as tabelas de exemplo dela postas à parte. É ligado por
+ * testes/padrao/os-mesmos.*.test.ts: os testes da prova rodam de novo, sem mudar uma linha. Como o pacote mora noutro esquema,
+ * cada "public.<nome dele>" que um teste escreve é lido como "hub_login.<nome dele>".
+ */
+export async function bancoDoPacote(todosViraram = false): Promise<PGlite> {
+  const db = await bancoSemMigracao();
+  const exemplo = migracao("sistema-a");
+  const pedaco = (de: string, ate: string) => exemplo.slice(exemplo.indexOf(de), exemplo.indexOf(ate));
+  await db.exec(`${pedaco("create table public.perfis", "-- 2. O que o Hub acrescenta")}
+    alter table public.perfis enable row level security; alter table public.registros enable row level security; alter table public.linha_de_base enable row level security;
+    ${pedaco("create policy perfis_ler", "create policy perfis_trava")} ${pedaco("create policy registros_ler", "create policy registros_trava")} ${pedaco("create policy linha_de_base_ler", "create policy hub_estado_ler")}
+    grant select on public.perfis, public.registros, public.linha_de_base to authenticated; grant all on all tables in schema public to service_role;
+    create table auth.mfa_amr_claims (session_id uuid, authentication_method text, updated_at timestamptz);`);
+  await db.exec(readFileSync(join(RAIZ, "padrao", "2-instalar.sql"), "utf8"));
+  await db.exec(`select hub_login.configurar('a', 'contas.interno.test', 'coluna', 'public.perfis', 'id', 'nick'); select hub_login.por_trava('public.perfis'), hub_login.por_trava('public.registros');
+    set search_path = hub_login, public;`);
+  if (todosViraram) await db.exec(TODA_CONTA_NASCE_VIRADA.replace("search_path = public", "search_path = hub_login"));
+  const nossos = (await db.query<{ n: string }>("select proname n from pg_proc where pronamespace = 'hub_login'::regnamespace union select relname from pg_class where relnamespace = 'hub_login'::regnamespace")).rows.map((l) => l.n);
+  const re = new RegExp(`\\bpublic\\.(${nossos.join("|")})\\b`, "g");
+  const ler = <T extends object>(alvo: T): T =>
+    new Proxy(alvo, {
+      get(o, nome) {
+        const v = Reflect.get(o, nome, o) as unknown;
+        if (nome === "query" || nome === "exec") return (sql: string, ...resto: unknown[]) => (v as (...a: unknown[]) => unknown).call(o, sql.replace(re, "hub_login.$1").replace(/schema public, auth/g, "schema public, hub_login, auth"), ...resto);
+        if (nome === "transaction") return (f: (tx: object) => unknown) => (v as (g: (tx: object) => unknown) => unknown).call(o, (tx) => f(ler(tx)));
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(o) : v;
+      },
+    });
+  return ler(db);
+}
+
 /** Faz de conta que `s` segundos passaram para o vigia: empurra para trás tudo o que ele guardou. */
 export async function passar(db: PGlite, s: number): Promise<void> {
-  const colunas = await db.query<{ t: string; c: string }>(
-    "select table_name t, column_name c from information_schema.columns where table_schema = 'public' and data_type like 'timestamp%' and table_name in ('hub_vigia','hub_vigia_problema','hub_queda','hub_vigia_dos_sistemas')",
+  const colunas = await db.query<{ e: string; t: string; c: string }>(
+    "select table_schema e, table_name t, column_name c from information_schema.columns where table_schema in ('public', 'hub_login') and data_type like 'timestamp%' and table_name in ('hub_vigia','hub_vigia_problema','hub_queda','hub_vigia_dos_sistemas')",
   );
-  for (const { t, c } of colunas.rows) await db.exec(`update public.${t} set ${c} = ${c} - interval '${s} seconds'`);
+  for (const { e, t, c } of colunas.rows) await db.exec(`update ${e}.${t} set ${c} = ${c} - interval '${s} seconds'`);
 }
 
 /** Uma sessão do Hub que passou pela segunda etapa, com o aparelho autorizado. Devolve as declarações do token dela. */
@@ -160,6 +193,7 @@ export async function sessaoDaEquipe(db: PGlite, pessoa: string): Promise<Record
 
 /** O sistema como ele passa a se instalar: as cinco migrações, e nenhuma conta liberada. */
 export async function bancoComConvivencia(): Promise<PGlite> {
+  if (mundo.pacote) return bancoDoPacote();
   const db = await bancoSemMigracao();
   await db.exec(migracao("sistema-a"));
   await db.exec(migracaoDaConvivencia());

@@ -26,7 +26,7 @@ export interface Sessao {
 const COMO_NO_SUPABASE = `
 create role authenticator nologin noinherit; grant anon, authenticated, service_role to authenticator;
 create role instalador nologin bypassrls createrole;
-grant create on database postgres to instalador; grant all on schema public to instalador with grant option;
+grant all on schema public to instalador with grant option;
 alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
 alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
 alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
@@ -41,20 +41,20 @@ do $$ declare t text; begin
     execute format('alter table %s enable row level security; alter table %s owner to supabase_auth_admin; grant all on %s to instalador', t, t, t);
   end loop;
 end $$;
-grant usage on schema auth to instalador with grant option;
+grant usage on schema auth to instalador with grant option; grant create on database postgres to instalador;
 grant execute on function auth.jwt(), auth.uid() to instalador;`;
 
 const APAGA_O_ESPERADO = "begin insert into public.boas_vindas (conta) values (new.id); return new; end";
 /** O que cada sistema já tinha: tabelas com dado, regras, um gatilho em auth.users, uma visão e funções. Nada sabe do Hub. */
 const O_QUE_JA_TINHA: Record<Jeito, string> = {
   clube: `
-    create table public.jogadores (id uuid primary key references auth.users (id) on delete cascade, nick text not null, admin boolean not null default false, telefone text);
-    create unique index jogadores_nick on public.jogadores (lower(nick));
-    create table public.treinos (id bigserial primary key, dono uuid not null references public.jogadores (id) on delete cascade, texto text not null);
+    create table public.socios (id uuid primary key references auth.users (id) on delete cascade, nick text not null, admin boolean not null default false, telefone text);
+    create unique index socios_nick on public.socios (lower(nick));
+    create table public.treinos (id bigserial primary key, dono uuid not null references public.socios (id) on delete cascade, texto text not null);
     create table public.boas_vindas (conta uuid, em timestamptz default now()); alter table public.boas_vindas enable row level security;
-    create function public.sou_admin() returns boolean language sql stable security definer set search_path = public as $$ select coalesce((select admin from jogadores where id = auth.uid()), false) $$;
-    alter table public.jogadores enable row level security; alter table public.treinos enable row level security;
-    create policy ver_o_meu on public.jogadores for select to authenticated using (id = auth.uid() or public.sou_admin());
+    create function public.sou_admin() returns boolean language sql stable security definer set search_path = public as $$ select coalesce((select admin from socios where id = auth.uid()), false) $$;
+    alter table public.socios enable row level security; alter table public.treinos enable row level security;
+    create policy ver_o_meu on public.socios for select to authenticated using (id = auth.uid() or public.sou_admin());
     create policy ver_treinos on public.treinos for select to authenticated using (dono = auth.uid() or public.sou_admin());
     create policy gravar_treinos on public.treinos for insert to authenticated with check (dono = auth.uid());
     create function public.conta_nova() returns trigger language plpgsql security definer set search_path = public as $$ ${APAGA_O_ESPERADO} $$;
@@ -81,7 +81,7 @@ const O_QUE_JA_TINHA: Record<Jeito, string> = {
 };
 /** A tabela com o dado de cada pessoa, e todas as que recebem a trava. */
 export const DADO: Record<Jeito, string> = { clube: "public.treinos", liga: "public.partidas", painel: "dados.relatorios" };
-export const COM_TRAVA: Record<Jeito, string[]> = { clube: ["public.jogadores", "public.treinos"], liga: ["public.membros", "public.partidas"], painel: ["dados.assinantes", "dados.relatorios"] };
+export const COM_TRAVA: Record<Jeito, string[]> = { clube: ["public.socios", "public.treinos"], liga: ["public.membros", "public.partidas"], painel: ["dados.assinantes", "dados.relatorios"] };
 export const DOMINIO: Record<Jeito, string> = { clube: "contas.interno.test", liga: "correio.test", painel: "correio.test" };
 /** O domínio dos endereços internos do Hub. O clube usa o mesmo, como um sistema que já nasceu com nick. */
 export const DOMINIO_DO_HUB = "contas.interno.test";
@@ -112,6 +112,10 @@ export class Mundo {
       return (await tx.query<T>(sql, p)).rows;
     });
   }
+  /** Um comando no painel do banco (papel de quem instala). Devolve o primeiro valor. */
+  async painel<T>(sql: string, p: unknown[] = []): Promise<T> {
+    return this.como<Record<string, T>>("instalador", {}, sql, p).then((l) => Object.values(l[0] ?? {})[0] as T);
+  }
   /** Roda um arquivo do pacote como quem instala pelo painel. Se falhar, desfaz e devolve o erro. */
   async instalar(sql = doPadrao("2-instalar.sql")): Promise<string | null> {
     try {
@@ -127,7 +131,7 @@ export class Mundo {
     const email = o.email === undefined ? `${quem}@${DOMINIO[this.jeito]}` : o.email;
     const id = await this.um<string>("insert into auth.users (email, email_confirmed_at, encrypted_password, phone, raw_app_meta_data) values ($1, now(), $2, $3, '{\"provider\":\"email\"}') returning id", [email, o.senha ?? "", `+55${Math.floor(Math.random() * 1e10)}`]);
     for (const p of o.provedores ?? ["email"]) await this.db.query("insert into auth.identities (user_id, provider, provider_id, identity_data) values ($1,$2,$3,$4)", [id, p, p === "email" ? id : `${p}-${quem}`, JSON.stringify({ email })]);
-    if (this.jeito === "clube") await this.db.query("insert into jogadores (id, nick, telefone) values ($1, $2, '+5511999990000')", [id, quem]);
+    if (this.jeito === "clube") await this.db.query("insert into socios (id, nick, telefone) values ($1, $2, '+5511999990000')", [id, quem]);
     if (this.jeito === "liga") await this.db.query("insert into membros values ($1, $2)", [id, email]);
     await this.db.query(`insert into ${DADO[this.jeito]} (dono, texto) values ($1, $2)`, [id, `dado de ${quem}`]);
     return id;
@@ -211,7 +215,7 @@ export class Mundo {
 export async function mundo(jeito: Jeito): Promise<Mundo> {
   const db = await bancoSemMigracao();
   await db.exec(COMO_NO_SUPABASE);
-  await db.exec(O_QUE_JA_TINHA[jeito]);
+  await db.exec(`set role instalador; ${O_QUE_JA_TINHA[jeito]} reset role;`); // no Supabase, as tabelas são de "postgres"
   return new Mundo(jeito, db);
 }
 
