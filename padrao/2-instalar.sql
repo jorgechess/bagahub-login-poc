@@ -38,6 +38,12 @@ begin
           and has_column_privilege('auth.users', 'encrypted_password', 'update') and has_table_privilege('auth.identities', 'delete') and has_table_privilege('auth.sessions', 'delete')) then
     raise exception 'INSTALAÇÃO PARADA: este papel não pode gravar o bloqueio na conta do Auth. Sem ele, quem foi retirado voltaria a entrar ao desligar o gancho.';
   end if;
+  -- As duas tabelas ficam reservadas daqui até o fim, para a instalação não parar no meio. Quem tentar entrar espera.
+  begin
+    lock table auth.users, auth.identities in share row exclusive mode;
+  exception when lock_not_available then
+    raise exception 'INSTALAÇÃO PARADA: o banco está ocupado (alguém segurou as contas do Auth por mais de 5 segundos). Nada ficou. Tente de novo num horário mais vazio.';
+  end;
 end $$;
 
 create schema hub_login;
@@ -796,9 +802,14 @@ $$;
 create function hub_login.acesso_valido() returns boolean
 language plpgsql stable security definer set search_path = hub_login, pg_temp as $$
 declare
-  uid uuid := auth.uid();
+  uid uuid;
   sit text;
 begin
+  -- Um token que não é do Auth daqui pode trazer um id que não é uuid: nega, em vez de dar erro na consulta.
+  begin
+    uid := auth.uid();
+  exception when others then return false;
+  end;
   if uid is null then return false; end if;
   begin
     sit := situacao_da_conta(uid);
@@ -1084,6 +1095,7 @@ end $$;
 -- O time abre o Hub para uma conta. O login de sempre dela não muda em nada.
 --   'liberado' | 'ja_virou' | 'bloqueada' | 'sem_conta'
 --   'entrada_social'  a conta tem entrada social própria do sistema: não é atendida nesta versão
+--   'sem_configuracao'  falta rodar configurar: sem os dados do sistema, o endereço interno do Hub não fica reservado
 --   'do_time'         a conta é do time deste sistema, que entra pelo login de sempre
 create function hub_login.liberar_para_o_hub(p_user uuid) returns text
 language plpgsql security definer set search_path = hub_login, pg_temp as $$
@@ -1091,6 +1103,7 @@ declare
   sit text := situacao_da_conta(p_user);
 begin
   if not exists (select 1 from auth.users where id = p_user) then return 'sem_conta'; end if;
+  if not exists (select 1 from hub_config) then return 'sem_configuracao'; end if;
   if sit = 'bloqueada' then return 'bloqueada'; end if;
   if sit = 'virou' then return 'ja_virou'; end if;
   if identidade_social(p_user) then return 'entrada_social'; end if;
@@ -1109,7 +1122,8 @@ create function hub_login.registrar_conta_do_hub(p_user uuid) returns boolean
 language plpgsql security definer set search_path = hub_login, pg_temp as $$
 begin
   if not exists (select 1 from auth.users where id = p_user and coalesce(raw_app_meta_data, '{}'::jsonb) ? 'hub_criou' and last_sign_in_at is null)
-     or exists (select 1 from auth.sessions where user_id = p_user) or exists (select 1 from hub_estado where user_id = p_user) then
+     or exists (select 1 from auth.sessions where user_id = p_user) or exists (select 1 from hub_estado where user_id = p_user)
+     or not exists (select 1 from hub_config) then   -- sem os dados do sistema, ninguém entra no grupo
     return false;
   end if;
   insert into hub_convivencia (user_id, estado, conta_do_hub) values (p_user, 'virou', true) on conflict (user_id) do nothing;
@@ -2221,17 +2235,18 @@ declare
   total    bigint := 0;
   ruins    bigint := 0;
   sobraram bigint;
+  semjeito bigint;
 begin
   for r in
     with contas as (
-      select u.id, u.email, coalesce(u.encrypted_password, '') <> '' as tem_senha,
+      select u.id, u.email, coalesce(u.encrypted_password, '') <> '' as tem_senha, coalesce(u.phone, '') <> '' as telefone,
              exists (select 1 from auth.identities i where i.user_id = u.id and i.provider not in ('email', 'phone', 'custom:hub') and i.provider !~ '^sso:') as social,
              exists (select 1 from auth.identities i where i.user_id = u.id and i.provider ~ '^sso:') as empresa,
              exists (select 1 from auth.mfa_factors f where f.user_id = u.id and f.status::text = 'verified') as celular
         from auth.users u where situacao_da_conta(u.id) in ('nao_liberado', 'liberado'))
     select c.id, c.email, m.metodo, gen_random_uuid() as sessao, jsonb_build_array(jsonb_build_object('method', m.metodo, 'timestamp', floor(extract(epoch from now())))) as amr
       from contas c cross join lateral (
-        select unnest(case when c.tem_senha then array['password'] else '{}' end || case when coalesce(c.email, '') <> '' then array['magiclink', 'otp', 'recovery', 'invite', 'email_change'] else '{}' end
+        select unnest(case when c.tem_senha then array['password'] else '{}' end || case when coalesce(c.email, '') <> '' then array['magiclink', 'recovery', 'invite', 'email_change'] else '{}' end || case when coalesce(c.email, '') <> '' or c.telefone then array['otp'] else '{}' end
                       || case when c.social then array['oauth'] else '{}' end || case when c.empresa then array['sso/saml'] else '{}' end || case when c.celular then array['totp'] else '{}' end) as metodo) m
     union all
     (select c.id, c.email, 'token_refresh', s.id, coalesce((select jsonb_agg(jsonb_build_object('method', a.authentication_method, 'timestamp', floor(extract(epoch from a.updated_at)))) from auth.mfa_amr_claims a where a.session_id = s.id), '[]')
@@ -2261,11 +2276,21 @@ begin
     return query select r.j, r.n::bigint, r.p::bigint, r.m::bigint, r.x::bigint, case when r.m + r.x = 0 then 'igual a hoje' else 'NÃO LIGUE' end;
   end loop;
   select greatest(count(*) - p_maximo, 0) into sobraram from auth.sessions s where situacao_da_conta(s.user_id) in ('nao_liberado', 'liberado');
+  -- Conta que não tem por onde entrar, pelo que o banco mostra: nem senha, e-mail, telefone, entrada social ou sessão.
+  select count(*) into semjeito from auth.users u where situacao_da_conta(u.id) in ('nao_liberado', 'liberado')
+    and coalesce(u.encrypted_password, '') = '' and coalesce(u.email, '') = '' and coalesce(u.phone, '') = ''
+    and not exists (select 1 from auth.identities i where i.user_id = u.id and i.provider not in ('email', 'phone', 'custom:hub'))
+    and not exists (select 1 from auth.mfa_factors f where f.user_id = u.id and f.status::text = 'verified') and not exists (select 1 from auth.sessions s where s.user_id = u.id);
+  if semjeito > 0 then
+    return query select 'contas sem ensaio'::text, semjeito, null::bigint, null::bigint, null::bigint, 'não sei por onde entram'::text;
+  end if;
   return query select 'TOTAL'::text, total, total - ruins, null::bigint, null::bigint,
     case when ruins > 0 then 'NÃO LIGUE o gancho. Mande esta tabela para a equipe do Hub.'
          when total = 0 and exists (select 1 from auth.users) then 'NÃO LIGUE: há contas e nenhuma foi ensaiada.'
          when not has_schema_privilege('supabase_auth_admin', 'hub_login', 'usage') or not has_function_privilege('supabase_auth_admin', 'hub_login.gancho_token(jsonb)', 'execute') then 'NÃO LIGUE: o Auth não tem permissão de chamar o gancho.'
-         when sobraram > 0 then format('pode ligar, com %s sessão(ões) antigas sem ensaiar (aumente p_maximo)', sobraram)
+         when not exists (select 1 from hub_config) then 'AINDA NÃO: falta rodar hub_login.configurar'
+         when sobraram > 0 or semjeito > 0 then 'CONFIRA antes de ligar. Ficaram sem ensaio: '
+           || concat_ws(' e ', case when semjeito > 0 then semjeito || ' conta(s) sem jeito de entrar conhecido' end, case when sobraram > 0 then sobraram || ' sessão(ões) antigas (aumente p_maximo)' end)
          else 'pode ligar' end;
 end $$;
 
@@ -2300,7 +2325,8 @@ language sql stable set search_path = pg_catalog, pg_temp as $$
   select format('%I.%I', n.nspname, c.relname), case when not c.relrowsecurity then 'sem_rls' when exists (select 1 from pg_policy p where p.polrelid = c.oid and p.polname = 'hub_login_trava') then 'com_trava' else 'sem_trava' end
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     where c.relkind in ('r', 'p') and n.nspname !~ '^pg_' and n.nspname not in ('information_schema', 'auth', 'hub_login', 'realtime', 'vault', 'extensions', 'net', 'cron', 'supabase_functions', 'supabase_migrations', 'graphql', 'graphql_public')
-      and (has_schema_privilege('authenticated', n.oid, 'usage') or has_schema_privilege('anon', n.oid, 'usage')) and (has_table_privilege('authenticated', c.oid, 'select') or has_table_privilege('anon', c.oid, 'select'))
+      and (has_schema_privilege('authenticated', n.oid, 'usage') or has_schema_privilege('anon', n.oid, 'usage')) and (has_any_column_privilege('authenticated', c.oid, 'select,insert,update') or has_table_privilege('authenticated', c.oid, 'delete')
+        or has_any_column_privilege('anon', c.oid, 'select,insert,update') or has_table_privilege('anon', c.oid, 'delete'))
       and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')
     order by 2 desc, 1;
 $$;

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { SOBE_UM_BANCO, bancoSemMigracao, migracao, migracaoDaConvivencia, migracaoDoVigia } from "../sql/apoio.ts";
-import { DOMINIO_DO_HUB, conteudo, doPadrao, embaralhada, estrutura, mundo, type Mundo } from "./mundos.ts";
+import { DOMINIO_DO_HUB, conteudo, diagnosticar, doPadrao, embaralhada, estrutura, mundo, type Mundo } from "./mundos.ts";
 
 const K = embaralhada("K");
 const P = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -35,9 +35,9 @@ describe("o pacote é o SQL já testado", () => {
   });
 
   // ESTA É A LISTA do que mudou na lógica. O porquê de cada uma está em padrao/LEIA.md ("O que mudou em relação à prova").
-  const MUDARAM = ["existe_conta", "guardar_credencial", "limpar_sessoes_antigas", "sessao_nao_e_de_sempre", "tirar_entrada_social"];
+  const MUDARAM = ["acesso_valido", "existe_conta", "guardar_credencial", "liberar_para_o_hub", "limpar_sessoes_antigas", "registrar_conta_do_hub", "sessao_nao_e_de_sempre", "tirar_entrada_social"];
   const NOVAS = ["achar_conta", "conferir_instalacao", "configurar", "endereco_reservado", "ensaio_a_seco", "nome_da_conta", "por_trava", "tirar_trava", "travas"];
-  it("função por função: o corpo, os parâmetros e o poder são os mesmos, menos nas cinco da lista", async () => {
+  it("função por função: o corpo, os parâmetros e o poder são os mesmos, menos nas oito da lista", async () => {
     const [de, para] = [await funcoes(prova, "public"), await funcoes(m.db, "hub_login")];
     expect([...de.keys()].filter((n) => !para.has(n))).toEqual(["gancho_antes_de_criar"]);
     expect([...para.keys()].filter((n) => !de.has(n)).sort()).toEqual(NOVAS);
@@ -167,6 +167,122 @@ describe("a trava, tabela por tabela", SOBE_UM_BANCO, () => {
   });
 });
 
+/** Os blocos de comando de um .md, sem o ">" da citação. */
+const comandos = (arquivo: string) => [...doPadrao(arquivo).replace(/^>[ \t]?/gm, "").matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]!);
+
+it("permissão só de gravar, ou só em algumas colunas: a tabela aparece nas duas listas", SOBE_UM_BANCO, async () => {
+  const m = await mundo("liga");
+  await m.db.exec(`set role instalador;
+    create table public.so_coluna (dono uuid, texto text); revoke all on public.so_coluna from anon, authenticated; grant select (texto) on public.so_coluna to authenticated;
+    create table public.so_grava (dono uuid, texto text); revoke all on public.so_grava from anon, authenticated; grant insert on public.so_grava to anon;
+    create table public.so_apaga (dono uuid); revoke all on public.so_apaga from anon, authenticated; grant delete on public.so_apaga to authenticated;
+    create table public.so_servidor (dono uuid); revoke all on public.so_servidor from anon, authenticated; reset role`);
+  expect((await diagnosticar(m.db)).find((l) => l.item === "tabelas_sem_rls")!.medida).toBe("3: public.so_apaga, public.so_coluna, public.so_grava");
+  await m.instalar();
+  expect((await m.linhas<{ tabela: string; situacao: string }>("select * from hub_login.travas()")).filter((l) => l.situacao === "sem_rls").map((l) => l.tabela)).toEqual(["public.so_apaga", "public.so_coluna", "public.so_grava"]);
+});
+
+it("banco ocupado: a instalação diz que parou, e não deixa resto", SOBE_UM_BANCO, async () => {
+  const m = await mundo("liga");
+  const foto = await estrutura(m.db);
+  // Uma conexão só não espera por ninguém: aqui o banco faz de conta que a espera venceu.
+  const sql = doPadrao("2-instalar.sql");
+  const ocupado = sql.replace(/lock table auth\.users, auth\.identities in [a-z ]+ mode;/, "raise lock_not_available;");
+  expect(ocupado).not.toBe(sql);
+  expect(await m.instalar(ocupado)).toMatch(/INSTALAÇÃO PARADA: o banco está ocupado/);
+  expect(await estrutura(m.db)).toEqual(foto);
+});
+
+describe("os comandos do LEIA", SOBE_UM_BANCO, () => {
+  const bloco = (trecho: string) => comandos("LEIA.md").find((c) => c.includes(trecho))!;
+  async function comAlguem() {
+    const m = await mundo("liga");
+    const ana = await m.conta("ana", { senha: K });
+    await m.instalar();
+    await m.painel("select hub_login.configurar('l', $1, 'email')", [DOMINIO_DO_HUB]);
+    await m.servidor("gravar_estado_do_hub", ana, P, true, null, null, "aviso", true, 1);
+    return { m, ana };
+  }
+  it("toda função que ele cita existe no pacote", async () => {
+    const { m } = await comAlguem();
+    const nomes = new Set([...doPadrao("LEIA.md").matchAll(/hub_login\.([a-z_]+)\(/g)].map((x) => x[1]!));
+    expect(nomes.size).toBeGreaterThan(10);
+    const ha = await funcoes(m.db, "hub_login");
+    expect([...nomes].filter((n) => !ha.has(n))).toEqual([]);
+  });
+  it("os do time funcionam como estão escritos", async () => {
+    const { m, ana } = await comAlguem();
+    const rodar = (c: string) => m.db.exec(`set role instalador; ${c.replaceAll("<conta>", ana)}; reset role`);
+    await rodar(bloco("liberar_para_o_hub"));
+    expect(await m.um("select ativo from hub_login.hub_estado")).toBe(false); // retirou e devolveu: espera o Hub confirmar
+    const [liga, desliga] = bloco("hub_reserva").trim().split("\n");
+    await rodar(liga!);
+    expect(await m.um("select hub_login.reserva_ligada()")).toBe(true);
+    await rodar(desliga!);
+    expect(await m.um("select hub_login.reserva_ligada()")).toBe(false);
+    await rodar(bloco("'retirada')").split("\n")[0]!);
+    expect(await m.um("select hub_login.situacao_da_conta($1)", [ana])).toBe("nao_liberado");
+    await m.servidor("liberar_para_o_hub", ana);
+    await m.db.exec("update hub_login.hub_convivencia set estado = 'virou'");
+    await rodar(bloco("select user_id, hub_login"));
+    expect(await m.um("select hub_login.situacao_da_conta($1)", [ana])).toBe("bloqueada");
+  });
+  it("emergência e depois repor: a entrada pelo Hub só reabre passados os 6 minutos; o login de sempre não espera", async () => {
+    const { m, ana } = await comAlguem();
+    await m.servidor("liberar_para_o_hub", ana);
+    await m.db.exec(bloco("drop trigger"));
+    m.ganchoLigado = true;
+    const situacao = () => m.um("select hub_login.situacao_das_protecoes()");
+    expect(await situacao()).toBe("caida");
+    expect(await m.entrarPeloHub(P, "ana@correio.test")).toMatch(/Entrada pelo Hub parada/);
+    await m.db.exec("delete from auth.identities where provider = 'custom:hub'");
+    await m.db.exec(bloco("create trigger"));
+    expect(await situacao()).toBe("voltou_ha_pouco");
+    expect(await m.entrarPeloHub(P, "ana@correio.test")).toMatch(/Entrada pelo Hub parada/);
+    expect(typeof (await m.entrarComSenha("ana", K))).toBe("object");
+    await m.db.exec("update hub_login.hub_protecao set valendo_desde = now() - interval '7 minutes'; delete from hub_login.hub_quarentena");
+    expect(await situacao()).toBe("de_pe");
+    expect(typeof (await m.entrarPeloHub(P, "ana@correio.test"))).toBe("object");
+  });
+  it("emergência e depois desistir: desinstala, e a estrutura fica como antes", async () => {
+    const m = await mundo("liga");
+    const foto = await estrutura(m.db);
+    await m.instalar();
+    await m.db.exec(bloco("drop trigger"));
+    await m.db.exec(`set hub.gancho_desligado = 'sim'; ${doPadrao("3-desinstalar.sql")}`);
+    await m.db.exec(doPadrao("4-apagar-o-que-sobrou.sql"));
+    expect(await estrutura(m.db)).toEqual(foto);
+  });
+});
+
+it("a migração da prova por cima do pacote, numa transação: para, e não deixa resto", SOBE_UM_BANCO, async () => {
+  const m = await mundo("liga");
+  await m.instalar();
+  const foto = await estrutura(m.db);
+  await expect(m.db.exec(`begin; ${migracao("sistema-a")} commit;`)).rejects.toThrow(/INSTALAÇÃO PARADA/);
+  await m.db.exec("rollback");
+  expect(await estrutura(m.db)).toEqual(foto);
+});
+
+// Os dois casos de testes/sql/convivencia.test.ts que comparam com uma versão que o pacote não tem.
+describe("bloquear antes da primeira ligação e depois liberar", SOBE_UM_BANCO, () => {
+  it.each([["o aviso chega durante o bloqueio", false], ["a ligação já estava pendente quando o time bloqueou", true]])("%s: a ligação volta a ser possível sem esperar outro aviso", async (_nome, antes) => {
+    const m = await mundo("liga");
+    const ana = await m.conta("ana", { senha: K });
+    await m.instalar();
+    const aviso = () => m.servidor<string>("gravar_estado_do_hub", ana, P, true, null, null, "aviso", true, 10);
+    const pendente = () => m.um<number>("select count(*)::int from hub_login.hub_ligacao_pendente where user_id = $1 and hub_sub = $2", [ana, P]);
+    if (antes) await m.db.query("insert into hub_login.hub_ligacao_pendente (user_id, hub_sub) values ($1, $2)", [ana, P]);
+    await m.servidor("retirar_local", ana);
+    if (!antes) expect(await aviso()).toBe("retirada_local"); // chega, e conta como entregue
+    expect(await pendente()).toBe(0);
+    const l = await m.servidor<{ liberado: boolean; hub_sub: string | null }>("liberar_retirada_local", ana);
+    expect(l).toEqual({ liberado: true, hub_sub: P }); // é o que diz ao servidor por quem perguntar ao Hub
+    expect(await aviso()).toBe("gravado");
+    expect(await pendente()).toBe(1);
+  });
+});
+
 describe("o ensaio a seco", SOBE_UM_BANCO, () => {
   const ensaiar = async (m: Mundo, extra = "") => {
     const r = await m.db.exec(`begin read only; select * from hub_login.ensaio_a_seco(${extra}); rollback;`);
@@ -181,6 +297,7 @@ describe("o ensaio a seco", SOBE_UM_BANCO, () => {
     await m.emitir(gui, "oauth");
     await m.emitir(semSenha, "magiclink");
     expect(await m.instalar()).toBeNull();
+    await m.painel("select hub_login.configurar('l', $1, 'email')", [DOMINIO_DO_HUB]);
     return { m, ana, gui, semSenha };
   }
   it("com o grupo vazio: zero negadas, zero mudadas, sem gravar nada e sem dado de ninguém", async () => {
@@ -218,14 +335,32 @@ describe("o ensaio a seco", SOBE_UM_BANCO, () => {
     expect((await ensaiar(m)).find((l) => l.jeito === "password")).toMatchObject({ negadas: 2, veredito: "NÃO LIGUE" });
     await m.db.exec(original);
     expect((await ensaiar(m)).at(-1)!.veredito).toBe("pode ligar");
-    expect((await ensaiar(m, "2")).at(-1)!.veredito).toMatch(/^pode ligar, com 1 sessão/);
+    expect((await ensaiar(m, "2")).at(-1)!.veredito).toMatch(/^CONFIRA antes de ligar. Ficaram sem ensaio: 1 sessão/);
     await m.db.exec("revoke execute on function hub_login.gancho_token(jsonb) from supabase_auth_admin");
     expect((await ensaiar(m)).at(-1)!.veredito).toMatch(/^NÃO LIGUE: o Auth não tem permissão/);
     expect((await m.linhas<{ item: string; situacao: string }>("select * from hub_login.conferir_instalacao()")).find((l) => l.item === "gancho do token")!.situacao).toMatch(/NÃO PODE CHAMAR/);
   });
 });
 
-describe("as cinco regras que mudaram", SOBE_UM_BANCO, () => {
+describe("o ensaio diz o que não ensaiou, e não libera sem os dados do sistema", SOBE_UM_BANCO, () => {
+  const ensaiar = (m: Mundo) => m.linhas<{ jeito: string; ensaiadas: number; veredito: string }>("select jeito, ensaiadas::int, veredito from hub_login.ensaio_a_seco()");
+  it("sem configurar: AINDA NÃO; conta só de telefone é ensaiada; a que não tem por onde entrar aparece, e o veredito a conta", async () => {
+    const m = await mundo("liga");
+    const soTelefone = await m.conta("tel", { email: null, provedores: ["phone"] });
+    await m.instalar();
+    expect((await ensaiar(m)).at(-1)!.veredito).toMatch(/^AINDA NÃO: falta rodar hub_login\.configurar/);
+    await m.painel("select hub_login.configurar('l', $1, 'email')", [DOMINIO_DO_HUB]);
+    expect(await ensaiar(m)).toEqual([{ jeito: "otp", ensaiadas: 1, veredito: "igual a hoje" }, { jeito: "TOTAL", ensaiadas: 1, veredito: "pode ligar" }]);
+    const nada = await m.conta("nada", { email: null, provedores: [] });
+    await m.db.query("update auth.users set phone = null where id = $1", [nada]);
+    const r = await ensaiar(m);
+    expect(r.at(-2)).toEqual({ jeito: "contas sem ensaio", ensaiadas: 1, veredito: "não sei por onde entram" });
+    expect(r.at(-1)!.veredito).toBe("CONFIRA antes de ligar. Ficaram sem ensaio: 1 conta(s) sem jeito de entrar conhecido");
+    expect(soTelefone).toBeTruthy();
+  });
+});
+
+describe("as regras que mudaram", SOBE_UM_BANCO, () => {
   const trocaEmail = (m: Mundo, conta: string, email: string) => m.db.query("update auth.users set email = $2 where id = $1", [conta, email]).then(() => "trocou", (e: Error) => e.message);
   it("endereço do domínio do Hub: livre com o grupo vazio; depois, reservado, menos em sistema que já usa esse domínio e para quem não foi aberto", async () => {
     const liga = await mundo("liga");
@@ -251,6 +386,31 @@ describe("as cinco regras que mudaram", SOBE_UM_BANCO, () => {
     expect(await trocaEmail(clube, e, `mais_um@${DOMINIO_DO_HUB}`)).toBe("trocou");
     await clube.db.query("update auth.users set raw_app_meta_data = '{\"hub_virou\": true}' where id = $1", [d]);
     expect(await trocaEmail(clube, d, `mais_dois@${DOMINIO_DO_HUB}`)).toBe("Troca de e-mail não permitida.");
+  });
+  it("sem configurar, ninguém entra no grupo: nem a conta que existe, nem a criada a pedido do Hub", async () => {
+    const m = await mundo("liga");
+    const a = await m.conta("a", { senha: K });
+    const nova = await m.conta("nova", { senha: K });
+    await m.db.query("update auth.users set raw_app_meta_data = '{\"hub_criou\": true}' where id = $1", [nova]);
+    await m.instalar();
+    expect(await m.servidor("liberar_para_o_hub", a)).toBe("sem_configuracao");
+    expect(await m.servidor("registrar_conta_do_hub", nova)).toBe(false);
+    expect(await m.um("select count(*)::int from hub_login.hub_convivencia")).toBe(0);
+    await m.painel("select hub_login.configurar('l', $1, 'email')", [DOMINIO_DO_HUB]);
+    expect(await m.servidor("liberar_para_o_hub", a)).toBe("liberado");
+    expect(await m.servidor("registrar_conta_do_hub", nova)).toBe(true);
+    expect(await trocaEmail(m, a, `x@${DOMINIO_DO_HUB}`)).toBe("Troca de e-mail não permitida.");
+  });
+  it("token com id que não é uuid, ou sem id: a trava nega, sem dar erro", async () => {
+    const m = await mundo("liga");
+    const a = await m.conta("a", { senha: K });
+    await m.db.exec("set role instalador; create table public.mural (texto text); insert into public.mural values ('aviso'); alter table public.mural enable row level security; create policy todos on public.mural for select to authenticated using (true); reset role");
+    await m.instalar();
+    const le = (claims: Record<string, unknown>) => m.como("authenticated", claims, "select texto from mural").then((l) => l.length);
+    for (const c of [{ sub: "pessoa|123" }, {}]) expect(await le(c)).toBe(1); // antes da trava, liam
+    await m.painel("select hub_login.por_trava('public.mural')");
+    for (const c of [{ sub: "pessoa|123" }, {}]) expect(await le(c)).toBe(0);
+    expect(await le({ sub: a, amr: [{ method: "password", timestamp: 1 }] })).toBe(1);
   });
   it("sessão nascida por 'oauth' sem entrada social na conta: vale se o Hub nunca tocou nela; tocou, não vale mais, nem um dia depois", async () => {
     const m = await mundo("liga");
@@ -326,6 +486,28 @@ describe("desinstalar", SOBE_UM_BANCO, () => {
     expect(await estrutura(m.db)).toEqual(foto[0]);
     await m.db.exec("delete from auth.sessions; update auth.users set last_sign_in_at = null");
     expect(await conteudo(m.db)).toEqual(foto[1]);
+  });
+  it("para nos passos 2, 3 e 4, cada um a seu tempo, e nada sai antes", async () => {
+    const m = await mundo("liga");
+    const ana = await m.conta("ana", { senha: K });
+    await m.instalar();
+    await m.painel("select hub_login.configurar('l', $1, 'email')", [DOMINIO_DO_HUB]);
+    await m.servidor("gravar_estado_do_hub", ana, P, true, null, null, "aviso", true, 1);
+    await m.servidor("liberar_para_o_hub", ana);
+    await m.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'custom:hub', $2)", [ana, P]);
+    await m.db.exec("insert into auth.custom_oauth_providers (identifier) values ('custom:hub')");
+    const foto = await estrutura(m.db);
+    expect(await rodar(m, "3-desinstalar.sql", SIM)).toMatch(/PARADA.*passo 2.*passo 3: 1 pessoa.*passo 3: 1 ligação/);
+    await m.db.exec("delete from auth.custom_oauth_providers");
+    const semProvedor = await rodar(m, "3-desinstalar.sql", SIM);
+    expect(semProvedor).toMatch(/PARADA.*passo 3/);
+    expect(semProvedor).not.toMatch(/passo 2/);
+    expect(await m.servidor("tirar_do_grupo", ana, "ativa")).toBe("login_de_sempre");
+    expect(await rodar(m, "3-desinstalar.sql", SIM)).toMatch(/PARADA: \["passo 4/);
+    await m.db.exec("update hub_login.hub_convivencia set mudou_em = now() - interval '61 minutes'");
+    expect(await rodar(m, "3-desinstalar.sql", `${SIM}; set hub.validade = '2 hours'`)).toMatch(/passo 4/); // validade maior no Auth
+    expect(await estrutura(m.db)).toEqual(foto);
+    expect(await rodar(m, "3-desinstalar.sql", SIM)).toBeNull();
   });
   it("com gente bloqueada: a lista fica, ninguém logado a lê, e apagar o resto pede que ela seja guardada", async () => {
     const m = await mundo("liga");

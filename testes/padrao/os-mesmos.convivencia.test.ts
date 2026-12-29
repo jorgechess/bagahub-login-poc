@@ -1,7 +1,7 @@
 // Os testes de testes/sql/convivencia.test.ts, sem mudar uma linha neles, com o pacote de padrao/ no lugar das migrações da prova.
 import { comOPacote } from "./pacote-nos-mesmos-testes.ts";
 
-const COMPARA = "o teste compara com a versão da prova sem a convivência, que o pacote não tem; a parte nova dele é repetida em pacote.test.ts";
+const COMPARA = "o teste compara com a versão da prova sem a convivência, que o pacote não tem; o caso é repetido, sem a comparação, em pacote.test.ts";
 comOPacote({
   naoSeAplica: {
     "para em cada passo que falta; no fim, quem foi retirado continua fora e os outros usam o login de sempre": "usa desinstalar/sistema.sql; o do pacote está em pacote.test.ts",

@@ -17,18 +17,25 @@ O mesmo caminho para qualquer sistema com login do Supabase, seja qual for o jei
 >    drop trigger hub_identidade_mudou on auth.identities;
 >    ```
 >
+>    Para pôr de volta depois, veja "Repor os gatilhos", mais abaixo.
+>
+> **O Hub caiu e a reserva não ligou sozinha?** O comando está em "Comandos do time".
+>
 > Não apague tabela, não desinstale e não restaure cópia nessa hora. Chame a equipe do Hub.
 
 ## O que há nesta pasta
 
 | Arquivo | O que faz | Muda algo? |
 |---|---|---|
+| `COMECE-AQUI.md` | Uma página para o responsável do sistema | Não |
 | `1-diagnostico.sql` | Diz se o sistema está pronto, o que falta e o que não serve | Não. O banco recusa qualquer gravação |
 | `2-instalar.sql` | Põe as proteções, paradas | Cria o esquema `hub_login` e três gatilhos no Auth. Para quem usa, nada |
 | `3-desinstalar.sql` | Tira tudo, na ordem certa | Só para desistir de vez |
 | `4-apagar-o-que-sobrou.sql` | Tira a lista de bloqueados e o gancho neutro | Não tem volta |
 
-Todos se colam **inteiros** no SQL Editor do painel. Não rode pedaços.
+Os `.sql` se colam **inteiros** no SQL Editor do painel. Não rode pedaços.
+
+**As migrações da prova (`sistema-a/`, `sistema-b/`) nunca entram num sistema de verdade.** Nem `desinstalar/sistema.sql`. Tudo o que é preciso está aqui: `agendar/` e `roteiros/` falam da prova, com tabelas em `public` e rotas que só existem nela.
 
 **Em cada passo, a regra é uma:** só siga se "deu certo" for verdade por inteiro. Senão, volte atrás e chame a equipe do Hub.
 
@@ -56,7 +63,8 @@ Num horário vazio, com alguém no painel até o fim.
 **Faça, nesta ordem:**
 
 1. **Cópia de segurança.** Confira no painel a hora da última e tire uma manual, com as contas do Auth dentro. Sem uma cópia que alguém já restaurou uma vez, não comece.
-2. **Instale.** Cole `2-instalar.sql`. Parou com "INSTALAÇÃO PARADA"? Nada ficou: leia o motivo.
+2. **Instale.** Cole `2-instalar.sql`. **Qualquer erro quer dizer que nada ficou,** diga ele "INSTALAÇÃO PARADA" ou não (`lock timeout`, por exemplo, é banco ocupado): leia o motivo e tente de novo.
+   Enquanto ele roda, quem tenta entrar espera, e uma entrada nesse instante pode falhar: basta repetir. Costuma ser questão de segundos. O limite de 5 segundos vale para cada espera, não para o arquivo inteiro.
 3. **Diga os dados do sistema.** O código e o domínio vêm da equipe do Hub.
 
    ```sql
@@ -68,13 +76,21 @@ Num horário vazio, com alguém no painel até o fim.
    select hub_login.configurar('<código>', '<domínio interno do Hub>', 'coluna', 'public.<tabela>', '<id>', '<nome>');
    ```
 
+   Ele devolve só contagens:
+
+   | Campo | Como ler |
+   |---|---|
+   | `nomes_repetidos` | Acima de zero: a equipe do Hub não consegue achar essas contas pelo nome. Ligue-as pelo número da conta |
+   | `sem_nome` | Contas que não estão na tabela, ou sem o nome preenchido. Quase todas? A tabela ou a coluna está errada: rode de novo com a certa |
+   | `contas_no_dominio_do_hub` | Verdadeiro é o normal onde o nick vira e-mail interno. **Num sistema de e-mail comum, é alerta:** alguma conta usa um endereço reservado ao Hub. Pare e mostre à equipe do Hub |
+
 4. **Ensaie a seco.** Chama o gancho de verdade para cada conta, cada jeito de entrar e cada sessão aberta de hoje, sem gravar nada:
 
    ```sql
    begin read only; select * from hub_login.ensaio_a_seco(); rollback;
    ```
 
-   **Só siga se a última linha disser `pode ligar`,** com zero em `negadas` e `mudariam`.
+   **Só siga se a última linha disser `pode ligar`,** com zero em `negadas` e `mudariam`. `CONFIRA` quer dizer que alguma conta ou sessão ficou sem ensaio: descubra quais são antes.
 5. **Ligue o gancho.** Authentication > Hooks > gancho do token (Customize Access Token) > Postgres > esquema `hub_login`, função `gancho_token`. **É aqui que algo pode dar errado para todos:** a partir daqui ele roda em toda entrada e toda renovação.
 6. **Confira na hora,** com uma conta de cada jeito de entrar: entra, sai, entra de novo, lê os dados, troca a senha. E uma sessão que já estava aberta continua.
 7. **Ponha a trava, uma tabela por vez,** conferindo a leitura depois de cada uma:
@@ -86,8 +102,10 @@ Num horário vazio, com alguém no painel até o fim.
 
    `sem_rls`: ela não ganhou nada. Escreva as regras dela e ligue a RLS antes; sem regras, ligar a RLS corta todo mundo.
 
+   **Se o sistema assina tokens por conta própria, ou aceita login de outro serviço, não ponha a trava nas tabelas que eles leem antes de falar com a equipe do Hub.** Token sem o id da conta do Supabase para de ler. Se o id não for um uuid, também: a trava nega, e uma regra de vocês que use `auth.uid()` dá erro, como hoje. O ensaio não testa isso.
+
 **Deu certo quando:**
-- `select * from hub_login.conferir_instalacao();` mostra as proteções `de_pe` e zero pessoas no grupo;
+- `select * from hub_login.conferir_instalacao();` mostra as proteções `de_pe`, os dados do sistema `configurado` e zero pessoas no grupo;
 - todos entram, leem e trocam a senha como antes, por pelo menos 1 dia;
 - cada tabela que ficou sem trava tem um motivo escrito.
 
@@ -104,10 +122,15 @@ Uma conta inventada, sem dado de ninguém. É aqui que entram as peças do site 
 1. **API.** Project Settings > Data API > esquemas expostos: acrescente `hub_login`. Não tire os que já estão lá.
 2. **Auth.** Ligue "manual linking". Ponha o endereço de volta do login nos permitidos.
 3. **Site.** Publique as rotas do servidor e as telas, com o botão **escondido**.
-4. **Time.** Ponha na lista do sistema quem vai agir nele com o Hub fora do ar: `select hub_login.autorizar_time_pelo_painel('<id da conta>');`. Essas contas ficam no login de sempre.
-5. **Vigia.** Siga `agendar/LEIA.md`, parte 1, com mais um segredo na função: `HUB_ESQUEMA` = `hub_login`. Onde lá se lê `public.`, aqui é `hub_login.`. No vigia de fora, o item ganha `"esquema":"hub_login"`.
+4. **Time.** Ponha na lista do sistema quem vai agir nele com o Hub fora do ar: são três passos.
+   1. `select hub_login.autorizar_time_pelo_painel('<id da conta>');` põe a pessoa na lista. Ainda não vale nada.
+   2. Ela entra no sistema como sempre e liga o código do celular, na tela da segunda etapa.
+   3. Repita o comando: ele mostra o `fator_id` e a hora em que o celular foi ligado. Confirme a hora com ela e rode `select hub_login.autorizar_time_pelo_painel('<id da conta>', '<fator_id>');`.
+
+   Essas contas ficam no login de sempre.
+5. **Vigia.** Ligue-o como está em "O vigia", mais abaixo.
 6. **Só agora** cadastre o Hub como provedor `custom:hub`, com o que a equipe do Hub mandar.
-7. No Hub, a equipe confirma qual é a conta de teste e dá o acesso. No sistema, abra a conta: `liberar_para_o_hub`.
+7. No Hub, a equipe confirma qual é a conta de teste e dá o acesso. No sistema, abra a conta ("Comandos do time").
 8. Entre com ela, ligue ao Hub, crie a senha nova e use.
 
 **Deu certo quando:**
@@ -125,12 +148,13 @@ Uma conta inventada, sem dado de ninguém. É aqui que entram as peças do site 
 
 **Primeiro as contas da equipe.** Enquanto o Hub não sabe de quem é a conta de um colega, ela pode ser dada a outra pessoa por engano. Depois, 3 a 5 pessoas que você consegue chamar na hora.
 
-**Faça, uma pessoa por vez** (o roteiro 1 de `roteiros/equipe.md` traz cada comando):
+**Faça, uma pessoa por vez:**
 
 1. Confira com ela, por um canal já conhecido, que o e-mail da conta é dela. Em sistema de link, isso pesa mais: o link vai para lá.
-2. Avise que vai abrir agora. Confirme a conta no Hub e dê o acesso. Abra a conta no sistema.
+2. Avise que vai abrir agora. A equipe do Hub confirma lá qual é a conta e dá o acesso. Abra a conta no sistema.
 3. Com você no telefone, ela liga a conta e cria a senha nova. Ela não diz a senha a ninguém.
-4. **Pergunte se foi ela.** Só então vá para a próxima.
+4. **Pergunte se foi ela.** Só então vá para a próxima. **Não foi?** Retire a conta na hora ("Comandos do time") e chame a equipe do Hub.
+5. Não entrou em uns 15 minutos? Tire do grupo e marque outra hora. O login de sempre dela não mudou.
 
 **Deu certo quando:** todas entram na própria conta, sem conta em dobro; uma retirada combinada corta em até 5 minutos; e passam 7 dias sem ninguém trocado de conta e sem o vigia parar.
 
@@ -150,6 +174,91 @@ Uma conta inventada, sem dado de ninguém. É aqui que entram as peças do site 
 
 ---
 
+## Comandos do time, no painel do banco
+
+As telas do time, quando existirem, fazem o mesmo e anotam quem fez. Pelo painel, anote à mão.
+
+```sql
+select hub_login.situacao_da_conta('<conta>');                 -- em que pé está
+select * from hub_login.pessoas_no_grupo();                    -- quem está aberto, e quem já virou
+select hub_login.liberar_para_o_hub('<conta>');                -- abrir. 'sem_configuracao': falta o item 3 do passo 2
+select hub_login.retirar_local('<conta>');                     -- retirar neste sistema, já
+select hub_login.liberar_retirada_local('<conta>');            -- devolver
+```
+
+**Tirar do grupo.** Pergunte antes à equipe do Hub se a pessoa está ativa lá:
+
+```sql
+select hub_login.tirar_do_grupo('<conta>', 'ativa');           -- está: volta ao login de sempre
+select hub_login.tirar_do_grupo('<conta>', 'retirada');        -- não está: continua bloqueada
+```
+
+**Tirar todos, na hora de um problema.** Ninguém perguntou ao Hub por elas, então quem já tinha virado fica bloqueado até ser devolvido:
+
+```sql
+select user_id, hub_login.tirar_do_grupo(user_id) from hub_login.pessoas_no_grupo();
+```
+
+**O Hub caiu, e a reserva não ligou.** Ligue à mão. Vale por 12 horas, só para quem estava ativo. Quando ele voltar, desligue:
+
+```sql
+update hub_login.hub_reserva set ligado = true, motivo = 'manual', desde = now(), expira_em = now() + interval '12 hours';
+update hub_login.hub_reserva set ligado = false, motivo = 'manual', desde = null, expira_em = null;
+```
+
+**Restaurou uma cópia do banco?** Ela traz de volta o acesso de quem foi retirado depois dela. Mantenha o login desligado no Auth e chame a equipe do Hub antes de reabrir.
+
+## Repor os gatilhos
+
+Depois da emergência, com a causa resolvida e o gancho ainda desligado:
+
+```sql
+create trigger hub_vigiar_identidades before insert or update or delete on auth.identities for each row execute function hub_login.vigiar_identidades();
+create trigger hub_identidade_mudou after update or delete on auth.identities for each row execute function hub_login.identidade_mudou();
+create trigger hub_guardar_credencial before update on auth.users for each row execute function hub_login.guardar_credencial();
+select hub_login.limpar_identidades_estranhas();
+```
+
+A última linha registra a volta (o vigia também faz isso, a cada volta dele). **A entrada pelo Hub só reabre uns 6 minutos depois do registro.** O login de sempre não espera. Quando `conferir_instalacao()` disser `de_pe`: ensaie a seco, ligue o gancho e, por último, cadastre o Hub de novo.
+
+## O vigia
+
+É uma função do Supabase que o banco acorda a cada 30 segundos. Traz do Hub o que se perdeu no caminho e liga a reserva quando ele cai. Ligue nesta ordem:
+
+1. **Exponha `hub_login` na API** (passo 3, item 1). Sem isso ele não trabalha.
+2. **Os segredos da função,** no painel, nunca num arquivo:
+
+   | Segredo | O que é |
+   |---|---|
+   | `HUB_ESQUEMA` | `hub_login`. **Sem ele, o vigia procura as peças em `public` e não acha** |
+   | `HUB_API`, `HUB_ANON`, `HUB_SISTEMA`, `HUB_CHAVE` | endereço e chave pública do Hub, o código deste sistema e a chave dele. Vêm da equipe do Hub |
+   | `VIGIA_SEGREDO` | um valor sorteado, de 16 caracteres ou mais |
+   | `AVISO_TIPO`, `AVISO_URL` | para onde vão os avisos: `discord` e o webhook, ou `json` e um endereço |
+
+3. **Publique a função,** da pasta raiz deste repositório. `sistema-a` é só de onde sai o código, igual para qualquer sistema:
+
+   ```
+   supabase functions deploy vigia --workdir sistema-a --project-ref <referência do seu projeto> --use-api --no-verify-jwt
+   ```
+
+   **Só `functions deploy`.** Nunca `supabase db push` nem `migration up` nessa pasta: eles levariam as migrações da prova.
+4. **Guarde os dois valores no cofre do banco** e rode `agendar/vigia.sql`, que serve como está:
+
+   ```sql
+   select vault.create_secret('<endereço da função vigia>', 'vigia_url');
+   select vault.create_secret('<o mesmo valor de VIGIA_SEGREDO>', 'vigia_segredo');
+   ```
+
+5. **Confira** uns 2 minutos depois. O sinal é recente e as voltas sobem:
+
+   ```sql
+   select ultimo_sinal, voltas from hub_login.hub_vigia;
+   ```
+
+6. **O vigia de fora** é da equipe do Hub. Ela precisa da chave que `select hub_login.vigia_nova_chave();` mostra uma vez, e põe `"esquema":"hub_login"` no item deste sistema.
+
+**Desligar por um tempo:** `select cron.unschedule('hub-vigia');`. A reserva deixa de ligar sozinha, então avise a equipe do Hub antes. **De vez:** é o `3-desinstalar.sql` que tira a tarefa. Depois, à mão: `supabase functions delete vigia --project-ref <referência>`, os segredos da função no painel, e `delete from vault.secrets where name in ('vigia_url', 'vigia_segredo');`.
+
 ## O que é igual para todos
 
 - Os quatro arquivos desta pasta, sem mudar uma linha. O que varia vai em `configurar` e em `por_trava`.
@@ -166,6 +275,7 @@ Uma conta inventada, sem dado de ninguém. É aqui que entram as peças do site 
 | **"Ligar ao Hub"** | Só para quem foi aberto e ainda não ligou. Diz que é uma vez só |
 | **As rotas que o Hub chama** | `/api/hub/aviso`, `/senha`, `/senha/antes`, `/existe`, `/situacoes`, `/conta`, `/nick`. O modelo é `src/web/sistema.ts`; o pacote já traz as funções do banco. Para achar contas, `achar_conta`, `nome_da_conta` e `existe_conta`, no lugar da tabela de nicks da prova |
 | **A conferência a cada entrada e a cada minuto** | No servidor. Tela que fica aberta lendo direto do banco chama uma rota que confira, a cada 2 ou 3 minutos |
+| **A tela da segunda etapa** | Onde quem é do time liga o código do celular e o confirma. Sem ela ninguém entra na lista do time (passo 3, item 4) |
 | **As telas do time** | Abrir, tirar, retirar, devolver, reserva. Cada ato anotado |
 | **Onde o servidor lê com a chave de serviço** | A trava não alcança. Confira a pessoa antes de ler |
 | **Funções e visões que passam por fora da trava** | As que o diagnóstico listou: a primeira linha confere `hub_login.acesso_valido()` |
@@ -183,9 +293,13 @@ O pacote é o SQL já testado (as três primeiras migrações de `sistema-a/`), 
 | `limpar_sessoes_antigas` | O rastro da suspensão fica guardado, em conta que nunca esteve no grupo | É o que diz que o Hub já tocou nela |
 | `tirar_entrada_social` | Deixa o mesmo rastro | Para a entrada já emitida parar na hora, como antes |
 | `guardar_credencial` | O domínio interno do Hub só fica reservado depois que alguém foi aberto. Se o sistema usa esse domínio, só para quem está no grupo | Na prova, instalar parado impediria trocar o nick de alguém |
+| `liberar_para_o_hub` e `registrar_conta_do_hub` | Recusam enquanto o sistema não foi configurado | Sem os dados do sistema, o domínio do Hub não fica reservado |
+| `acesso_valido` | Id de conta que não é uuid: nega, em vez de dar erro | Tokens de outro serviço |
 | `existe_conta` | Procura o nome onde `configurar` disse | Na prova, a tabela era fixa |
 
 Saiu: as tabelas de exemplo, as ordens que tiravam permissão de tudo em `public`, o gancho que recusava toda conta nova, e as sessões das páginas (são do site da prova). A instalação confere permissões por leitura, em vez de testar numa conta de verdade. E para se já houver alguém ligado a `custom:hub`; na prova, essas contas viravam.
+
+**Se uma peça nossa quebrar,** quem entrou pelo Google e depois o desligou é desconectado uma vez, e entra com senha ou link. Quem só tinha o Google precisa do time. Os outros que não foram abertos não sentem.
 
 A chave do servidor perdeu poder: lê o estado e liga a reserva. O resto, só pelas funções.
 
@@ -205,11 +319,13 @@ Aqui o Auth é imitado. Cada linha abaixo passou em memória, e ainda pode falha
 | Com o cadastro aberto, o botão do Hub não deixa conta criada pela metade | **Não** |
 | Dois pedidos ao mesmo tempo; o tempo do gancho com muitas contas (o Auth desiste em 2 segundos) | **Não** |
 | O tempo real continua chegando depois da trava | **Não** |
+| Instalar com gente entrando ao mesmo tempo: quem espera, quem falha, e a desistência com o banco ocupado | **Não** |
+| Pôr e tirar a trava em `storage.objects`, que tem outro dono | **Não** |
 
 **O menor ensaio que fecha isso,** com sistemas inventados:
 
-1. **De graça, no GitHub:** os mesmos passos contra o Supabase local do roteiro da prova, com um sistema de cada jeito de entrar. Fecha o gancho fora de `public`, a trava, o link e a corrida.
-2. **Pago, no ar:** dois projetos temporários, um Hub e um sistema que tem, no mesmo banco, contas dos três jeitos. Colar os arquivos no painel, os passos 2 a 4, medir o gancho com 5.000 contas (em memória, menos de 1 milésimo de segundo por entrada), desinstalar e comparar a estrutura. O link se tira pela API de administrador, sem depender de e-mail.
+1. **De graça, no GitHub:** os mesmos passos contra o Supabase local do roteiro da prova, com um sistema de cada jeito de entrar. Fecha o gancho fora de `public`, a trava, o link, a corrida e a instalação com gente entrando.
+2. **Pago, no ar:** dois projetos temporários, um Hub e um sistema que tem, no mesmo banco, contas dos três jeitos. Colar os arquivos no painel, os passos 2 a 4, a trava em `storage.objects`, medir o gancho com 5.000 contas (em memória, menos de 1 milésimo de segundo por entrada), desinstalar e comparar a estrutura. O link se tira pela API de administrador, sem depender de e-mail.
    Tempo: cerca de 3 horas. Custo: 2 projetos × 3 horas × US$ 0,01344 = **US$ 0,08**. Teto sugerido: US$ 0,50, para poder repetir. No fim, apagar os dois.
 
 **O que nem esse ensaio prova:** o código de cada site, e as regras e funções que cada sistema já tem. Isso é o passo 3, em cada um.

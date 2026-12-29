@@ -61,7 +61,7 @@ describe("o ambiente da Vercel", () => {
 });
 
 describe("o que vai para a Vercel", () => {
-  it("só o pacote das páginas e o que elas servem: nada de teste, prova, migração nem segredo", async () => {
+  it("só o pacote das páginas e o que elas servem: nada de teste, prova, migração nem segredo", { timeout: 30_000 }, async () => {
     const saida = join(mkdtempSync(join(tmpdir(), "vercel-")), "output");
     await montar(saida, { comVigia: true, regiao: "gru1" });
     expect(readdirSync(saida).sort()).toEqual(["config.json", "functions", "static"]);

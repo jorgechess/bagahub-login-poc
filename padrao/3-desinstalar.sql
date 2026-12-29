@@ -48,10 +48,10 @@ begin
   end if;
 end $$;
 
--- Os gatilhos nas tabelas do Auth.
-drop trigger hub_vigiar_identidades on auth.identities;
-drop trigger hub_identidade_mudou on auth.identities;
-drop trigger hub_guardar_credencial on auth.users;
+-- Os gatilhos nas tabelas do Auth. "if exists": numa emergência alguém pode já os ter tirado à mão.
+drop trigger if exists hub_vigiar_identidades on auth.identities;
+drop trigger if exists hub_identidade_mudou on auth.identities;
+drop trigger if exists hub_guardar_credencial on auth.users;
 
 do $$
 declare
@@ -84,5 +84,5 @@ commit;
 select count(*) as seguem_bloqueadas from hub_login.hub_bloqueio;
 -- Para devolver o acesso a uma delas agora: no painel do Auth, tire o bloqueio da conta (banned_until), ou ponha de volta o valor da
 -- coluna "antes", se houver.
--- À mão, no painel: a função "vigia" publicada, os segredos dela, e vigia_url e vigia_segredo no cofre (agendar/LEIA.md, parte 3). As
+-- À mão, no painel: a função "vigia" publicada, os segredos dela, e vigia_url e vigia_segredo no cofre (LEIA.md, "O vigia"). As
 -- extensões que vocês ligaram para o vigia continuam ligadas: só desligue se nada mais as usa.

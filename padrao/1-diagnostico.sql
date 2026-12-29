@@ -32,7 +32,9 @@ declare
     and (has_schema_privilege('authenticated', n.oid, 'usage') or has_schema_privilege('anon', n.oid, 'usage')))$e$;
   -- As tabelas deles que a API de dados entrega a alguém.
   tabelas constant text := $t$(select k.oid, format('%I.%I', e.nspname, k.relname) as nome, k.relkind, k.relrowsecurity, k.reloptions,
-      has_table_privilege('anon', k.oid, 'select') as anon_le, has_table_privilege('authenticated', k.oid, 'select') as logado_le
+      -- Permissão na tabela ou só em algumas colunas; de ler ou só de gravar.
+      has_any_column_privilege('anon', k.oid, 'select,insert,update') or has_table_privilege('anon', k.oid, 'delete') as anon_usa,
+      has_any_column_privilege('authenticated', k.oid, 'select,insert,update') or has_table_privilege('authenticated', k.oid, 'delete') as logado_usa
     from pg_class k join {esquemas} e on e.oid = k.relnamespace
     where not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = k.oid and d.deptype = 'e'))$t$;
 begin
@@ -153,19 +155,19 @@ begin
     (50, 'dados', 'tabelas_sem_rls', null, $q$
       select case when count(*) = 0 then 'pronto' else 'falta' end, count(*) || case when count(*) > 0 then ': ' || left(string_agg(nome, ', ' order by nome), 600) else ' tabela(s)' end,
              'Sem RLS, a trava não tem efeito, e a tabela já está aberta HOJE pela API. Se guarda dado de pessoa: escreva as regras dela e ligue a RLS antes. Se não guarda, anote o motivo.'
-        from {tabelas} t where relkind in ('r','p') and not relrowsecurity and (anon_le or logado_le) $q$),
+        from {tabelas} t where relkind in ('r','p') and not relrowsecurity and (anon_usa or logado_usa) $q$),
     (51, 'dados', 'tabelas_com_rls', null, $q$
       select 'pronto', count(*) || case when count(*) > 0 then ': ' || left(string_agg(nome, ', ' order by nome), 1500) else ' tabela(s)' end || '. São as candidatas à trava', null
-        from {tabelas} t where relkind in ('r','p') and relrowsecurity and (anon_le or logado_le) $q$),
+        from {tabelas} t where relkind in ('r','p') and relrowsecurity and (anon_usa or logado_usa) $q$),
     (52, 'dados', 'regras_para_quem_nao_entrou', null, $q$
       select case when count(*) = 0 then 'pronto' else 'falta' end, count(*) || case when count(*) > 0 then ': ' || left(string_agg(format('%I em %I.%I', policyname, schemaname, tablename), ', ' order by tablename, policyname), 600) else ' regra(s)' end,
              'Valem também para quem não fez login, e a trava só pega quem fez. Confira se alguma mostra dado de pessoa sem olhar quem pergunta.'
         from pg_policies p join {tabelas} t on t.nome = format('%I.%I', p.schemaname, p.tablename)
-        where p.permissive = 'PERMISSIVE' and p.cmd in ('SELECT','ALL') and p.roles && array['anon','public']::name[] and t.anon_le $q$),
+        where p.permissive = 'PERMISSIVE' and p.cmd in ('SELECT','ALL') and p.roles && array['anon','public']::name[] and t.anon_usa $q$),
     (53, 'dados', 'visoes', null, $q$
       select case when count(*) = 0 then 'pronto' else 'falta' end, count(*) || case when count(*) > 0 then ': ' || left(string_agg(nome, ', ' order by nome), 600) else ' visão(ões)' end,
              'Leem com o poder de quem as criou, e passam por fora da trava. Numa visão comum, ligue security_invoker. Numa materializada, tire a permissão de anon e authenticated.'
-        from {tabelas} t where (anon_le or logado_le) and (relkind in ('m','f') or (relkind = 'v' and coalesce(array_to_string(reloptions, ','), '') !~* 'security_invoker=(true|on|yes|1)')) $q$),
+        from {tabelas} t where (anon_usa or logado_usa) and (relkind in ('m','f') or (relkind = 'v' and coalesce(array_to_string(reloptions, ','), '') !~* 'security_invoker=(true|on|yes|1)')) $q$),
     (54, 'dados', 'funcoes_que_passam_por_fora', null, $q$
       select case when count(*) = 0 then 'pronto' else 'falta' end,
              count(*) || case when count(*) > 0 then format(' (%s citam uma tabela com dado): ', count(*) filter (where le)) || left(string_agg(f, ', ' order by le desc, f), 900) else ' função(ões)' end,
@@ -220,7 +222,7 @@ begin
     (91, 'opcoes_do_login', 'Em Authentication, como estão: criar conta nova, confirmar e-mail (nos dois endereços na troca), ligar contas à mão (manual linking), entrada por senha, link no e-mail e validade do token (JWT expiry)?'),
     (92, 'quem_pede_o_link', 'Quem pede o link no e-mail sem ter conta ganha uma na hora, ou é recusado?'),
     (93, 'chave_de_servico', 'Em que pontos o código usa a chave de serviço (service_role ou sb_secret)? Ali a trava não alcança: o servidor precisa conferir a pessoa antes de ler.'),
-    (94, 'tokens_proprios', 'O sistema assina tokens por conta própria, ou aceita login de outro serviço além do Supabase?'),
+    (94, 'tokens_proprios', 'O sistema assina tokens por conta própria, ou aceita login de outro serviço além do Supabase? Se sim, diga quais tabelas esses tokens leem e NÃO ponha a trava nelas antes de falar com a equipe do Hub: token sem o id da conta do Supabase para de ler, e o ensaio não testa isso.'),
     (95, 'quem_mais_entra', 'Existe aplicativo, robô, planilha ou script que lê o banco ou entra com uma conta? Com qual chave?'),
     (96, 'esquemas_da_api', 'Em Project Settings > Data API, quais esquemas estão expostos? (O pacote acrescenta hub_login à lista.)'),
     (97, 'troca_de_email', 'Alguma tela ou rotina muda o e-mail de uma conta (por exemplo, ao trocar o nick)?'),
