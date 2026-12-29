@@ -2,6 +2,7 @@
 // agendada do próprio banco (agendar/vigia.sql). Publicar com --no-verify-jwt: quem confere o pedido é o segredo abaixo.
 // NÃO foi publicada nem rodada no Supabase.
 // Segredos: VIGIA_SEGREDO, HUB_API, HUB_ANON, HUB_SISTEMA (a ou b), HUB_CHAVE, AVISO_TIPO, AVISO_URL.
+// HUB_ESQUEMA: só num sistema que instalou o pacote de padrao/ (hub_login).
 import type { Ler } from "../../../../src/vigia/aviso.ts";
 import { configurarSistema } from "../../../../src/vigia/configurar.ts";
 import { atenderPedido } from "../../../../src/vigia/pedido.ts";

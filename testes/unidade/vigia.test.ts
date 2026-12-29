@@ -115,6 +115,7 @@ describe("a porta e a configuração", () => {
     expect(configurarHub(de({ ...base, HUB_SISTEMAS: '{"a":{"web":"https://a.invalid","segredo":"x"}}' }))).toEqual({ api: "https://p.invalid", servico: "s", webDoSistema: { a: "https://a.invalid" }, hubParaSistema: { a: "x" }, aviso: { tipo: "registro" } });
     expect(() => configurarHub(de(base))).toThrow("HUB_SISTEMAS");
     expect(configurarSistema(de({ ...base, HUB_API: "https://h.invalid", HUB_ANON: "p", HUB_SISTEMA: "a", HUB_CHAVE: "c" }))).toMatchObject({ sistema: "a", hubApi: "https://h.invalid", chaveSistema: "c" });
+    expect(configurarSistema(de({ ...base, HUB_API: "https://h.invalid", HUB_ANON: "p", HUB_SISTEMA: "a", HUB_CHAVE: "c", HUB_ESQUEMA: "hub_login" })).esquema).toBe("hub_login");
     expect(() => configurarSistema(de(base))).toThrow("HUB_SISTEMA");
   });
   it("a lista do vigia de fora: inteira, ou nada", () => {

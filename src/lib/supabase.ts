@@ -125,16 +125,20 @@ export class Auth {
   criarProvedor = (corpo: Record<string, unknown>) => this.post<{ id?: string; message?: string; msg?: string; error_code?: string }>("/admin/custom-providers", corpo);
 }
 
-/** API de dados (PostgREST). `bearer` é o token da pessoa; sem ele vale a própria chave. */
+/**
+ * API de dados (PostgREST). `bearer` é o token da pessoa; sem ele vale a própria chave. `esquema`: onde moram as tabelas e
+ * funções, se não for em public. Ele precisa estar entre os esquemas expostos do projeto.
+ */
 export class Dados {
   constructor(
     readonly base: string,
     private readonly chave: string,
     private readonly bearer?: string,
+    private readonly esquema?: string,
   ) {}
 
   private cab(extra: Record<string, string> = {}): Record<string, string> {
-    return { ...cabecalhos(this.chave, this.bearer), ...extra };
+    return { ...cabecalhos(this.chave, this.bearer), ...(this.esquema ? { "accept-profile": this.esquema, "content-profile": this.esquema } : {}), ...extra };
   }
 
   ler<T = Record<string, unknown>>(tabela: string, consulta = "select=*") {

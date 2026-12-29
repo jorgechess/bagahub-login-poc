@@ -18,6 +18,8 @@ export interface ConfigDoVigiaDoSistema {
   hubAnon: string;
   /** Chave com que este sistema se apresenta ao Hub. */
   chaveSistema: string;
+  /** Onde moram as peças do Hub neste banco. Vazio = public, como na prova. No pacote de padrao/, "hub_login". */
+  esquema?: string;
   aviso?: Destino;
   /** Só no teste: o caminho até o Hub está cortado? */
   cortado?: () => boolean;
@@ -56,6 +58,9 @@ export const ATENCAO_NAO_VIROU = "ainda não virou; retire também no próprio s
 /** E quando a conta já estava bloqueada lá (saiu do grupo, ou o time a tinha retirado): definir uma senha não a devolve. */
 export const ATENCAO_BLOQUEADA = "já estava bloqueada no próprio sistema; para voltar a entrar, o time precisa liberar de novo lá";
 
+/** E quando o Hub manda criar uma conta num sistema que usa o pacote de padrao/. */
+export const ATENCAO_CRIE_A_CONTA = "crie a conta no próprio sistema e ligue as duas; ele não cria sozinho";
+
 /** Quem não virou usa o login de sempre e não depende do Hub para nada. */
 export const naoVirou = (situacao: string) => situacao === "nao_liberado" || situacao === "liberado";
 
@@ -86,7 +91,7 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
   exigirHttps("o endereço deste sistema", cfg.api);
   exigirHttps("o endereço do Hub", cfg.hubApi);
   const admin = new Auth(cfg.api, cfg.servico);
-  const banco = new Dados(cfg.api, cfg.servico);
+  const banco = new Dados(cfg.api, cfg.servico, undefined, cfg.esquema);
   const hub = new Dados(cfg.hubApi, cfg.hubAnon);
   const chave = { p_sistema: cfg.sistema, p_chave: cfg.chaveSistema };
   const cortado = cfg.cortado ?? (() => false);
@@ -175,6 +180,10 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     if (!e) return { hubRespondeu: false };
     let userId = e.conta_ref ?? null;
 
+    if (!userId && e.ativo && e.estado_da_ligacao === "a_criar" && cfg.esquema) {
+      // No pacote, cada sistema tem o próprio jeito de criar uma conta (o cadastro dele, as tabelas dele), e aqui não se sabe qual.
+      return { hubRespondeu: true, resultado: "este sistema não cria conta a pedido do Hub", atencao: ATENCAO_CRIE_A_CONTA };
+    }
     if (!userId && e.ativo && e.estado_da_ligacao === "a_criar" && e.email_interno && e.nick) {
       // hub_criou: a prova, para o banco, de que foi este servidor que acabou de criar a conta. O Auth sorteia uma
       // senha para ela, então "sem senha" não serviria.

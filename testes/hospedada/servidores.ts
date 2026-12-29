@@ -53,6 +53,8 @@ export class SupabaseLocal {
   api = "";
   web = "";
   noAr = true;
+  /** Os esquemas que a API de dados entrega. Os outros ela recusa, com 406. */
+  expostos = ["public"];
   /** O corte de linhas por pedido, que a API de dados faz sem avisar (max_rows). */
   maximoDeLinhas = 1000;
   /** Deixa um teste interferir: se devolver uma resposta, ela vale no lugar da verdadeira. */
@@ -87,16 +89,18 @@ export class SupabaseLocal {
 
   private async dados(url: URL, metodo: string, corpo: Obj, cab: Headers): Promise<Response> {
     const alvo = url.pathname.replace("/rest/v1/", "");
+    const esquema = cab.get(metodo === "GET" ? "accept-profile" : "content-profile") ?? "public";
+    if (!this.expostos.includes(esquema)) return resposta(406, { code: "PGRST106", message: "Invalid schema" });
     const claims = declaracoes(cab);
     // A chave nova (sb_...) vem só em apikey; a antiga, nos dois. Um token de pessoa em authorization vale mais que a chave.
     const papel = [null, `Bearer ${this.servico}`].includes(cab.get("authorization")) && cab.get("apikey") === this.servico ? "service_role" : claims.sub ? "authenticated" : "anon";
     let sql: string;
     let lista = true;
     if (alvo.startsWith("rpc/")) {
-      const f = await this.db.query<{ l: boolean }>("select proretset as l from pg_proc where proname = $1 and pronamespace = 'public'::regnamespace", [alvo.slice(4)]);
+      const f = await this.db.query<{ l: boolean }>("select proretset as l from pg_proc where proname = $1 and pronamespace = $2::regnamespace", [alvo.slice(4), esquema]);
       if (!f.rows[0]) return resposta(404, { message: "função não existe" });
       lista = f.rows[0].l;
-      sql = `select to_jsonb(r) as r from public.${alvo.slice(4)}(${Object.entries(corpo).map(([n, v]) => `${n} => ${lit(v)}`).join(",")}) r`;
+      sql = `select to_jsonb(r) as r from ${esquema}.${alvo.slice(4)}(${Object.entries(corpo).map(([n, v]) => `${n} => ${lit(v)}`).join(",")}) r`;
     } else {
       const q = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "offset", "on_conflict"].includes(k));
       const onde = q.map(([chave, v]) => {
@@ -109,13 +113,13 @@ export class SupabaseLocal {
       if (metodo === "GET") {
         const ordem = url.searchParams.get("order");
         const limite = url.searchParams.get("limit");
-        sql = `select ${url.searchParams.get("select") ?? "*"} from public.${alvo} ${filtro} ${ordem ? `order by ${ordem.replace(/\./g, " ")}` : ""} limit ${Math.min(Number(limite ?? Infinity), this.maximoDeLinhas)} ${url.searchParams.get("offset") ? `offset ${Number(url.searchParams.get("offset"))}` : ""}`;
+        sql = `select ${url.searchParams.get("select") ?? "*"} from ${esquema}.${alvo} ${filtro} ${ordem ? `order by ${ordem.replace(/\./g, " ")}` : ""} limit ${Math.min(Number(limite ?? Infinity), this.maximoDeLinhas)} ${url.searchParams.get("offset") ? `offset ${Number(url.searchParams.get("offset"))}` : ""}`;
       } else if (metodo === "POST") {
         const c = Object.keys(corpo);
         const conflito = url.searchParams.get("on_conflict");
-        sql = `insert into public.${alvo} (${c.join(",")}) values (${c.map((k) => lit(corpo[k])).join(",")}) ${conflito ? `on conflict (${conflito}) do update set ${c.map((x) => `${x} = excluded.${x}`).join(",")}` : ""} returning *`;
-      } else if (metodo === "PATCH") sql = `update public.${alvo} set ${Object.entries(corpo).map(([k, v]) => `${k} = ${lit(v)}`).join(",")} ${filtro} returning *`;
-      else sql = `delete from public.${alvo} ${filtro} returning *`;
+        sql = `insert into ${esquema}.${alvo} (${c.join(",")}) values (${c.map((k) => lit(corpo[k])).join(",")}) ${conflito ? `on conflict (${conflito}) do update set ${c.map((x) => `${x} = excluded.${x}`).join(",")}` : ""} returning *`;
+      } else if (metodo === "PATCH") sql = `update ${esquema}.${alvo} set ${Object.entries(corpo).map(([k, v]) => `${k} = ${lit(v)}`).join(",")} ${filtro} returning *`;
+      else sql = `delete from ${esquema}.${alvo} ${filtro} returning *`;
     }
     const linhas = await this.db.transaction(async (tx) => {
       await tx.query("select set_config('request.jwt.claims', $1, true)", [JSON.stringify(claims)]);

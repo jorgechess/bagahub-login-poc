@@ -23,6 +23,7 @@ Prova de conceito de um **login central** ("Hub") para vários sistemas: a pesso
 | `src/prova/` | Segredos da execução, porteiro e endereço temporário, preparo com checagem curta, casos de integração, resumo, limpeza dos registros e busca por segredo |
 | `roteiros/` | O que o time faz, passo a passo: liberar um jogador por vez, senha vencida com o Hub fora, dois donos, celular perdido |
 | `desinstalar/` | O roteiro para desligar tudo e tirar o Hub de um sistema, na ordem certa. Fora das migrações de propósito |
+| `padrao/` | **O caminho para ligar ao Hub um sistema que já tem jogadores**, igual para todos: o diagnóstico (só lê), o pacote que se instala parado, o passo a passo e a desinstalação. É o que se instala num sistema de verdade; as migrações de `sistema-*/` são só da prova. **Só rodou em memória** |
 | `prova-hospedada/` | SQL e função para repetir o essencial num projeto Supabase hospedado e descartável, com um provedor de login de mentira. **Rodou em 25/12/2026: 22 de 22 itens passaram.** Em `dois-projetos/`, a prova seguinte: um Hub hospedado de verdade ligado a um sistema hospedado. **Rodou em 25/12/2026: 18 de 18 itens passaram.** Cobriu só a primeira migração de cada lado: a convivência dos dois logins, a senha nova e os vigias ficaram de fora. Em `vigilancia/`, o ensaio dos vigias trabalhando sozinhos, com todas as migrações: tarefa agendada, bloqueio no Auth, reserva, avisos e limites, em 24 itens. **Ainda não rodou no hospedado; só em memória.** `npm run juntar` monta cada função num arquivo só, se a publicação não aceitar os arquivos de `src/`. Nunca publicar num projeto de verdade |
 | `testes/` | O que roda sem Docker: regras, páginas contra um Supabase de mentira e o SQL em banco de memória |
 | `.github/workflows/poc.yml` | O roteiro que sobe tudo no GitHub Actions (só com disparo manual) |
@@ -210,6 +211,15 @@ Um sistema que já tem gente não muda de login de uma vez. A segunda migração
 | 3.convive.social | Entrada social ligada por SQL antes da liberação, antes da virada e depois dela | Sem ela, a mesma pessoa é liberada e vira |
 
 O 5e mudou: a segunda parte media a entrada pelo Hub devolvendo o acesso sozinha; agora mede o vigia. Nos outros casos, as contas nascem já viradas, para medirem o que sempre mediram. Os seis casos passaram contra o Supabase local em 26/12/2026. A `prova-hospedada/` instala só a primeira migração, num commit fixo, e continua valendo como está; para repeti-la com a convivência, falta uma lista de conferência das funções novas.
+
+### O pacote para um sistema que já tem gente
+
+As migrações da prova criam tabelas de exemplo, esperam uma tabela de nicks e tiram as permissões de tudo o que há em `public`: não servem num sistema em uso. O pacote de `padrao/` é o mesmo SQL, num esquema só dele (`hub_login`), que entra sem mudar nada para ninguém. Comece por `padrao/LEIA.md`.
+
+- **Os testes da prova rodam de novo sobre ele** (`testes/padrao/os-mesmos.*.test.ts`), sem mudar uma linha. Os que não se aplicam estão listados ali, com o motivo.
+- **Um teste compara função por função** com as migrações, e guarda a lista do que mudou (`testes/padrao/pacote.test.ts`).
+- **Três sistemas inventados**, um por jeito de entrar (nick e senha, e-mail e senha, link no e-mail), vão do diagnóstico à desinstalação (`testes/padrao/tres-sistemas.test.ts`). Um dia comum de uma conta é repetido antes e depois de cada passo, e tem de dar o mesmo.
+- O vigia trabalha com ele quando `HUB_ESQUEMA` é `hub_login`. Nesse modo ele não cria conta a pedido do Hub: avisa o time.
 
 ### Uma senha só
 

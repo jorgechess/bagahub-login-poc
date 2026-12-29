@@ -25,6 +25,7 @@ export function configurarSistema(ler: Ler): ConfigDoVigiaDoSistema {
     hubApi: exigir(ler, "HUB_API"),
     hubAnon: exigir(ler, "HUB_ANON"),
     chaveSistema: exigir(ler, "HUB_CHAVE"),
+    ...(ler("HUB_ESQUEMA") ? { esquema: ler("HUB_ESQUEMA") } : {}),
     aviso: destinoDoAmbiente(ler),
   };
 }

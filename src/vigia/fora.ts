@@ -25,6 +25,8 @@ export interface Vigiado {
   anon: string;
   /** A chave só do vigia de fora (vigia_nova_chave). Não abre mais nada. */
   chave: string;
+  /** Onde moram as peças do Hub naquele banco, se não for em public. No pacote de padrao/, "hub_login". */
+  esquema?: string;
 }
 
 const QUEM = "vigia de fora";
@@ -65,7 +67,7 @@ export async function olharDeFora(
   lembranca: Map<string, string>,
   esperar: (s: number) => Promise<unknown> = (s) => new Promise((ok) => setTimeout(ok, s * 1000)),
 ): Promise<{ parados: string[]; mandados: number; dia: Dia }> {
-  const bancos = vigiados.map((v) => ({ v, banco: new Dados(v.api, v.anon) }));
+  const bancos = vigiados.map((v) => ({ v, banco: new Dados(v.api, v.anon, undefined, v.esquema) }));
   type Banco = (typeof bancos)[number];
 
   /** Duas tentativas: um tropeço da rede não é um banco fora do ar. */
