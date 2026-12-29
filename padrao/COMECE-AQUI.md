@@ -19,7 +19,7 @@ Só isto. Leva uns 10 minutos e não muda nada no sistema.
 
 **Não mande** chave, senha nem dado de jogador, nem que alguém peça.
 
-O login do seu sistema não é o do Supabase? Rode mesmo assim e avise. O caminho será outro.
+O login do seu sistema não é o do Supabase, mas o banco é? Rode mesmo assim e avise. Se nem o banco for do Supabase, não há onde rodar: só avise. Nos dois casos, o caminho será outro.
 
 ## Como ler a resposta
 

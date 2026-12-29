@@ -223,7 +223,7 @@ begin
     (92, 'quem_pede_o_link', 'Quem pede o link no e-mail sem ter conta ganha uma na hora, ou é recusado?'),
     (93, 'chave_de_servico', 'Em que pontos o código usa a chave de serviço (service_role ou sb_secret)? Ali a trava não alcança: o servidor precisa conferir a pessoa antes de ler.'),
     (94, 'tokens_proprios', 'O sistema assina tokens por conta própria, ou aceita login de outro serviço além do Supabase? Se sim, diga quais tabelas esses tokens leem e NÃO ponha a trava nelas antes de falar com a equipe do Hub: token sem o id da conta do Supabase para de ler, e o ensaio não testa isso.'),
-    (95, 'quem_mais_entra', 'Existe aplicativo, robô, planilha ou script que lê o banco ou entra com uma conta? Com qual chave?'),
+    (95, 'quem_mais_entra', 'Existe aplicativo, robô, planilha ou script que lê o banco ou entra com uma conta? Com que tipo de chave (pública ou de serviço)? Não cole a chave.'),
     (96, 'esquemas_da_api', 'Em Project Settings > Data API, quais esquemas estão expostos? (O pacote acrescenta hub_login à lista.)'),
     (97, 'troca_de_email', 'Alguma tela ou rotina muda o e-mail de uma conta (por exemplo, ao trocar o nick)?'),
     (98, 'copia', 'Há cópia de segurança diária? De que hora é a última, e alguém já restaurou uma?')
