@@ -2308,7 +2308,9 @@ begin
   select * into h from hub_cadastro where user_id = p_user and hub_sub = p_sub for update;   -- de outra pessoa: não conta
   if h.saida_por_dizer then return 'falta_dizer_saida'; end if;
   if h.versao > v then return 'antigo'; end if;
-  if h.versao = v then return 'aplicado'; end if;
+  -- Já aplicado. Menos se, desde então, alguém daqui rodou usar_cadastro: o campo voltou a ser daqui, ou a pool passou a contar, e o
+  -- valor pode ser outro. Aí grava de novo, com o mesmo número.
+  if h.versao = v and (h.situacao is distinct from 'aplicado' or (h.nick_do_hub = muda_nick and h.pool_do_hub = muda_pool)) then return 'aplicado'; end if;
 
   if muda_nick and coalesce(nick, '') = '' then return 'nao_manda'; end if;
   if muda_pool then
@@ -2337,7 +2339,7 @@ begin
     end if;
   end if;
   insert into hub_cadastro (user_id, hub_sub, versao, situacao, nick_do_hub, pool_do_hub)
-    values (p_user, p_sub, case when r = 'aplicado' then v else h.versao end, r, muda_nick, muda_pool)
+    values (p_user, p_sub, case when r = 'aplicado' then v when h.versao = v then v - 1 else h.versao end, r, muda_nick, muda_pool)   -- recusado não conta como aplicado
     on conflict (user_id) do update set hub_sub = excluded.hub_sub, versao = excluded.versao, situacao = excluded.situacao,
       nick_do_hub = excluded.nick_do_hub, pool_do_hub = excluded.pool_do_hub, saida_por_dizer = false, em = now();
   return r;

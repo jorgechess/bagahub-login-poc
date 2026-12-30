@@ -229,6 +229,37 @@ describe("ligar e desligar", () => {
     expect(await aplicar(c)).toBe("aplicado");
     expect([await perfil(), await daConta()]).toMatchObject([{ nick: "ana_nova", pool: "Azul" }, { usa_pool: false, nick_do_hub: true, pool_do_hub: false }]);
   });
+  it("desligar, mudar aqui e religar: o mesmo número grava de novo, e só uma vez", async () => {
+    const c = { versao: 10, nick: nick("ana_nova"), pool: pool(verde) };
+    await aplicar(c);
+    await um("select public.usar_cadastro(null)");
+    await db.query("update perfis set nick = 'ana_daqui', pool_id = $2 where id = $1", [ana, azul]);
+    await um("select public.usar_cadastro('public.gravar_cadastro_daqui')");
+    expect([await perfil(), await daConta()]).toMatchObject([{ nick: "ana_daqui", pool: "Azul" }, { nick_do_hub: false, pool_do_hub: false }]); // religar, sozinho, não muda nada
+    expect(await aplicar({ ...c, versao: 9 })).toBe("antigo");
+    expect(await aplicar(c)).toBe("aplicado");
+    expect([await perfil(), await daConta()]).toMatchObject([{ nick: "ana_nova", pool: "Verde" }, { nick_do_hub: true, pool_do_hub: true }]);
+    await db.query("update perfis set pool_id = $2 where id = $1", [ana, azul]);
+    expect([await aplicar(c), (await perfil()).pool]).toEqual(["aplicado", "Azul"]); // de novo um repetido comum: não grava
+  });
+  it("religado, e o sistema recusa: diz a recusa, e não 'aplicado'", async () => {
+    const c = { versao: 10, nick: nick("ana_nova"), pool: pool(verde) };
+    await aplicar(c);
+    await um("select public.usar_cadastro(null)");
+    await db.query("update perfis set nick = 'ana_daqui' where id = $1", [ana]);
+    await db.query("update perfis set nick = 'ana_nova' where id = $1", [bia]); // outra pessoa ficou com o nick
+    await um("select public.usar_cadastro('public.gravar_cadastro_daqui')");
+    for (let i = 0; i < 2; i++) expect(await aplicar(c)).toBe("nick_repetido");
+    await db.query("update perfis set nick = 'bia_teste' where id = $1", [bia]);
+    expect([await aplicar(c), (await perfil()).nick]).toEqual(["aplicado", "ana_nova"]);
+  });
+  it("a pool passou a contar depois: o mesmo número a grava", async () => {
+    await um("select public.usar_cadastro('public.gravar_cadastro_daqui', false)");
+    const c = { versao: 10, nick: nick("ana_nova"), pool: pool(verde) };
+    expect([await aplicar(c), (await perfil()).pool]).toEqual(["aplicado", "Azul"]);
+    await um("select public.usar_cadastro('public.gravar_cadastro_daqui')");
+    expect([await aplicar(c), (await perfil()).pool, (await daConta()).pool_do_hub]).toEqual(["aplicado", "Verde", true]);
+  });
   it("recusa função que não existe, com outros parâmetros, ou que qualquer pessoa logada pudesse chamar pela API", async () => {
     await expect(um("select public.usar_cadastro('public.nao_existe')")).rejects.toThrow(/NÃO LIGADO: a função não existe/);
     await expect(um("select public.usar_cadastro('public.nick_serve_aqui')")).rejects.toThrow(/NÃO LIGADO: a função não existe/);

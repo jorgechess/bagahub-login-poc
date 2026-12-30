@@ -290,6 +290,8 @@ select hub_login.usar_cadastro('public.gravar_cadastro', false);   -- só o nick
 select hub_login.usar_cadastro(null);                              -- desligar: os valores ficam, e voltam a ser daqui
 ```
 
+**Desligou e religou?** Os campos continuam a ser daqui até o Hub falar de cada pessoa outra vez: no próximo aviso ou na próxima entrada dela, o valor do Hub volta. Para não esperar, um dono manda de novo cada uma, no Hub.
+
 **4. No servidor do site,** o modelo é `src/web/sistema.ts` com `src/vigia/sistema.ts` (`aplicarCadastro` e `dizerSaida`):
 
 | Quando | O que fazer |
