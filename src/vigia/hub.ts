@@ -179,32 +179,43 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
   }
 
   /**
-   * Quem acabou de virar no sistema-origem: traz de lá a pool, e passa a mandar no nick se ele já é o mesmo. Uma vez por
-   * pessoa, e só onde o Hub ainda não manda: quem segura é o banco. O Hub pergunta; nenhum sistema empurra valor. Sistema
-   * mudo: fica para a próxima volta.
+   * Quem virou no sistema-origem pela primeira vez: traz de lá a pool, e passa a mandar no nick se ele já é o mesmo. Uma vez
+   * por pessoa, mesmo que ela saia e volte: quem segura é o banco. O Hub pergunta; nenhum sistema empurra valor. Sistema mudo:
+   * fica para a próxima volta. Respondeu com erro: pode ser uma conta só, e então pergunta de uma em uma.
    */
   async function copiarDasViradas(): Promise<void> {
     const r = await banco.rpc<{ pessoa_id: string; sistema_id: Sistema; conta_ref: string }[]>("copias_da_virada", {}).catch(() => null);
     const lista = r?.ok && Array.isArray(r.corpo) ? r.corpo : [];
     const s = lista[0]?.sistema_id;
     if (!s || !sistemas.includes(s) || cortado(s)) return;
-    try {
-      const v = await fetch(`${cfg.webDoSistema[s]}/api/hub/cadastro`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
-        body: JSON.stringify({ contas: lista.map((l) => l.conta_ref) }),
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-      });
-      const contas = v.ok ? ((await v.json()) as { contas?: Record<string, { virou?: unknown; nick?: unknown; pool?: unknown }> }).contas : undefined;
-      for (const l of lista) {
-        const x = contas?.[l.conta_ref];
-        if (x?.virou !== true) continue;
-        await banco.rpc("copiar_na_virada", { p_pessoa: l.pessoa_id, p_conta: l.conta_ref, p_ref: typeof x.pool === "string" ? x.pool : null, p_nick: typeof x.nick === "string" ? x.nick : null });
+    type Copia = (typeof lista)[number];
+    /** Falso: o sistema respondeu, mas não com a leitura. Null: não respondeu. */
+    const copiar = async (quais: Copia[]): Promise<boolean | null> => {
+      let v: Response;
+      try {
+        v = await fetch(`${cfg.webDoSistema[s]}/api/hub/cadastro`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
+          body: JSON.stringify({ contas: quais.map((l) => l.conta_ref) }),
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch {
+        return null;
       }
-    } catch {
-      /* o sistema não respondeu */
-    }
+      const contas = v.ok ? ((await v.json().catch(() => null)) as { contas?: Record<string, { virou?: unknown; nick?: unknown; pool?: unknown } | null> } | null)?.contas : undefined;
+      if (!contas || typeof contas !== "object") return false;
+      for (const l of quais) {
+        const x = contas[l.conta_ref];
+        if (x?.virou !== true) continue;
+        // Uma que o banco não gravou continua na lista, e não segura as outras.
+        await banco.rpc("copiar_na_virada", { p_pessoa: l.pessoa_id, p_conta: l.conta_ref, p_ref: typeof x.pool === "string" ? x.pool : null, p_nick: typeof x.nick === "string" ? x.nick : null }).catch(() => null);
+      }
+      return true;
+    };
+    const fim = Date.now() + 8000; // o resto fica para a próxima volta: os avisos também precisam deste tempo
+    if ((await copiar(lista)) !== false || lista.length === 1) return;
+    for (let i = 0; i < lista.length && Date.now() < fim; i += 10) await Promise.all(lista.slice(i, i + 10).map((l) => copiar([l])));
   }
 
   /**

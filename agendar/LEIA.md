@@ -6,7 +6,7 @@
 
 **Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
-1. As migrações, na ordem do nome, até `20270101000001_pool_e_nick.sql` (no Hub há mais que nos sistemas): as do Hub antes das de qualquer sistema.
+1. As migrações, na ordem do nome, até `20270101000001_pool_e_nick.sql` (no Hub há mais que nos sistemas): as do Hub antes das de qualquer sistema. **Logo depois das do Hub,** no painel do banco dele, diga de que sistema a pool e o nick são copiados: `select public.definir_origem_do_cadastro('<letra do sistema>');`. Sem isso, nenhuma cópia acontece, e quem virar antes fica para um dono trazer à mão.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
 
    | Onde | Segredo | O que é |

@@ -123,14 +123,45 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
       expect(new URL((await enviar(caminho, f, new Navegador())).url).pathname, caminho).toBe("/login");
       for (const nav of [jogador, semCodigo, equipe.nav]) expect((await enviar(caminho, f, nav)).status, caminho).toBe(403);
     }
-    for (const x of ["", "/pool", "/nick"]) expect(titulo(await abrir(`${D}/cadastro${x}?id=${dono.p.id}`))).toBe("Este é você");
+    for (const x of ["/pool", "/nick"]) expect(titulo(await abrir(`${D}/cadastro${x}?id=${dono.p.id}`))).toBe("Este é você");
     for (const [caminho, f] of envios.slice(4)) expect((await enviar(caminho, { ...f, id: dono.p.id.toUpperCase() })).status, caminho).toBe(409);
     expect(await foto()).toBe(antes);
-    // A equipe nem vê a porta; o dono vê, menos na própria página.
+    // A equipe nem vê a porta; o dono vê. Na própria página, a porta é só para ver.
     expect((await abrir(`/jogador?id=${ana.id}`, equipe.nav)).texto).not.toContain("Pool e nick");
-    expect((await abrir(`/jogador?id=${dono.p.id}`)).texto).not.toContain("Pool e nick");
+    expect((await abrir(`/jogador?id=${dono.p.id}`)).texto).toContain("Ver a minha pool e o meu nick");
     expect((await abrir(`/jogador?id=${ana.id}`)).texto).toContain(`${D}/cadastro?id=${ana.id}`);
     for (const caminho of paginas) expect((await abrir(caminho)).status, caminho).toBe(200);
+  });
+
+  it("o dono único vê os próprios, com o motivo de uma recusa, e sem botão nenhum; com outro dono, a página manda pedir a ele", async () => {
+    await poolNoHub("Azul", { a: "Norte de lá" });
+    const id = dono.p.id;
+    const conta = await m.contaDeSempre("a", "dono_teste");
+    await m.H.db.query("insert into acessos (pessoa_id, sistema_id, papel, concedido_por) values ($1,'a','jogador',$1)", [id]);
+    await m.H.db.query("insert into contas_ligadas (pessoa_id, sistema_id, conta_ref, estado, confirmado_por, ligado_em) values ($1,'a',$2,'confirmada',$1,now())", [id, conta]);
+    await m.H.db.query("update pessoas set pool_id = (select id from pools), pool_manda_desde = now() where id = $1", [id]);
+    expect(await sql("select public.dizer_cadastro('a','chave-a',$1,(select cadastro_versao from pessoas where id = $1),'sem_perfil')", [id])).toBe(true);
+    const v = await abrir(`${D}/cadastro?id=${id.toUpperCase()}`);
+    expect([v.status, titulo(v)]).toEqual([200, "dono_teste"]);
+    for (const t of ["hoje não há outro dono para mudar", "siga o roteiro 8, em roteiros/equipe.md", "Azul", "O Sistema A não achou o perfil dele lá, e nada foi gravado."]) expect(lido(v)).toContain(t);
+    const miolo = /<main>([\s\S]*)<\/main>/.exec(v.texto)![1]!;
+    expect(miolo).not.toMatch(/<form|<button|\/cadastro\/(pool|nick)/);
+    expect((await enviar(`${D}/cadastro/de-novo`, { id })).status).toBe(409);
+    await m.daEquipe("dono_dois", "dono");
+    expect(lido(await abrir(`${D}/cadastro?id=${id}`))).toContain("peça a outro dono.");
+  });
+
+  it("uma conta que o sistema não consegue ler não segura a cópia das outras", async () => {
+    await poolNoHub("Azul", { a: "Norte de lá" });
+    const [ana, bia] = [await quemJoga("ana_teste"), await quemJoga("bia_teste")];
+    for (const p of [ana, bia]) await vira(p, "a");
+    const ruim = await contaEm("a", ana);
+    m.S.a.tropeco = (c, corpo) => (c.endsWith("/rpc/cadastro_da_conta") && corpo.p_user === ruim ? new Response("{}", { status: 500 }) : null);
+    await vigiaDoHub().vigiar();
+    expect([await noHub(ana), await noHub(bia)]).toMatchObject([{ pm: false, nm: false }, { pool: "Azul", pm: true, nm: true }]);
+    m.S.a.tropeco = null;
+    await vigiaDoHub().vigiar(); // a que falhou continuou na lista
+    expect(await noHub(ana)).toMatchObject({ pool: "Azul", pm: true, nm: true });
   });
 
   it("enquanto ninguém decidiu, nada muda em sistema nenhum: nem na virada, nem com avisos, nem com o vigia", async () => {
@@ -351,7 +382,13 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
       await vira2(ana);
       expect(await m.um(m.S.a.db, "select public.situacao_da_conta($1)", [conta])).toBe("virou");
     };
-    it("o sistema volta a mandar, o Hub deixa de mandar, e na volta a pool que o time pôs lá é que vale", async () => {
+    /** Um dono confirma, em "Trazer", o que está na origem. */
+    const trazer = async () => {
+      const v = await abrir(`${D}/trazer`);
+      expect(lido(v)).toContain("Pool: Sul de lá, que aqui é Verde.");
+      expect(lido(await seguir(v, `${D}/trazer`))).toContain("1 pessoa passou a ter a pool e o nick daqui.");
+    };
+    it("o sistema volta a mandar, o Hub deixa de mandar, e na volta a pool de lá só vai aos outros quando um dono confirma", async () => {
       const { ana, conta } = await dentro();
       expect(await sair(conta)).toBe("login_de_sempre");
       await vigiaDoSistema("a").vigiar();
@@ -364,6 +401,9 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
       await voltar(ana, conta);
       expect((await perfil("a", ana))?.pool).toBe("Sul de lá");
       await vigiaDoHub().vigiar();
+      expect(await noHub(ana)).toEqual({ nick: "ana_teste", pool: null, pm: false, nm: false }); // sozinho, nada vai
+      expect((await perfil("b", ana))?.pool).toBe("Norte de lá");
+      await trazer();
       expect(await noHub(ana)).toEqual({ nick: "ana_teste", pool: "Verde", pm: true, nm: true });
       await ate(async () => (await perfil("b", ana))?.pool, "Sul de lá");
     });
@@ -376,6 +416,8 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
       expect(await vigiaDoSistema("a").sincronizar(ana.id, "aviso")).toMatchObject({ hubRespondeu: true });
       expect((await perfil("a", ana))?.pool).toBe("Sul de lá");
       await vigiaDoHub().vigiar();
+      expect([await noHub(ana), (await perfil("b", ana))?.pool]).toEqual([{ nick: "ana_teste", pool: null, pm: false, nm: false }, "Norte de lá"]);
+      await trazer();
       expect((await noHub(ana)).pool).toBe("Verde");
     });
     it("o Hub não ouve a saída: o sistema não aceita a pool dele, e o aviso volta para a fila até ele ouvir", async () => {

@@ -83,6 +83,7 @@ const RECUSA: Record<string, (s: string) => string> = {
   pool_sem_par: (s) => `Falta dizer qual é a pool dele no ${s}. Enquanto isso, nem o nick muda lá.`,
   pool_nao_existe: (s) => `O ${s} não tem mais a pool que está como par desta. Corrija o par.`,
   precisa_de_dono: (s) => `No ${s} ele cuida de outros jogadores, e a pool daqui veio de outro sistema, sem um dono escolher. Em “Mudar a pool”, escolha a mesma para confirmar.`,
+  sem_perfil: (s) => `O ${s} não achou o perfil dele lá, e nada foi gravado. Peça a quem cuida do ${s} para conferir, e mande de novo.`,
   antigo: (s) => `O ${s} já tem algo mais novo que o ${marca.nome}. Confira a pool e o nick aqui, e mande de novo.`,
 };
 
@@ -99,11 +100,11 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
     return soUmDono(c), null;
   }
   const naoAchei = (c: Ctx) => aviso(c, 404, "Não achei essa pessoa", "Ela pode ter saído. Procure de novo na lista.", link("Ver a lista", "/jogadores"), EQUIPE);
-  /** De quem se fala. Null: já respondeu (não existe, ou é o próprio). */
-  async function alvo(c: Ctx, quem: Quem, id: unknown): Promise<Cadastro | null> {
+  /** De quem se fala. Null: já respondeu (não existe, ou é o próprio). `soVer`: a página não muda nada, e abre também para o próprio. */
+  async function alvo(c: Ctx, quem: Quem, id: unknown, soVer = false): Promise<Cadastro | null> {
     if (!ehUuid(id)) return naoAchei(c), null;
-    if (id.toLowerCase() === quem.id) {
-      aviso(c, c.req.method === "GET" ? 200 : 409, "Este é você", "Ninguém muda a própria pool nem o próprio nick. Outro dono é que faz isso.", link("Voltar para a equipe", RAIZ), EQUIPE);
+    if (!soVer && id.toLowerCase() === quem.id) {
+      aviso(c, c.req.method === "GET" ? 200 : 409, "Este é você", "Ninguém muda a própria pool nem o próprio nick.", link("Ver os meus", daPessoa(quem.id)), EQUIPE);
       return null;
     }
     const r = await ler<Cadastro | null>(c, "ver_cadastro", { p_pessoa: id });
@@ -153,10 +154,21 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
 
   // --------------------------------------------------------------------------------------------- a página da pessoa
 
+  /** Como o dono muda os próprios, já que não é por aqui. Null: a sessão deixou de ser de um dono, e a resposta já foi dada. */
+  async function comoMudarOsMeus(c: Ctx, quem: Quem): Promise<string | null> {
+    const equipe = await ler<{ id: string; age: boolean }[]>(c, "ver_equipe");
+    if (!equipe) return null;
+    return equipe.valor.some((x) => x.age && x.id !== quem.id)
+      ? "Aqui você só vê. Para mudar a sua pool, o seu nick, ou mandar de novo, peça a outro dono."
+      : `Aqui você só vê, e hoje não há outro dono para mudar. Sozinho, é pelo painel do banco do ${marca.nome}: siga o roteiro 8, em roteiros/equipe.md.`;
+  }
   const poolDe = (x: Cadastro) => (x.pool_manda ? (x.pool ?? "Sem pool") : null);
   pagina("/cadastro", async (c, quem) => {
-    const x = await alvo(c, quem, daPagina(c));
+    const x = await alvo(c, quem, daPagina(c), true);
     if (!x) return;
+    const soVer = x.id === quem.id ? await comoMudarOsMeus(c, quem) : undefined;
+    if (soVer === null) return;
+    const muda = soVer === undefined;
     const sistemas = await hub.cadastro();
     const manda = x.pool_manda || x.nick_manda;
     const situacao = (s: Cadastro["sistemas"][number]): Html => {
@@ -169,9 +181,10 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
       titulo: `Pool e nick de ${x.nick}`,
       topo: { texto: "Voltar", para: `/jogador?id=${x.id}` },
       corpo: h`<section class="solto"><h1 class="nick-titulo">${x.nick}</h1></section><div class="duas"><div>
-        ${secao("Pool", x.pool_manda ? h`<p><strong>${poolDe(x)}</strong></p>${ajuda("Vale em todos os sistemas dele.")}` : ajuda(x.liberado ? `O ${marca.nome} ainda não manda na pool dele: vale a de cada sistema.` : `Ele ainda não entrou pelo ${marca.nome}: vale a pool que está no sistema.`), x.liberado && link(x.pool_manda ? "Mudar a pool" : "Escolher a pool", daPessoa(x.id, "/pool"), "linha"))}
-        ${secao("Nick", ajuda(x.nick_manda ? `É com ele que entra no ${marca.nome}, e o mesmo vale nos sistemas.` : `É com ele que entra no ${marca.nome}. Nos sistemas, vale o de lá.`), link("Trocar o nick", daPessoa(x.id, "/nick"), "linha"))}</div>
-        ${secao("Nos sistemas", x.sistemas.length === 0 ? h`<p>Ele não entra em nenhum.</p>` : h`<div class="lado">${x.sistemas.map(situacao)}</div>`, manda && formulario(`${RAIZ}/cadastro/de-novo`, [escondido("id", x.id), botao("Mandar de novo", "linha")], "acoes"))}</div>`,
+        ${!muda && secao("Este é você", h`<p>${soVer}</p>`)}
+        ${secao("Pool", x.pool_manda ? h`<p><strong>${poolDe(x)}</strong></p>${ajuda("Vale em todos os sistemas dele.")}` : ajuda(x.liberado ? `O ${marca.nome} ainda não manda na pool dele: vale a de cada sistema.` : `Ele ainda não entrou pelo ${marca.nome}: vale a pool que está no sistema.`), muda && x.liberado && link(x.pool_manda ? "Mudar a pool" : "Escolher a pool", daPessoa(x.id, "/pool"), "linha"))}
+        ${secao("Nick", ajuda(x.nick_manda ? `É com ele que entra no ${marca.nome}, e o mesmo vale nos sistemas.` : `É com ele que entra no ${marca.nome}. Nos sistemas, vale o de lá.`), muda && link("Trocar o nick", daPessoa(x.id, "/nick"), "linha"))}</div>
+        ${secao("Nos sistemas", x.sistemas.length === 0 ? h`<p>Ele não entra em nenhum.</p>` : h`<div class="lado">${x.sistemas.map(situacao)}</div>`, muda && manda && formulario(`${RAIZ}/cadastro/de-novo`, [escondido("id", x.id), botao("Mandar de novo", "linha")], "acoes"))}</div>`,
     });
   });
   envio("/cadastro/de-novo", async (c, quem, f) => {
@@ -449,7 +462,7 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
       const par = x?.pool ? todas.find((p) => p.pares[s] === x.pool) : undefined;
       const nomeDeLa = x?.pool ? (nomes?.find((y) => y.ref === x.pool)?.nome ?? "uma pool sem nome") : null;
       const mesmoNick = x?.nick?.toLowerCase() === l.nick.toLowerCase();
-      const fora = l.pessoa_id === quem.id ? "É você: só outro dono traz a sua." : !x?.virou ? `No ${n}, ele não está entrando pelo ${marca.nome} agora.` : null;
+      const fora = l.pessoa_id === quem.id ? "É você, e ninguém traz a própria. Abra para ver como se faz." : !x?.virou ? `No ${n}, ele não está entrando pelo ${marca.nome} agora.` : null;
       const pool = l.pool_manda ? null : !nomeDeLa ? `Sem pool no ${n}. Escolha uma na página dele, se for o caso.` : par ? `Pool: ${nomeDeLa}, que aqui é ${par.nome}.` : `Pool: ${nomeDeLa}, que ainda não tem par aqui.`;
       const nick = l.nick_manda ? null : !x?.nick ? `Sem nick no ${n}.` : mesmoNick ? "Nick: o mesmo." : `Nick diferente: ${l.nick} aqui, ${x.nick} no ${n}. Escolha qual fica, na página dele.`;
       const traz = !fora && ((!l.pool_manda && par !== undefined) || (!l.nick_manda && mesmoNick));
@@ -467,7 +480,7 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
     responder(c.res, 200, {
       titulo: `Trazer do ${n}`,
       topo: POOLS,
-      corpo: h`${vao.length > 0 ? placa(`Trazer do ${n}`, guia(`A pool e o nick deles passam a ser os daqui. Nada muda no ${n} agora. É uma vez por pessoa.`), formulario(`${RAIZ}/trazer`, [vao.map((l) => h`<div class="campo">${opcao({ tipo: "checkbox", nome: `t_${l.pessoa_id}`, valor: "sim", texto: l.nick, marcada: true })}${textos(l)}</div>`), botao("Trazer os marcados"), link("Cancelar", POOLS.para, "linha")])) : solto(`Trazer do ${n}`, guia("Falta decidir algo em cada um antes."))}
+      corpo: h`${vao.length > 0 ? placa(`Trazer do ${n}`, guia(`A pool e o nick deles passam a ser os daqui, e valem em todos os sistemas deles. Nada muda no ${n} agora.`), formulario(`${RAIZ}/trazer`, [vao.map((l) => h`<div class="campo">${opcao({ tipo: "checkbox", nome: `t_${l.pessoa_id}`, valor: "sim", texto: l.nick, marcada: true })}${textos(l)}</div>`), botao("Trazer os marcados"), link("Cancelar", POOLS.para, "linha")])) : solto(`Trazer do ${n}`, guia("Falta decidir algo em cada um antes."))}
         ${ficam.length > 0 && secao("Falta decidir", h`<ul class="lista">${ficam.map((l) => h`<li><a class="linha" href="${daPessoa(l.pessoa_id)}"><span class="linha-topo"><span class="nick">${l.nick}</span><span class="ver">Abrir</span></span>${l.textos.map((t) => h`<span class="falta">${t}</span>`)}</a></li>`)}</ul>`)}`,
     });
   });

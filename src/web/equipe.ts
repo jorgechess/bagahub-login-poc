@@ -622,7 +622,7 @@ export function rotasDaEquipe(hub: PecasDoHub) {
           pessoa.trocar_senha && h`<p class="falta">Ainda não criou a senha dele.</p>`,
           ajuda(pessoa.id === quem.id ? "Troque a sua pela página da sua conta." : naoPode ? "Só um dono define uma provisória para ele." : "Para quem esqueceu a senha ou acha que outra pessoa sabe."),
         ], pessoa.id === quem.id ? link("Ir para a minha conta", "/conta", "creme") : !naoPode && link("Definir senha provisória", `/jogador/provisoria?id=${pessoa.id}`, "creme"))}
-        ${quem.papel === "dono" && pessoa.id !== quem.id && secao("Pool e nick", ajuda("Só um dono muda. Vale em todos os sistemas dele."), link("Abrir a pool e o nick", `/equipe-e-donos/cadastro?id=${pessoa.id}`, "creme"))}</div>
+        ${quem.papel === "dono" && secao("Pool e nick", ajuda(pessoa.id === quem.id ? "Ninguém muda os próprios. Aqui você vê como estão em cada sistema." : "Só um dono muda. Vale em todos os sistemas dele."), link(pessoa.id === quem.id ? "Ver a minha pool e o meu nick" : "Abrir a pool e o nick", `/equipe-e-donos/cadastro?id=${pessoa.id}`, "creme"))}</div>
         ${secao("O que a equipe fez", feito === null ? h`<p>Não consegui ler o histórico agora.</p>` : feito.length === 0 ? h`<p>Nada ainda.</p>` : h`<ul class="lista">${feito.map((l) => h`<li class="linha feito"><span>${l.frase}</span><time datetime="${l.em}">${quandoFoi(l.em).replace(", às", ",")}</time></li>`)}</ul>`)}</div>`,
     });
   });
