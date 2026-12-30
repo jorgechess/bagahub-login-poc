@@ -331,6 +331,7 @@ describe("a cópia inicial", () => {
 });
 
 describe("sair do grupo e voltar", () => {
+  const naLista = () => servidor<string | undefined>("select pessoa_id from public.copias_da_virada()");
   beforeEach(async () => {
     await ligar(ana, "b");
     await trocarPool(ana, azul);
@@ -347,10 +348,85 @@ describe("sair do grupo e voltar", () => {
     expect((await atos("cadastro_solto")).map((l) => [l.quem, l.alvo.pool, l.alvo.porque])).toEqual([[null, "Azul", "grupo"]]);
     expect(await tenta(trocarPool(ana, verde))).toBe("ainda_nao_entrou");
     expect(Number(await saiu())).toBe(v); // a resposta se perdeu e o sistema repete
-    // Voltou: entra na lista da cópia, e vem a pool que ela tem lá agora.
+    // Voltou: nada vai sozinho. Ela aparece em "Trazer", e só um dono confirma a pool que está lá agora.
     await um("select public.avisar_ligacao('a','chave-a',$1,$2,true)", [ana, contaA]);
-    expect(await servidor("select public.copiar_na_virada($1,$2,'la-verde','ana_nova')", [ana, contaA])).toEqual({ pool: "copiada", nick: "igual" });
-    expect((await linha()).pool).toBe("Verde");
+    expect(await naLista()).toBeUndefined();
+    expect(await servidor("select public.copiar_na_virada($1,$2,'la-verde','ana_nova')", [ana, contaA])).toBeNull();
+    expect(await linha()).toMatchObject({ pool: null, pm: false, nm: false });
+    expect(await como(cd, "select pessoa_id from public.cadastros_por_trazer()")).toBe(ana);
+    expect(await como(cd, "select public.trazer_cadastro($1,$2,'la-verde','ana_nova')", [ana, contaA])).toEqual({ pool: "copiada", nick: "igual" });
+    expect(await linha()).toMatchObject({ pool: "Verde", pm: true, nm: true, pd: true });
+  });
+  describe("a pool que um dono escolheu não é trocada sem um dono, e o B não ouve outra", () => {
+    beforeEach(async () => {
+      await como(cd, "select public.ligar_pool($1,'b','b-azul',null)", [azul]);
+      await como(cd, "select public.ligar_pool($1,'b','b-verde',null)", [verde]);
+      await servidor("select public.copiar_na_virada($1,$2,'la-verde','ana_nova')", [ana, contaA]); // a primeira virada, já resolvida: o dono tinha escolhido antes
+      expect((await ouve("b"))!.pool).toMatchObject({ situacao: "tem", ref: "b-azul", por_dono: true });
+    });
+    /** O que o vigia faria numa volta, com a origem respondendo Verde. */
+    const vigia = async () => (await naLista()) === undefined ? "ninguém na lista" : servidor("select public.copiar_na_virada($1,$2,'la-verde','ana_nova')", [ana, contaA]);
+    const mudou = async () => ({ hub: await linha(), nick: (await ouve("b"))!.nick, pool: (await ouve("b"))!.pool });
+    const PARADO = { hub: { nick: "ana_nova", pool: null, pm: false, nm: false, pd: false }, nick: { manda: false }, pool: { manda: false } }; // o B fica com a que tem
+    it("só com a chave do sistema-origem, quantas vezes for: saiu, voltou, e a cópia", async () => {
+      for (let i = 0; i < 2; i++) {
+        await saiu();
+        await comPapel("anon", {}, "select public.avisar_ligacao('a','chave-a',$1,$2,true)", [ana, contaA]);
+        expect(await vigia()).toBe("ninguém na lista");
+        expect(await mudou()).toEqual(PARADO);
+      }
+      expect(await atos("cadastro_copiado")).toEqual([]);
+    });
+    it("com a sessão da equipe: desligar a conta na origem, ligar de novo, e a pessoa entra", async () => {
+      for (const conta of [contaA, randomUUID()]) {
+        await como(ct, "select public.apagar_ligacao($1,'a')", [ana]);
+        await como(ct, "select public.ligar_conta($1,'a',$2)", [ana, conta]);
+        await um("select public.avisar_ligacao('a','chave-a',$1,$2,true)", [ana, conta]);
+        expect(await vigia()).toBe("ninguém na lista");
+        expect(await mudou()).toEqual(PARADO);
+      }
+      expect(await atos("cadastro_copiado")).toEqual([]);
+    });
+  });
+  it("quem já foi copiada uma vez também espera um dono na volta, mesmo que a cópia não tenha achado o que trazer", async () => {
+    for (const ref of ["la-azul", null]) {
+      const p = await pessoa(ref ? "bia_teste" : "caio_teste");
+      const conta = await ligar(p, "a");
+      const copiar = () => servidor("select public.copiar_na_virada($1,$2,$3,'outro_de_la')", [p, conta, ref]);
+      expect(await copiar()).toEqual({ pool: ref ? "copiada" : "sem_pool", nick: "diferente" });
+      await comPapel("anon", {}, "select public.cadastro_saiu('a','chave-a',$1)", [p]);
+      await um("select public.avisar_ligacao('a','chave-a',$1,$2,true)", [p, conta]);
+      expect(await copiar()).toBeNull();
+    }
+  });
+  it("a marca não se apaga, nem por quem escreve direto na tabela; e quem saiu antes de qualquer cópia ainda tem a dela", async () => {
+    await db.query("update pessoas set copia_feita = false where id = $1", [ana]);
+    expect(await um("select copia_feita from pessoas where id = $1", [ana])).toBe(true);
+    const bia = await pessoa("bia_teste");
+    const conta = await ligar(bia, "a");
+    await comPapel("anon", {}, "select public.cadastro_saiu('a','chave-a',$1)", [bia]);
+    await um("select public.avisar_ligacao('a','chave-a',$1,$2,true)", [bia, conta]);
+    expect(await servidor("select public.copiar_na_virada($1,$2,'la-azul','bia_teste')", [bia, conta])).toEqual({ pool: "copiada", nick: "igual" });
+  });
+  it("sem origem definida, a saída de um sistema não solta ninguém, e a entrada não põe ninguém na lista", async () => {
+    await um("select public.definir_origem_do_cadastro(null)");
+    for (const s of ["a", "b"]) await saiu(s);
+    expect(await linha()).toMatchObject({ pool: "Azul", pm: true, nm: true });
+    expect(await atos("cadastro_solto")).toEqual([]);
+    const bia = await pessoa("bia_teste");
+    await ligar(bia, "a");
+    expect(await um("select count(*)::int from cadastros_a_copiar where pessoa_id = $1", [bia])).toBe(0);
+  });
+  it("entrar e sair prendem as linhas na mesma ordem: primeiro a pessoa, depois a ligação", async () => {
+    for (const f of ["avisar_ligacao", "cadastro_saiu"]) {
+      const corpo = await um<string>("select prosrc from pg_proc where proname = $1", [f]);
+      const pessoa = corpo.indexOf("perform 1 from pessoas where id = p_sub for update");
+      expect(pessoa, f).toBeGreaterThan(-1);
+      expect(corpo.search(/(from|update) contas_ligadas/), f).toBeGreaterThan(pessoa);
+    }
+    // A função mudou de lugar, e não de regra nem de quem a chama.
+    expect(await um("select public.avisar_ligacao('a','chave-a',$1,$2,true)", [ana, randomUUID()])).toBe(false);
+    await expect(um("select public.avisar_ligacao('a','errada',$1,$2,true)", [ana, contaA])).rejects.toThrow(/chave do sistema invalida/);
   });
   it("saiu em outro sistema: o Hub continua mandando, e só esquece o que aquele tinha respondido", async () => {
     const v = Number(await saiu("b"));
@@ -390,9 +466,12 @@ describe("sair do grupo e voltar", () => {
 it("o roteiro do dono único, como está escrito: muda a própria pool e o próprio nick pelo painel, anota e avisa os sistemas", async () => {
   await ligar(dono, "a");
   await semAvisos();
+  // Sozinho, ele ainda VÊ os próprios, com o motivo de uma recusa: é só leitura.
+  expect(await como<{ nick: string }>(cd, "select public.ver_cadastro($1)", [dono])).toMatchObject({ nick: "dono_teste", liberado: true });
   const texto = readFileSync(join(RAIZ, "roteiros", "equipe.md"), "utf8").replace(/\r\n/g, "\n").split("## 8. Dono único")[1]!;
-  const [daPool, doNick] = [...texto.matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]!);
+  const [daPool, doNick, deNovo] = [...texto.matchAll(/```sql\n([\s\S]*?)```/g)].map((x) => x[1]!);
   const rodar = async (c: string, de: Record<string, string>) => (await db.query(Object.entries(de).reduce((s, [k, v]) => s.replaceAll(k, v), c))).rows.length;
+  expect(await rodar(deNovo!, { "<nick>": "Dono_Teste" })).toBe(0); // o Hub ainda não manda
   expect(await rodar(daPool!, { "<nick>": "Dono_Teste", "<pool>": "não há" })).toBe(0);
   expect(await rodar(daPool!, { "<nick>": "Dono_Teste", "<pool>": "azul" })).toBe(1);
   expect(await rodar(doNick!, { "<nick novo>": "dono_novo", "<nick>": "dono_teste" })).toBe(1);
@@ -400,4 +479,7 @@ it("o roteiro do dono único, como está escrito: muda a própria pool e o próp
   expect(await avisos(dono)).toEqual(["a", "a"]);
   expect([(await atos("pool"))[0]!.alvo, (await atos("nick"))[0]!.alvo]).toMatchObject([{ de: null, para: "Azul", mandava: false }, { de: "dono_teste", para: "dono_novo" }]);
   expect((await ouve("a", dono))!.pool).toMatchObject({ ref: "la-azul" });
+  const v = await versao(dono);
+  expect(await rodar(deNovo!, { "<nick>": "dono_novo" })).toBe(1);
+  expect([await versao(dono) > v, await avisos(dono), (await atos("cadastro_de_novo")).length]).toEqual([true, ["a", "a", "a"], 1]);
 });

@@ -29,7 +29,8 @@ create table public.pools_nos_sistemas (
 );
 
 -- O sistema em que a pool e o nick moravam antes do Hub: o único de onde uma cópia é aceita, e o único que, quando a pessoa
--- sai do grupo, faz o Hub deixar de mandar. Só quem administra o painel escreve aqui.
+-- sai do grupo, faz o Hub deixar de mandar. Vazia, nada disso acontece: definir a origem é o primeiro passo da instalação. Só quem
+-- administra o painel escreve aqui.
 create table public.origem_do_cadastro (
   id         boolean primary key default true check (id),
   sistema_id text not null references public.sistemas (id)
@@ -40,6 +41,7 @@ alter table public.pessoas
   add column pool_manda_desde  timestamptz,                      -- nulo = o Hub ainda não manda na pool desta pessoa
   add column nick_manda_desde  timestamptz,                      -- nulo = nem no nick: os sistemas não mexem no de lá
   add column pool_por_dono     boolean not null default false,   -- foi um dono que fez ESTA troca de pool?
+  add column copia_feita       boolean not null default false,   -- o Hub já mandou, ou já copiou: sozinho, nunca mais. Não se apaga
   add column cadastro_versao   bigint not null default 0,        -- cresce a cada mudança de pool ou nick
   add column cadastro_mudou_em timestamptz,
   add constraint pessoas_pool_so_quando_manda check (pool_manda_desde is not null or (pool_id is null and not pool_por_dono));
@@ -58,12 +60,13 @@ create table public.cadastros_nos_sistemas (
   pessoa_id  uuid not null references public.pessoas (id) on delete cascade,
   sistema_id text not null references public.sistemas (id),
   versao     bigint not null,
-  situacao   text not null check (situacao in ('aplicado','nick_repetido','nick_reservado','pool_sem_par','pool_nao_existe','precisa_de_dono','ainda_nao_virou','antigo','nao_usa')),
+  situacao   text not null check (situacao in ('aplicado','nick_repetido','nick_reservado','pool_sem_par','pool_nao_existe','precisa_de_dono','sem_perfil','ainda_nao_virou','antigo','nao_usa')),
   em         timestamptz not null default now(),
   primary key (pessoa_id, sistema_id)
 );
 
--- Quem acabou de virar no sistema-origem: falta trazer a pool de lá, uma vez. Só o próprio banco põe alguém aqui.
+-- Quem acabou de virar no sistema-origem pela primeira vez: falta trazer a pool de lá. Só o próprio banco põe alguém aqui, e nunca
+-- quem tem pessoas.copia_feita.
 create table public.cadastros_a_copiar (
   pessoa_id uuid primary key references public.pessoas (id) on delete cascade,
   desde     timestamptz not null default now()
@@ -119,9 +122,12 @@ create trigger soltar_nick_sem_uso before delete on public.pessoas for each row 
 
 -- Mudou a pool, o nick ou quem manda neles, por onde for: número novo e um aviso a cada sistema da pessoa. O número é a hora em
 -- milissegundos, ou um a mais que o anterior, como na senha: continua crescendo depois de restaurar uma cópia do Hub.
+-- E a marca: se o Hub manda, ou mandava, em algo desta pessoa, fica anotado para sempre. É o que faz a cópia sozinha ser uma só, por
+-- mais que ela saia do grupo e volte, ou que a ligação seja desfeita e refeita.
 create function public.cadastro_mudou() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
+  new.copia_feita := old.copia_feita or new.copia_feita or coalesce(new.pool_manda_desde, new.nick_manda_desde, old.pool_manda_desde, old.nick_manda_desde) is not null;
   if (new.nick, new.pool_id, new.pool_manda_desde, new.pool_por_dono, new.nick_manda_desde, new.cadastro_versao)
      is not distinct from (old.nick, old.pool_id, old.pool_manda_desde, old.pool_por_dono, old.nick_manda_desde, old.cadastro_versao) then
     return new;
@@ -170,10 +176,11 @@ begin
     if old.conta_ref is not null and old.sistema_id = origem() then perform parar_de_mandar(old.pessoa_id, old.sistema_id, 'ligacao'); end if;
     return null;
   end if;
-  -- A primeira entrada da pessoa pelo Hub neste sistema.
+  -- A pessoa entrou pelo Hub neste sistema: pela primeira vez, ou de volta. Na volta ninguém copia sozinho: ela aparece em "Trazer",
+  -- e um dono confirma. Senão, quem controla o sistema-origem, ou desfaz e refaz a ligação, mudaria a pool dela em todos os outros.
   if old.ligado_em is null and new.ligado_em is not null then
     if new.sistema_id = origem() then
-      insert into cadastros_a_copiar (pessoa_id) select id from pessoas where id = new.pessoa_id and (pool_manda_desde is null or nick_manda_desde is null)
+      insert into cadastros_a_copiar (pessoa_id) select id from pessoas where id = new.pessoa_id and not copia_feita
         on conflict (pessoa_id) do nothing;
     end if;
     insert into fila_avisos (sistema_id, pessoa_id, tipo)
@@ -182,6 +189,37 @@ begin
   return null;
 end $$;
 create trigger ligacao_mudou_o_cadastro after update or delete on public.contas_ligadas for each row execute function public.ligacao_mudou_o_cadastro();
+
+-- A mesma de antes, prendendo a linha da pessoa ANTES da ligação, como fazem todas as outras (exigir_poder_sobre, cadastro_saiu). Em
+-- ordem contrária, a entrada e a saída da mesma pessoa, juntas, ficariam uma esperando a outra.
+create or replace function public.avisar_ligacao(p_sistema text, p_chave text, p_sub uuid, p_conta_ref text, p_entrou boolean default false)
+returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  c contas_ligadas%rowtype;
+begin
+  if not chave_confere(p_sistema, p_chave) then
+    raise exception 'chave do sistema invalida' using errcode = '28000';
+  end if;
+  perform 1 from pessoas where id = p_sub for update;
+  select * into c from contas_ligadas where pessoa_id = p_sub and sistema_id = p_sistema for update;
+  if not found or c.estado = 'recusada' or coalesce(p_conta_ref, '') = '' then
+    return false;
+  end if;
+  if c.estado = 'a_criar' and c.conta_ref is null and not p_entrou then
+    update contas_ligadas set conta_ref = p_conta_ref, estado = 'confirmada'
+      where pessoa_id = p_sub and sistema_id = p_sistema;
+    return true;
+  end if;
+  if c.estado = 'confirmada' and c.conta_ref = p_conta_ref then
+    if p_entrou then
+      update contas_ligadas set ligado_em = coalesce(ligado_em, now())
+        where pessoa_id = p_sub and sistema_id = p_sistema;
+    end if;
+    return true;
+  end if;
+  return false;
+end $$;
 
 -- 3. As portas dos sistemas ----------------------------------------------------------------------------------------
 
@@ -258,8 +296,9 @@ begin
   return true;
 end $$;
 
--- A pessoa saiu do grupo do Hub naquele sistema: quem manda no nick e na pool, lá, volta a ser ele. Se é o sistema-origem (ou
--- nenhum foi escolhido), o Hub também deixa de mandar, em todos: na volta, vale o que estiver lá, e não o que o Hub guardava.
+-- A pessoa saiu do grupo do Hub naquele sistema: quem manda no nick e na pool, lá, volta a ser ele. Se é o sistema-origem, o
+-- Hub também deixa de mandar, em todos: na volta, vale o que estiver lá, e não o que o Hub guardava. Se não é, ou se nenhuma origem
+-- foi definida, o Hub continua mandando.
 -- Devolve o número até onde tudo o que o Hub disse antes já não vale. Nulo = o Hub não conhece a pessoa.
 create function public.cadastro_saiu(p_sistema text, p_chave text, p_sub uuid) returns bigint
 language plpgsql security definer set search_path = public as $$
@@ -274,7 +313,7 @@ begin
   update contas_ligadas set ligado_em = null where pessoa_id = p_sub and sistema_id = p_sistema and ligado_em is not null;
   if not found then return (select cadastro_versao - 1 from pessoas where id = p_sub); end if;   -- já sabia, ou nunca entrou
   delete from cadastros_nos_sistemas where pessoa_id = p_sub and sistema_id = p_sistema;
-  if coalesce(origem(), p_sistema) = p_sistema then perform parar_de_mandar(p_sub, p_sistema, 'grupo'); end if;
+  if origem() = p_sistema then perform parar_de_mandar(p_sub, p_sistema, 'grupo'); end if;
   update pessoas set cadastro_versao = cadastro_versao + 1 where id = p_sub returning cadastro_versao - 1 into v;
   return v;
 end $$;
@@ -459,7 +498,8 @@ begin
   return copiar_cadastro(p_pessoa, p_conta, p_ref, p_nick, true);
 end $$;
 
--- De quem acaba de virar, o vigia do Hub traz sozinho. Só quem o banco pôs na lista, e uma vez.
+-- De quem acaba de virar, o vigia do Hub traz sozinho. Só quem o banco pôs na lista, e uma vez na vida: a marca fica mesmo que não
+-- houvesse o que trazer. Depois disso, só um dono, com trazer_cadastro.
 create function public.copias_da_virada() returns table (pessoa_id uuid, sistema_id text, conta_ref text)
 language sql stable security definer set search_path = public as $$
   select x.pessoa_id, c.sistema_id, c.conta_ref from cadastros_a_copiar x join contas_ligadas c on c.pessoa_id = x.pessoa_id and c.sistema_id = origem()
@@ -468,10 +508,15 @@ language sql stable security definer set search_path = public as $$
 $$;
 create function public.copiar_na_virada(p_pessoa uuid, p_conta text, p_ref text, p_nick text) returns jsonb
 language plpgsql security definer set search_path = public as $$
+declare
+  r jsonb;
 begin
+  perform 1 from pessoas where id = p_pessoa for update;
   delete from cadastros_a_copiar where pessoa_id = p_pessoa;
   if not found then return null; end if;
-  return copiar_cadastro(p_pessoa, p_conta, p_ref, p_nick, false);
+  r := copiar_cadastro(p_pessoa, p_conta, p_ref, p_nick, false);
+  update pessoas set copia_feita = true where id = p_pessoa and not copia_feita;
+  return r;
 exception when sqlstate 'PT409' then
   return null;   -- perdeu o acesso, ou a conta mudou, neste instante: continua na lista, e copias_da_virada só a mostra se voltar
 end $$;
@@ -519,7 +564,8 @@ language sql stable security definer set search_path = public as $$
   select exists (select 1 from nicks_usados where nick = lower(p_nick));
 $$;
 
--- Só no painel do banco: de que sistema vem a cópia. Nulo = de nenhum.
+-- Só no painel do banco: de que sistema vem a cópia. Nulo = de nenhum. É o primeiro passo, antes de abrir a primeira pessoa: sem isso
+-- nenhuma cópia acontece, e a saída do grupo não solta ninguém.
 create function public.definir_origem_do_cadastro(p_sistema text) returns text
 language plpgsql security definer set search_path = public as $$
 begin

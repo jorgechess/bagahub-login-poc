@@ -171,3 +171,12 @@ Vale o mesmo do roteiro 7: com dois donos, um faz o do outro, na tela. Sozinho, 
      update public.pessoas set nick = '<nick novo>', nick_manda_desde = coalesce(nick_manda_desde, now()) where lower(nick) = lower('<nick>') returning id, nick)
    insert into public.auditoria (o_que, alvo) select 'nick', jsonb_build_object('pessoa', ato.id, 'de', antes.nick, 'para', ato.nick) from ato join antes using (id) returning alvo;
    ```
+
+3. **Mandar de novo,** depois de resolver o motivo de uma recusa. O motivo está na sua página, em `/jogador`, "Ver a minha pool e o meu nick". Se o Hub ainda não manda nos seus, não devolve linha: faça antes o 1 ou o 2.
+
+   ```sql
+   with ato as (
+     update public.pessoas set cadastro_versao = cadastro_versao + 1
+       where lower(nick) = lower('<nick>') and (pool_manda_desde is not null or nick_manda_desde is not null) returning id)
+   insert into public.auditoria (o_que, alvo) select 'cadastro_de_novo', jsonb_build_object('pessoa', id) from ato returning alvo;
+   ```
