@@ -6,7 +6,7 @@
 
 **Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
-1. As migrações, na ordem do nome, até `20261230000001_freio_por_endereco.sql` (no Hub, há mais uma: `20261231000001_telas_do_dono.sql`): as do Hub antes das de qualquer sistema.
+1. As migrações, na ordem do nome, até `20270101000001_pool_e_nick.sql` (no Hub há mais que nos sistemas): as do Hub antes das de qualquer sistema.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
 
    | Onde | Segredo | O que é |
