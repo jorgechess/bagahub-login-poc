@@ -75,6 +75,12 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
     }
     return nav;
   }
+  /** Viram sem origem definida: ninguém entra na lista da cópia. O Hub do teste também tem um vigia, a cada 30 segundos, e ele copiaria. */
+  async function virarAntesDaOrigem(...quem: PessoaDaTela[]): Promise<void> {
+    await sql("select public.definir_origem_do_cadastro(null)");
+    for (const p of quem) await vira(p, "a");
+    await sql("select public.definir_origem_do_cadastro('a')");
+  }
   const quemJoga = async (nick: string, conta: Partial<Record<Sistema, "de sempre" | "nova">> = { a: "de sempre", b: "de sempre" }) => {
     const p = await m.pessoa(nick, { conta });
     if (conta.a === "de sempre") await m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [await contaEm("a", p), la.a.Norte]);
@@ -154,13 +160,15 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
   it("uma conta que o sistema não consegue ler não segura a cópia das outras", async () => {
     await poolNoHub("Azul", { a: "Norte de lá" });
     const [ana, bia] = [await quemJoga("ana_teste"), await quemJoga("bia_teste")];
-    for (const p of [ana, bia]) await vira(p, "a");
     const ruim = await contaEm("a", ana);
     m.S.a.tropeco = (c, corpo) => (c.endsWith("/rpc/cadastro_da_conta") && corpo.p_user === ruim ? new Response("{}", { status: 500 }) : null);
+    for (const p of [ana, bia]) await vira(p, "a");
     await vigiaDoHub().vigiar();
+    await ate(async () => (await noHub(bia)).pm, true);
     expect([await noHub(ana), await noHub(bia)]).toMatchObject([{ pm: false, nm: false }, { pool: "Azul", pm: true, nm: true }]);
     m.S.a.tropeco = null;
     await vigiaDoHub().vigiar(); // a que falhou continuou na lista
+    await ate(async () => (await noHub(ana)).pm, true);
     expect(await noHub(ana)).toMatchObject({ pool: "Azul", pm: true, nm: true });
   });
 
@@ -339,8 +347,7 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
     const ana = await quemJoga("ana_teste");
     const bia = await quemJoga("bia_teste");
     const caio = await quemJoga("caio_teste");
-    for (const p of [ana, bia, caio]) await vira(p, "a");
-    await m.H.db.exec("delete from cadastros_a_copiar"); // viraram antes de esta peça existir
+    await virarAntesDaOrigem(ana, bia, caio);
     await m.S.a.db.query("update perfis set nick = 'bia_de_la' where id = $1", [await contaEm("a", bia)]);
     await m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [await contaEm("a", caio), la.a.Sul]);
     await poolNoHub("Azul", { a: "Norte de lá" });
@@ -371,10 +378,9 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
       await poolNoHub("Azul", { a: "Norte de lá" });
       await poolNoHub("Verde", { a: "Sul de lá" });
       const [ana, bia] = [await quemJoga("ana_teste"), await quemJoga("bia_teste")];
-      for (const p of [ana, bia]) await vira(p, "a");
-      await m.H.db.exec("delete from cadastros_a_copiar");
+      await virarAntesDaOrigem(ana, bia);
       const v = await abrir(`${D}/trazer`);
-      expect(lido(v).match(/Pool: Norte de lá, que aqui é Azul\./g)).toHaveLength(2);
+      expect(lido(v)).toMatch(/(Pool: Norte de lá, que aqui é Azul\. Nick: o mesmo\.).*\1/);
       return { ana, bia, v, conta: await contaEm("a", ana) };
     }
     const NADA = { pool: null, pm: false, nm: false };
