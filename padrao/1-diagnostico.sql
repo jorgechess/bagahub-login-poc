@@ -226,6 +226,7 @@ begin
     (95, 'quem_mais_entra', 'Existe aplicativo, robô, planilha ou script que lê o banco ou entra com uma conta? Com que tipo de chave (pública ou de serviço)? Não cole a chave.'),
     (96, 'esquemas_da_api', 'Em Project Settings > Data API, quais esquemas estão expostos? (O pacote acrescenta hub_login à lista.)'),
     (97, 'troca_de_email', 'Alguma tela ou rotina muda o e-mail de uma conta (por exemplo, ao trocar o nick)?'),
+    (89, 'pool_e_nick', 'Em que tabela e coluna ficam o nick e a pool (ou grupo, ou time) de cada pessoa? Algum ponto do código dá permissão a alguém SÓ pelo nick (uma lista de nicks, por exemplo)? Quais?'),
     (98, 'copia', 'Há cópia de segurança diária? De que hora é a última, e alguém já restaurou uma?')
   ) q (n, item, texto) loop
     saida := saida || jsonb_build_object('n', r.n, 'grupo', 'perguntas', 'item', r.item, 'situacao', 'pergunta', 'medida', null, 'o_que_fazer', r.texto);

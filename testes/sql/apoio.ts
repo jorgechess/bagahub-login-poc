@@ -126,13 +126,21 @@ export const migracaoDasSessoes = (qual: "hub" | "sistema-a" | "sistema-b") => r
 export const migracaoDoFreio = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20261230000001_freio_por_endereco.sql"), "utf8");
 export const migracaoDaTrava = () => readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261228000001_trava_da_equipe.sql"), "utf8");
 
-/** O Hub como ele passa a se instalar: as oito migrações. */
+export const migracaoDoCadastro = (qual: "hub" | "sistema-a" | "sistema-b") => readFileSync(join(RAIZ, qual, "supabase", "migrations", "20270101000001_pool_e_nick.sql"), "utf8");
+/** Do sistema, só o modelo: as tabelas e as funções que cada um escreve. O resto o pacote já traz. */
+const modeloDoCadastro = () => {
+  const m = migracaoDoCadastro("sistema-a");
+  return m.slice(m.indexOf("-- >>> O QUE É DESTE SISTEMA"), m.indexOf("-- >>> PARTE COMUM"));
+};
+
+/** O Hub como ele passa a se instalar: as nove migrações. */
 export async function bancoDoHub(): Promise<PGlite> {
   const db = await bancoDoHubAntesDaTrava();
   await db.exec(migracaoDaTrava());
   await db.exec(migracaoDasSessoes("hub"));
   await db.exec(migracaoDoFreio("hub"));
   await db.exec(readFileSync(join(RAIZ, "hub", "supabase", "migrations", "20261231000001_telas_do_dono.sql"), "utf8"));
+  await db.exec(migracaoDoCadastro("hub"));
   return db;
 }
 export async function bancoDoHubAntesDaTrava(): Promise<PGlite> {
@@ -158,7 +166,8 @@ export async function bancoDoPacote(todosViraram = false): Promise<PGlite> {
     grant select on public.perfis, public.registros, public.linha_de_base to authenticated; grant all on all tables in schema public to service_role;
     create table auth.mfa_amr_claims (session_id uuid, authentication_method text, updated_at timestamptz);`);
   await db.exec(readFileSync(join(RAIZ, "padrao", "2-instalar.sql"), "utf8"));
-  await db.exec(`select hub_login.configurar('a', 'contas.interno.test', 'coluna', 'public.perfis', 'id', 'nick'); select hub_login.por_trava('public.perfis'), hub_login.por_trava('public.registros');
+  await db.exec(modeloDoCadastro());
+  await db.exec(`select hub_login.usar_cadastro('public.gravar_cadastro_daqui'); select hub_login.configurar('a', 'contas.interno.test', 'coluna', 'public.perfis', 'id', 'nick'); select hub_login.por_trava('public.perfis'), hub_login.por_trava('public.registros');
     set search_path = hub_login, public;`);
   if (todosViraram) await db.exec(TODA_CONTA_NASCE_VIRADA.replace("search_path = public", "search_path = hub_login"));
   const nossos = (await db.query<{ n: string }>("select proname n from pg_proc where pronamespace = 'hub_login'::regnamespace union select relname from pg_class where relnamespace = 'hub_login'::regnamespace")).rows.map((l) => l.n);
@@ -191,7 +200,7 @@ export async function sessaoDaEquipe(db: PGlite, pessoa: string): Promise<Record
   return { sub: pessoa, role: "authenticated", session_id: sessao, aal: "aal2" };
 }
 
-/** O sistema como ele passa a se instalar: as cinco migrações, e nenhuma conta liberada. */
+/** O sistema como ele passa a se instalar: as seis migrações, e nenhuma conta liberada. */
 export async function bancoComConvivencia(): Promise<PGlite> {
   if (mundo.pacote) return bancoDoPacote();
   const db = await bancoSemMigracao();
@@ -200,6 +209,7 @@ export async function bancoComConvivencia(): Promise<PGlite> {
   await db.exec(migracaoDoVigia("sistema-a"));
   await db.exec(migracaoDasSessoes("sistema-a"));
   await db.exec(migracaoDoFreio("sistema-a"));
+  await db.exec(migracaoDoCadastro("sistema-a"));
   return db;
 }
 

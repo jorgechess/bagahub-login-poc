@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
-import { SOBE_UM_BANCO, bancoSemMigracao, migracao, migracaoDaConvivencia, migracaoDoVigia } from "../sql/apoio.ts";
+import { SOBE_UM_BANCO, bancoSemMigracao, migracao, migracaoDaConvivencia, migracaoDoCadastro, migracaoDoVigia } from "../sql/apoio.ts";
 import { DOMINIO_DO_HUB, conteudo, diagnosticar, doPadrao, embaralhada, estrutura, mundo, type Mundo } from "./mundos.ts";
 
 const K = embaralhada("K");
@@ -29,7 +29,7 @@ describe("o pacote é o SQL já testado", () => {
   let m: Mundo;
   beforeAll(async () => {
     prova = await bancoSemMigracao();
-    await prova.exec(migracao("sistema-a") + migracaoDaConvivencia() + migracaoDoVigia("sistema-a"));
+    await prova.exec(migracao("sistema-a") + migracaoDaConvivencia() + migracaoDoVigia("sistema-a") + migracaoDoCadastro("sistema-a"));
     m = await mundo("liga");
     expect(await m.instalar()).toBeNull();
   });
@@ -39,13 +39,13 @@ describe("o pacote é o SQL já testado", () => {
   const NOVAS = ["achar_conta", "conferir_instalacao", "configurar", "endereco_reservado", "ensaio_a_seco", "nome_da_conta", "por_trava", "tirar_trava", "travas"];
   it("função por função: o corpo, os parâmetros e o poder são os mesmos, menos nas oito da lista", async () => {
     const [de, para] = [await funcoes(prova, "public"), await funcoes(m.db, "hub_login")];
-    expect([...de.keys()].filter((n) => !para.has(n))).toEqual(["gancho_antes_de_criar"]);
+    expect([...de.keys()].filter((n) => !para.has(n)).sort()).toEqual(["gancho_antes_de_criar", "gravar_cadastro_daqui", "nick_serve_aqui"]); // as duas últimas são o modelo: cada sistema escreve as dele
     expect([...para.keys()].filter((n) => !de.has(n)).sort()).toEqual(NOVAS);
     expect([...de].filter(([n, f]) => para.has(n) && para.get(n)!.corpo !== f.corpo).map(([n]) => n).sort()).toEqual(MUDARAM);
     expect([...de].filter(([n, f]) => para.has(n) && para.get(n)!.resto !== f.resto).map(([n]) => n)).toEqual([]);
   });
   it("tabela por tabela: colunas, limites, gatilhos e RLS são os mesmos, menos as de exemplo e a de configuração", async () => {
-    const deExemplo = /\b(perfis|registros|linha_de_base)\b/;
+    const deExemplo = /\b(perfis|registros|linha_de_base|pools_daqui|nicks_com_permissao)\b/;
     const [de, para] = [await tabelas(prova, "public"), await tabelas(m.db, "hub_login")];
     expect(para.filter((x) => !/hub_config|ao_trocar_email/.test(x))).toEqual(de.filter((x) => !deExemplo.test(x)));
   });
@@ -226,6 +226,39 @@ describe("os comandos do LEIA", SOBE_UM_BANCO, () => {
     await m.db.exec("update hub_login.hub_convivencia set estado = 'virou'");
     await rodar(bloco("select user_id, hub_login"));
     expect(await m.um("select hub_login.situacao_da_conta($1)", [ana])).toBe("bloqueada");
+  });
+  it("pool e nick: a função do modelo, como está escrita, liga, grava os dois ou nenhum, e a desinstalação sai limpa com ela lá", async () => {
+    const m = await mundo("clube");
+    await m.db.exec("set role instalador; create table public.quadras (id uuid primary key default gen_random_uuid()); alter table public.quadras enable row level security; alter table public.socios add column pool_id uuid; reset role");
+    const [ana] = [await m.conta("ana", { senha: K }), await m.conta("bia", { senha: K })];
+    const quadra = await m.um<string>("insert into quadras default values returning id");
+    const modelo = bloco("create function public.gravar_cadastro").replaceAll("tabela_de_perfis", "public.socios").replaceAll("tabela_de_pools", "public.quadras");
+    await m.db.exec(`set role instalador; ${modelo}; reset role`);
+    const foto = await estrutura(m.db);
+    await m.instalar();
+    await m.painel("select hub_login.configurar('c', $1, 'coluna', 'public.socios', 'id', 'nick')", [DOMINIO_DO_HUB]);
+    await m.servidor("gravar_estado_do_hub", ana, P, true, null, null, "aviso", true, 1);
+    await m.db.query("insert into hub_login.hub_convivencia (user_id, estado) values ($1, 'virou')", [ana]);
+    const aplicar = (versao: number, nick: string, ref: string) => m.servidor<string>("aplicar_cadastro", ana, P, JSON.stringify({ versao, nick: { manda: true, valor: nick }, pool: { manda: true, situacao: "tem", ref, por_dono: true } }));
+    const dela = () => m.linhas("select nick, pool_id from socios where id = $1", [ana]);
+    expect(await aplicar(5, "ana_nova", quadra)).toBe("nao_usa"); // vem parado
+    const [liga, soNick, desliga] = bloco("select hub_login.usar_cadastro('public.gravar_cadastro');").trim().split("\n");
+    await m.painel(liga!);
+    expect(await aplicar(5, "BIA", quadra)).toBe("nick_repetido");
+    expect(await aplicar(6, "ana_nova", randomUUID())).toBe("pool_nao_existe");
+    expect(await dela()).toEqual([{ nick: "ana", pool_id: null }]);
+    expect(await aplicar(7, "ana_nova", quadra)).toBe("aplicado");
+    expect(await dela()).toEqual([{ nick: "ana_nova", pool_id: quadra }]);
+    expect((await m.linhas<{ item: string; situacao: string }>("select * from hub_login.conferir_instalacao()")).at(-1)).toEqual({ item: "pool e nick vindos do Hub", situacao: "ligado, por public.gravar_cadastro" });
+    expect(await m.painel(soNick!)).toBe("ligado");
+    expect(await m.painel(desliga!)).toBe("desligado");
+    await m.painel(liga!);
+    await m.servidor("tirar_do_grupo", ana, "ativa");
+    await m.db.exec("update hub_login.hub_convivencia set mudou_em = now() - interval '2 hours', saiu_em = null");
+    await m.db.exec(`set hub.gancho_desligado = 'sim'; ${doPadrao("3-desinstalar.sql")}`);
+    await m.db.exec(doPadrao("4-apagar-o-que-sobrou.sql"));
+    expect(await estrutura(m.db)).toEqual(foto);
+    expect(await dela()).toEqual([{ nick: "ana_nova", pool_id: quadra }]); // o valor fica
   });
   it("emergência e depois repor: a entrada pelo Hub só reabre passados os 6 minutos; o login de sempre não espera", async () => {
     const { m, ana } = await comAlguem();

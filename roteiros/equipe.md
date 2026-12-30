@@ -146,3 +146,28 @@ Ninguém mexe no próprio acesso pelo Hub. Com dois donos, um faz o do outro. En
    ```
 
 O sistema fica sabendo sozinho em até 1 minuto. Conta que já existia nele ainda precisa ser aberta para o Hub, como a de qualquer jogador (roteiro 1). **Se você está na lista do time do sistema, ela não pode ser aberta:** ele recusa, e você segue no login de sempre, que é o que deixa o time agir com o Hub fora do ar. Se você ainda usa o login de sempre dele, a retirada no Hub não vale lá: retire também no próprio sistema.
+
+## 8. Dono único: a própria pool e o próprio nick
+
+Vale o mesmo do roteiro 7: com dois donos, um faz o do outro, na tela. Sozinho, é no painel do banco **do Hub**, e só depois de você já ter entrado pelo Hub no sistema. Cada comando devolve uma linha; **se não devolver nenhuma, nada mudou.** Os sistemas são avisados sozinhos.
+
+1. **A pool.** `<pool>` é o nome dela na lista do Hub:
+
+   ```sql
+   with antes as (
+     select p.id, p.pool_manda_desde is not null as mandava, o.nome as pool from public.pessoas p left join public.pools o on o.id = p.pool_id where lower(p.nick) = lower('<nick>')),
+   ato as (
+     update public.pessoas set pool_id = o.id, pool_manda_desde = coalesce(pool_manda_desde, now()), pool_por_dono = true
+       from public.pools o where lower(nick) = lower('<nick>') and lower(o.nome) = lower('<pool>') and o.ativa
+       returning pessoas.id, o.nome as pool)
+   insert into public.auditoria (o_que, alvo) select 'pool', jsonb_build_object('pessoa', ato.id, 'de', antes.pool, 'para', ato.pool, 'mandava', antes.mandava) from ato join antes using (id) returning alvo;
+   ```
+
+2. **O nick.** Ele muda como você entra no Hub. Pelo painel ninguém pergunta antes aos sistemas: confira em cada um se o nick novo está livre e se não dá permissão a mais.
+
+   ```sql
+   with antes as (select id, nick from public.pessoas where lower(nick) = lower('<nick>')),
+   ato as (
+     update public.pessoas set nick = '<nick novo>', nick_manda_desde = coalesce(nick_manda_desde, now()) where lower(nick) = lower('<nick>') returning id, nick)
+   insert into public.auditoria (o_que, alvo) select 'nick', jsonb_build_object('pessoa', ato.id, 'de', antes.nick, 'para', ato.nick) from ato join antes using (id) returning alvo;
+   ```

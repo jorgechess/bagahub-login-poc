@@ -26,7 +26,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   for (const db of [sis, hub]) await db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, chave_de_fora = null, dia_certo = null");
   await sis.exec("delete from auth.users; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = null, armou = false, acertado = null, limpeza_em = null; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_reserva set encerrada_em = null");
-  await hub.exec("delete from fila_avisos; delete from hub_vigia_dos_sistemas; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.users; delete from sistemas");
+  await hub.exec("delete from fila_avisos; delete from hub_vigia_dos_sistemas; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from auth.users; delete from sistemas");
 });
 
 describe("os arquivos", () => {

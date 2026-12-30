@@ -184,6 +184,7 @@ select * from hub_login.pessoas_no_grupo();                    -- quem está abe
 select hub_login.liberar_para_o_hub('<conta>');                -- abrir. 'sem_configuracao': falta o item 3 do passo 2
 select hub_login.retirar_local('<conta>');                     -- retirar neste sistema, já
 select hub_login.liberar_retirada_local('<conta>');            -- devolver
+select hub_login.cadastro_da_conta('<conta>');                 -- quem manda no nick e na pool dela agora
 ```
 
 **Tirar do grupo.** Pergunte antes à equipe do Hub se a pessoa está ativa lá:
@@ -220,6 +221,71 @@ select hub_login.limpar_identidades_estranhas();
 ```
 
 A última linha registra a volta (o vigia também faz isso, a cada volta dele). **A entrada pelo Hub só reabre uns 6 minutos depois do registro.** O login de sempre não espera. Quando `conferir_instalacao()` disser `de_pe`: ensaie a seco, ligue o gancho e, por último, cadastre o Hub de novo.
+
+## Pool e nick
+
+**É opcional, e vem parado.** Sem ligar, o sistema responde ao Hub "não uso", e o login funciona igual. Ligue depois do passo 3, com a conta de teste.
+
+**O que passa a acontecer.** Um dono do Hub muda a pool ou o nick de alguém lá, e o sistema recebe. Só em quem **já virou**, e só quando o Hub **manda** naquele campo. Enquanto ninguém decidiu no Hub, ele responde "ainda não mando nisto", e o pacote não toca em nada.
+
+**1. Escreva a função que grava.** As tabelas são de vocês, então ela também é. O pacote decide quando chamar, e desfaz tudo o que ela gravou se a resposta não for `aplicado`. Troque os nomes:
+
+```sql
+create function public.gravar_cadastro(p_conta uuid, p_muda_nick boolean, p_nick text, p_muda_pool boolean, p_pool text, p_por_dono boolean) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_muda_nick then
+    -- O nick novo dá alguma permissão aqui que ela não tinha? Confira antes: return 'nick_reservado';
+    update tabela_de_perfis set nick = p_nick where id = p_conta;   -- repetido: o índice único recusa, e o pacote traduz
+  end if;
+  if p_muda_pool then
+    -- Ela cuida de outros (mentor, admin), a pool é outra, e não foi um dono que escolheu? return 'precisa_de_dono';
+    if p_pool is not null and not exists (select 1 from tabela_de_pools where id::text = p_pool) then return 'pool_nao_existe'; end if;
+    update tabela_de_perfis set pool_id = p_pool::uuid where id = p_conta;   -- nulo = sem pool, escolhido no Hub
+  end if;
+  return 'aplicado';
+end $$;
+revoke execute on function public.gravar_cadastro(uuid, boolean, text, boolean, text, boolean) from public, anon, authenticated;
+```
+
+- **O papel de ninguém entra nela.** Nem crie pool: a que não existe é recusada.
+- **O nick precisa de um índice único** que não diferencie maiúsculas. É a última palavra quando dois pedidos chegam juntos.
+- **Nick que é o começo do e-mail interno:** mude só o nome na tabela, e não o e-mail da conta. O pacote recusa a troca de e-mail de quem está no grupo. A tela da reserva tem de achar a conta pelo nome da tabela.
+- **O `revoke` do fim é obrigatório.** Sem ele, qualquer pessoa logada chamaria a função pela API. `usar_cadastro` confere e recusa.
+
+**2. Ligue,** no painel:
+
+```sql
+select hub_login.usar_cadastro('public.gravar_cadastro');          -- o nick e a pool
+select hub_login.usar_cadastro('public.gravar_cadastro', false);   -- só o nick: o sistema não tem pool
+select hub_login.usar_cadastro(null);                              -- desligar: os valores ficam, e voltam a ser daqui
+```
+
+**3. No servidor do site,** o modelo é `src/web/sistema.ts` com `src/vigia/sistema.ts` (`aplicarCadastro` e `dizerSaida`):
+
+| Quando | O que fazer |
+|---|---|
+| O aviso do Hub chega (`/api/hub/aviso`) e o estado foi gravado como `gravado`, com a pessoa ativa | `aplicar_cadastro(conta, pessoa, cadastro)`, com o campo `cadastro` da resposta do Hub, inteiro. Conte a resposta ao Hub: `dizer_cadastro(sistema, chave, pessoa, versao, situacao)`. Falhou contar, ou `aplicar_cadastro` deu erro: devolva 503 ou 500, e o Hub repete |
+| A resposta é `nao_manda` | Não conte nada |
+| A resposta é `falta_dizer_saida` | Diga a saída (linha de baixo), pergunte o estado de novo e aplique de novo |
+| A pessoa saiu do grupo | `saidas_por_dizer()` lista quem. Para cada uma, chame no Hub `cadastro_saiu(sistema, chave, pessoa)` e guarde o número com `saida_dita(pessoa, número)`. O vigia também faz isso |
+| A pessoa entra pelo Hub | Diga a saída dela, se houver, **antes** de `avisar_ligacao`. Depois, aplique o cadastro. Erro aqui não barra a entrada |
+| O Hub pergunta (`/api/hub/pools` e `/api/hub/cadastro`) | Duas rotas de leitura, com o segredo do Hub: a lista de pools (`ref` e `nome`), e o nick e a pool das contas perguntadas, com `cadastro_da_conta`. Com `nick_novo`, diga em `aceita` se ele serve: `livre`, `nick_repetido` ou `nick_reservado` |
+| O time edita alguém | Onde `cadastro_da_conta` diz `nick_do_hub` ou `pool_do_hub`, trave o campo, na tela **e no servidor**, com "isto muda no Hub" |
+| O time exclui uma pool | Recuse se ela é o par de uma do Hub: a equipe do Hub desfaz o par antes |
+
+**O que `aplicar_cadastro` responde,** e que o dono vê no Hub:
+
+| Resposta | O que quer dizer |
+|---|---|
+| `aplicado` | O nick e a pool estão como o Hub disse |
+| `nick_repetido`, `nick_reservado`, `pool_nao_existe`, `precisa_de_dono` | A função de vocês recusou. Nada mudou, nem o outro campo |
+| `pool_sem_par` | O Hub ainda não sabe qual é a pool equivalente aqui. Nada mudou |
+| `ainda_nao_virou` | Quem manda nesta conta é o sistema |
+| `antigo` | Já se aplicou algo mais novo. O Hub voltou de uma cópia? |
+| `nao_usa` | Não foi ligado |
+
+**Quem sai do grupo:** o último valor fica, e o sistema volta a mandar na hora. Na volta, nada do que o Hub guardava antes entra: vale o que estiver aqui.
 
 ## O vigia
 
@@ -276,6 +342,7 @@ A última linha registra a volta (o vigia também faz isso, a cada volta dele). 
 | **As rotas que o Hub chama** | `/api/hub/aviso`, `/senha`, `/senha/antes`, `/existe`, `/situacoes`, `/conta`, `/nick`. O modelo é `src/web/sistema.ts`; o pacote já traz as funções do banco. Para achar contas, `achar_conta`, `nome_da_conta` e `existe_conta`, no lugar da tabela de nicks da prova |
 | **A conferência a cada entrada e a cada minuto** | No servidor. Tela que fica aberta lendo direto do banco chama uma rota que confira, a cada 2 ou 3 minutos |
 | **A tela da segunda etapa** | Onde quem é do time liga o código do celular e o confirma. Sem ela ninguém entra na lista do time (passo 3, item 4) |
+| **A pool e o nick** | Se vierem do Hub: a função que grava, duas rotas de leitura e os campos travados. Está em "Pool e nick", acima |
 | **As telas do time** | Abrir, tirar, retirar, devolver, reserva. Cada ato anotado |
 | **Onde o servidor lê com a chave de serviço** | A trava não alcança. Confira a pessoa antes de ler |
 | **Funções e visões que passam por fora da trava** | As que o diagnóstico listou: a primeira linha confere `hub_login.acesso_valido()` |
@@ -285,7 +352,7 @@ No código, chame as funções pelo esquema: `supabase.schema('hub_login').rpc('
 
 ## O que mudou em relação à prova
 
-O pacote é o SQL já testado (as três primeiras migrações de `sistema-a/`), noutro esquema. Um teste compara função por função. O que mudou na lógica:
+O pacote é o SQL já testado (as três primeiras migrações de `sistema-a/`, e a parte comum da `20270101000001_pool_e_nick.sql`), noutro esquema. Um teste compara função por função. O que mudou na lógica:
 
 | Função | O que mudou | Por quê |
 |---|---|---|
@@ -296,6 +363,8 @@ O pacote é o SQL já testado (as três primeiras migrações de `sistema-a/`), 
 | `liberar_para_o_hub` e `registrar_conta_do_hub` | Recusam enquanto o sistema não foi configurado | Sem os dados do sistema, o domínio do Hub não fica reservado |
 | `acesso_valido` | Id de conta que não é uuid: nega, em vez de dar erro | Tokens de outro serviço |
 | `existe_conta` | Procura o nome onde `configurar` disse | Na prova, a tabela era fixa |
+
+A parte "Pool e nick" (`usar_cadastro`, `aplicar_cadastro`, `cadastro_ao_sair`, `saidas_por_dizer`, `saida_dita` e `cadastro_da_conta`) é a mesma da prova, linha por linha. O que cada sistema escreve ficou de fora.
 
 Saiu: as tabelas de exemplo, as ordens que tiravam permissão de tudo em `public`, o gancho que recusava toda conta nova, e as sessões das páginas (são do site da prova). A instalação confere permissões por leitura, em vez de testar numa conta de verdade. E para se já houver alguém ligado a `custom:hub`; na prova, essas contas viravam.
 
@@ -321,6 +390,7 @@ Aqui o Auth é imitado. Cada linha abaixo passou em memória, e ainda pode falha
 | O tempo real continua chegando depois da trava | **Não** |
 | Instalar com gente entrando ao mesmo tempo: quem espera, quem falha, e a desistência com o banco ocupado | **Não** |
 | Pôr e tirar a trava em `storage.objects`, que tem outro dono | **Não** |
+| A pool e o nick chegando do Hub, com a função do próprio sistema gravando | **Não** |
 
 **O menor ensaio que fecha isso,** com sistemas inventados:
 

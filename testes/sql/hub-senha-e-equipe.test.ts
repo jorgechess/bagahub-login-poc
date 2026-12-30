@@ -51,7 +51,7 @@ beforeAll(async () => {
   await db.query("insert into sistemas (id, nome, client_id, chave_hash) values ('a','A',gen_random_uuid(),$1), ('b','B',gen_random_uuid(),$2)", [hashDaChave("chave-a"), hashDaChave("chave-b")]);
 });
 beforeEach(async () => {
-  await db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.users; delete from auth.sessions");
+  await db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from auth.users; delete from auth.sessions");
   dono = await pessoa("dono_teste", "dono");
   time = await pessoa("time_teste", "equipe");
   ana = await pessoa("ana_teste");

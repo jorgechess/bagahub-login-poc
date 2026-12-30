@@ -27,7 +27,7 @@ describe("o número da conta, por todo caminho que o grava", () => {
     await sistemas(db);
   });
   beforeEach(async () => {
-    await db.exec("delete from contas_ligadas; delete from pessoas; delete from auth.users");
+    await db.exec("delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from auth.users");
     [ana, bia] = [await pessoa(db, "ana_teste"), await pessoa(db, "bia_teste")];
   });
   const avisar = async (p: string, conta: string) => (await db.query<{ ok: boolean }>("select public.avisar_ligacao('a', 'chave', $1, $2) as ok", [p, conta])).rows[0]!.ok;

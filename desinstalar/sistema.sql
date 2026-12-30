@@ -75,6 +75,12 @@ drop function if exists
   public.vigia_de_fora_dia(text, boolean), public.vigia_de_fora_esquecer(text, jsonb), public.vigia_nova_chave(), public.hub_respondeu(uuid), public.queda_falhou(uuid), public.queda_aberta(), public.queda_proximas(),
   public.queda_acertou(uuid, uuid), public.queda_acabou(uuid), public.vigia_limpeza(), public.vigia_medir();
 
+-- A pool e o nick vindos do Hub. O valor que cada conta tem fica. As tabelas e as funções que são do sistema (o modelo) também.
+drop trigger if exists cadastro_ao_sair on public.hub_convivencia;
+drop table if exists public.hub_cadastro, public.hub_cadastro_config;
+drop function if exists public.usar_cadastro(text, boolean), public.aplicar_cadastro(uuid, uuid, jsonb), public.cadastro_ao_sair(), public.saidas_por_dizer(uuid),
+  public.saida_dita(uuid, bigint), public.cadastro_da_conta(uuid);
+
 -- As sessões das páginas. Quem estava dentro entra de novo.
 drop table if exists public.paginas_guardados, public.paginas_sessoes, public.paginas_vezes, public.paginas_freio;
 drop function if exists
