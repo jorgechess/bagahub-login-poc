@@ -124,6 +124,28 @@ describe("aplicar", () => {
   });
 });
 
+describe("a conta sem perfil, e a pool que sai", () => {
+  it("conta virada sem linha no perfil: responde 'sem_perfil', e não 'aplicado'; com o perfil criado, o mesmo número entra", async () => {
+    const c = { versao: 10, nick: nick("ana_nova"), pool: pool(verde) };
+    await db.query("delete from perfis where id = $1", [ana]);
+    for (const x of [c, { ...c, nick: NAO }, { ...c, pool: NAO }]) expect(await aplicar(x)).toBe("sem_perfil");
+    expect(await um("select count(*)::int from perfis where id = $1", [ana])).toBe(0);
+    expect((await daConta()).situacao).toBe("sem_perfil");
+    await db.query("insert into perfis (id, nick) values ($1, 'ana_teste')", [ana]);
+    expect(await aplicar(c)).toBe("aplicado");
+    expect(await perfil()).toEqual({ nick: "ana_nova", pool: "Verde" });
+  });
+  it("excluir uma pool: não, se o Hub manda em alguém dela, nem se há gente; vazia, sai", async () => {
+    const excluir = (p: string) => servidor<string>("select public.excluir_pool_daqui($1)", [p]);
+    await aplicar({ versao: 10, nick: NAO, pool: pool(verde) }); // o Hub manda na pool da ana
+    expect([await excluir(verde), await excluir(azul)]).toEqual(["manda_o_hub", "tem_gente"]); // na azul está a bia, que é daqui
+    await db.query("update perfis set pool_id = null where id = $1", [bia]);
+    expect([await excluir(azul), await excluir(azul)]).toEqual(["excluida", "nao_existe"]);
+    expect((await perfil()).pool).toBe("Verde");
+    for (const papel of ["anon", "authenticated"]) expect(await um("select has_function_privilege($1, 'public.excluir_pool_daqui(uuid)', 'execute')", [papel])).toBe(false);
+  });
+});
+
 describe("ordem e repetição", () => {
   it("o repetido não grava de novo; o atrasado não passa por cima", async () => {
     await aplicar({ versao: 10, nick: nick("ana_nova"), pool: pool(verde) });
@@ -213,6 +235,10 @@ describe("ligar e desligar", () => {
     await db.exec("create or replace function public.gravar_aberta(uuid, boolean, text, boolean, text, boolean) returns text language sql as $$ select 'aplicado' $$; grant execute on function public.gravar_aberta(uuid, boolean, text, boolean, text, boolean) to authenticated");
     await expect(um("select public.usar_cadastro('public.gravar_aberta')")).rejects.toThrow(/qualquer pessoa poderia chamar/);
     expect(await aplicar({ versao: 10, nick: nick("ana_nova"), pool: NAO })).toBe("aplicado"); // continua a de antes
+  });
+  it("recusa a função em que ainda falta escrever uma conferência", async () => {
+    await db.exec("create or replace function public.gravar_pela_metade(uuid, boolean, text, boolean, text, boolean) returns text language plpgsql as $$ begin /* FALTA ADAPTAR */ return 'aplicado'; end $$; revoke execute on function public.gravar_pela_metade(uuid, boolean, text, boolean, text, boolean) from public, anon, authenticated");
+    await expect(um("select public.usar_cadastro('public.gravar_pela_metade')")).rejects.toThrow(/NÃO LIGADO: a função ainda tem "FALTA ADAPTAR"/);
   });
   it("ninguém logado chama nada daqui, nem a função que grava; a chave do servidor não chama a que grava nem liga e desliga", async () => {
     const pode = async (papel: string, f: string) => um<boolean>("select bool_or(has_function_privilege($1, oid, 'execute')) from pg_proc where proname = $2", [papel, f]);

@@ -130,7 +130,7 @@ export const migracaoDoCadastro = (qual: "hub" | "sistema-a" | "sistema-b") => r
 /** Do sistema, só o modelo: as tabelas e as funções que cada um escreve. O resto o pacote já traz. */
 const modeloDoCadastro = () => {
   const m = migracaoDoCadastro("sistema-a");
-  return m.slice(m.indexOf("-- >>> O QUE É DESTE SISTEMA"), m.indexOf("-- >>> PARTE COMUM"));
+  return m.slice(m.indexOf("-- >>> O QUE É DESTE SISTEMA"), m.indexOf("-- >>> PARTE COMUM")).replaceAll("public.cadastro_da_conta", "hub_login.cadastro_da_conta");
 };
 
 /** O Hub como ele passa a se instalar: as nove migrações. */

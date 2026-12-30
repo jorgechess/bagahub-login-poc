@@ -2255,6 +2255,9 @@ begin
   if f is null or (select prorettype from pg_proc where oid = f) <> 'text'::regtype then
     raise exception 'NÃO LIGADO: a função não existe, ou não tem os parâmetros do modelo. Escreva com o esquema, como em public.gravar_cadastro.';
   end if;
+  if (select prosrc from pg_proc where oid = f) like '%FALTA ADAPTAR%' then
+    raise exception 'NÃO LIGADO: a função ainda tem "FALTA ADAPTAR". Escreva a conferência em cada um desses pontos e tire a marca.';
+  end if;
   if has_function_privilege('anon', f, 'execute') or has_function_privilege('authenticated', f, 'execute') then
     raise exception 'NÃO LIGADO: qualquer pessoa poderia chamar essa função pela API e mudar o nick e a pool de outra. Tire a permissão de public, anon e authenticated.';
   end if;
@@ -2272,7 +2275,7 @@ end $$;
 --   'antigo'             já se aplicou algo mais novo
 --   'falta_dizer_saida'  ela saiu do grupo e voltou, e o Hub ainda não soube da saída: diga primeiro (cadastro_saiu, no Hub)
 --   'pool_sem_par'       a pool não tem equivalente aqui
---   'nick_repetido' | 'nick_reservado' | 'pool_nao_existe' | 'precisa_de_dono'   a função do sistema recusou
+--   'nick_repetido' | 'nick_reservado' | 'pool_nao_existe' | 'precisa_de_dono' | 'sem_perfil'   a função do sistema recusou
 create function hub_login.aplicar_cadastro(p_user uuid, p_sub uuid, p_cadastro jsonb) returns text
 language plpgsql security definer set search_path = hub_login, pg_temp as $$
 declare
@@ -2329,7 +2332,7 @@ begin
       when unique_violation then r := 'nick_repetido';
       when foreign_key_violation or invalid_text_representation then r := 'pool_nao_existe';
     end;
-    if r is null or r not in ('aplicado', 'nick_repetido', 'nick_reservado', 'pool_nao_existe', 'precisa_de_dono') then
+    if r is null or r not in ('aplicado', 'nick_repetido', 'nick_reservado', 'pool_nao_existe', 'precisa_de_dono', 'sem_perfil') then
       raise exception 'A função % respondeu algo que não é do combinado.', c.funcao;
     end if;
   end if;

@@ -31,6 +31,7 @@ $$;
 --   p_muda_nick, p_muda_pool  o que o Hub manda agora. Falso = não toque
 --   p_pool                    o identificador da pool DAQUI. Nulo = tire a pool
 --   p_por_dono                foi um dono do Hub que escolheu esta pool
+-- Conta sem linha no perfil: diz que não achou. "Aplicado" sem gravar nada faria o Hub mostrar como igual o que não está.
 -- O papel de ninguém entra aqui.
 create function public.gravar_cadastro_daqui(p_user uuid, p_muda_nick boolean, p_nick text, p_muda_pool boolean, p_pool text, p_por_dono boolean) returns text
 language plpgsql security definer set search_path = public as $$
@@ -39,6 +40,7 @@ declare
   serve text;
 begin
   select * into p from perfis where id = p_user for update;
+  if not found then return 'sem_perfil'; end if;
   if p_muda_nick then
     serve := nick_serve_aqui(p_user, p_nick);
     if serve <> 'livre' then return serve; end if;
@@ -52,8 +54,22 @@ begin
   return 'aplicado';
 end $$;
 
-revoke execute on function public.nick_serve_aqui(uuid, text), public.gravar_cadastro_daqui(uuid, boolean, text, boolean, text, boolean) from public, anon, authenticated, service_role;
-grant execute on function public.nick_serve_aqui(uuid, text) to service_role;
+-- O time daqui exclui uma pool. O sistema não sabe quais são par de uma do Hub, mas sabe em quem o Hub manda: se alguém assim está
+-- nela, não exclui. 'excluida' | 'manda_o_hub' | 'tem_gente' | 'nao_existe'. A linha presa segura quem estiver entrando nela agora.
+create function public.excluir_pool_daqui(p_pool uuid) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  perform 1 from pools_daqui where id = p_pool for update;
+  if not found then return 'nao_existe'; end if;
+  if exists (select 1 from perfis p where p.pool_id = p_pool and (public.cadastro_da_conta(p.id) ->> 'pool_do_hub')::boolean) then return 'manda_o_hub'; end if;
+  if exists (select 1 from perfis p where p.pool_id = p_pool) then return 'tem_gente'; end if;
+  delete from pools_daqui where id = p_pool;
+  return 'excluida';
+end $$;
+
+revoke execute on function public.nick_serve_aqui(uuid, text), public.gravar_cadastro_daqui(uuid, boolean, text, boolean, text, boolean), public.excluir_pool_daqui(uuid)
+  from public, anon, authenticated, service_role;
+grant execute on function public.nick_serve_aqui(uuid, text), public.excluir_pool_daqui(uuid) to service_role;
 
 -- <<< FIM DO QUE É DESTE SISTEMA ----------------------------------------------------------------------------------------
 
@@ -94,6 +110,9 @@ begin
   if f is null or (select prorettype from pg_proc where oid = f) <> 'text'::regtype then
     raise exception 'NÃO LIGADO: a função não existe, ou não tem os parâmetros do modelo. Escreva com o esquema, como em public.gravar_cadastro.';
   end if;
+  if (select prosrc from pg_proc where oid = f) like '%FALTA ADAPTAR%' then
+    raise exception 'NÃO LIGADO: a função ainda tem "FALTA ADAPTAR". Escreva a conferência em cada um desses pontos e tire a marca.';
+  end if;
   if has_function_privilege('anon', f, 'execute') or has_function_privilege('authenticated', f, 'execute') then
     raise exception 'NÃO LIGADO: qualquer pessoa poderia chamar essa função pela API e mudar o nick e a pool de outra. Tire a permissão de public, anon e authenticated.';
   end if;
@@ -111,7 +130,7 @@ end $$;
 --   'antigo'             já se aplicou algo mais novo
 --   'falta_dizer_saida'  ela saiu do grupo e voltou, e o Hub ainda não soube da saída: diga primeiro (cadastro_saiu, no Hub)
 --   'pool_sem_par'       a pool não tem equivalente aqui
---   'nick_repetido' | 'nick_reservado' | 'pool_nao_existe' | 'precisa_de_dono'   a função do sistema recusou
+--   'nick_repetido' | 'nick_reservado' | 'pool_nao_existe' | 'precisa_de_dono' | 'sem_perfil'   a função do sistema recusou
 create function public.aplicar_cadastro(p_user uuid, p_sub uuid, p_cadastro jsonb) returns text
 language plpgsql security definer set search_path = public as $$
 declare
@@ -168,7 +187,7 @@ begin
       when unique_violation then r := 'nick_repetido';
       when foreign_key_violation or invalid_text_representation then r := 'pool_nao_existe';
     end;
-    if r is null or r not in ('aplicado', 'nick_repetido', 'nick_reservado', 'pool_nao_existe', 'precisa_de_dono') then
+    if r is null or r not in ('aplicado', 'nick_repetido', 'nick_reservado', 'pool_nao_existe', 'precisa_de_dono', 'sem_perfil') then
       raise exception 'A função % respondeu algo que não é do combinado.', c.funcao;
     end if;
   end if;

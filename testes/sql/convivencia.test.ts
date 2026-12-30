@@ -1218,7 +1218,7 @@ describe("o desligamento inteiro, com gente retirada, na ordem escrita", () => {
       expect(await um("select banned_until = '2099-01-01' from auth.users where id = $1", [doTime])).toBe(true);
       // sobra a lista de quem segue bloqueado, que ninguém logado lê, os dois ganchos neutros, e o que é do sistema
       expect((await db.query<{ t: string }>("select tablename t from pg_tables where schemaname = 'public' order by 1")).rows.map((l) => l.t)).toEqual(["hub_auditoria", "hub_bloqueio", "linha_de_base", "nicks_com_permissao", "perfis", "pools_daqui", "registros"]);
-      expect((await db.query<{ f: string }>("select proname f from pg_proc where pronamespace = 'public'::regnamespace order by 1")).rows.map((l) => l.f)).toEqual(["gancho_antes_de_criar", "gancho_token", "gravar_cadastro_daqui", "nick_serve_aqui"]);
+      expect((await db.query<{ f: string }>("select proname f from pg_proc where pronamespace = 'public'::regnamespace order by 1")).rows.map((l) => l.f)).toEqual(["excluir_pool_daqui", "gancho_antes_de_criar", "gancho_token", "gravar_cadastro_daqui", "nick_serve_aqui"]);
       expect((await db.query("select user_id from hub_bloqueio")).rows.length).toBe(2);
       expect((await como(db, "authenticated", aberta.claims, "select * from hub_bloqueio")).erro).toMatch(/permission denied/);
       expect((await db.query("select 1 from pg_trigger where tgname like 'hub_%'")).rows.length).toBe(0);

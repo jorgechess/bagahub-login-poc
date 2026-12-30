@@ -130,7 +130,7 @@ Uma conta inventada, sem dado de ninguém. É aqui que entram as peças do site 
    Essas contas ficam no login de sempre.
 5. **Vigia.** Ligue-o como está em "O vigia", mais abaixo.
 6. **Só agora** cadastre o Hub como provedor `custom:hub`, com o que a equipe do Hub mandar.
-7. No Hub, a equipe confirma qual é a conta de teste e dá o acesso. No sistema, abra a conta ("Comandos do time").
+7. **A pool e o nick virão do Hub?** Antes de abrir qualquer conta, a equipe do Hub define lá de que sistema eles são copiados ("Pool e nick", item 1). No Hub, ela confirma qual é a conta de teste e dá o acesso. No sistema, abra a conta ("Comandos do time").
 8. Entre com ela, ligue ao Hub, crie a senha nova e use.
 
 **Deu certo quando:**
@@ -228,18 +228,46 @@ A última linha registra a volta (o vigia também faz isso, a cada volta dele). 
 
 **O que passa a acontecer.** Um dono do Hub muda a pool ou o nick de alguém lá, e o sistema recebe. Só em quem **já virou**, e só quando o Hub **manda** naquele campo. Enquanto ninguém decidiu no Hub, ele responde "ainda não mando nisto", e o pacote não toca em nada.
 
-**1. Escreva a função que grava.** As tabelas são de vocês, então ela também é. O pacote decide quando chamar, e desfaz tudo o que ela gravou se a resposta não for `aplicado`. Troque os nomes:
+**1. Primeiro, no Hub: de onde vem a cópia.** A equipe do Hub roda, uma vez, no painel do banco **dele**, antes de a primeira pessoa virar:
+
+```sql
+select public.definir_origem_do_cadastro('<código do sistema onde a pool e o nick estão certos hoje>');
+```
+
+- **Sem isso, nada é copiado,** e a saída de alguém do grupo não faz o Hub parar de mandar. Quem virar antes não é copiado depois: um dono traz, na tela "Trazer".
+- **A cópia sozinha é uma por pessoa, na primeira virada.** Quem sai do grupo da origem e volta não é copiado de novo: aparece em "Trazer", e um dono confirma.
+
+**2. Escreva a função que grava.** As tabelas são de vocês, então ela também é. O pacote decide quando chamar, e desfaz tudo o que ela gravou se a resposta não for `aplicado`. Troque os nomes das tabelas e escreva as **duas travas** marcadas com `FALTA ADAPTAR`. Enquanto a marca estiver lá, `usar_cadastro` recusa a função; e trava que responde nulo dá erro, em vez de deixar passar.
 
 ```sql
 create function public.gravar_cadastro(p_conta uuid, p_muda_nick boolean, p_nick text, p_muda_pool boolean, p_pool text, p_por_dono boolean) returns text
 language plpgsql security definer set search_path = public as $$
+declare
+  nick_de_hoje    text;
+  pool_de_hoje    text;
+  nick_abre_algo  boolean;
+  cuida_de_outros boolean;
 begin
+  select nick, pool_id::text into nick_de_hoje, pool_de_hoje from tabela_de_perfis where id = p_conta for update;
+  if not found then return 'sem_perfil'; end if;   -- nunca 'aplicado' sem ter onde gravar
+
+  -- TRAVA 1. O nick novo, sozinho, dá alguma permissão aqui? Olhe TODOS os lugares que dão algo a um nick.
+  --   Exemplo: nick_abre_algo := exists (select 1 from tabela_de_nicks where lower(nick) = lower(p_nick));
+  --   Nenhum nick dá nada no sistema de vocês: false.
+  nick_abre_algo := null;    -- FALTA ADAPTAR
+  -- TRAVA 2. A pessoa cuida de outros aqui (mentor, admin)? Com outra pool, passaria a cuidar de outros.
+  --   Exemplo: cuida_de_outros := exists (select 1 from tabela_de_perfis where id = p_conta and papel in ('mentor', 'admin'));
+  --   Ninguém cuida de ninguém: false.
+  cuida_de_outros := null;   -- FALTA ADAPTAR
+
   if p_muda_nick then
-    -- O nick novo dá alguma permissão aqui que ela não tinha? Confira antes: return 'nick_reservado';
+    if nick_abre_algo is null then raise exception 'gravar_cadastro: a trava 1, do nick, não respondeu.'; end if;
+    if nick_abre_algo and lower(nick_de_hoje) is distinct from lower(p_nick) then return 'nick_reservado'; end if;
     update tabela_de_perfis set nick = p_nick where id = p_conta;   -- repetido: o índice único recusa, e o pacote traduz
   end if;
-  if p_muda_pool then
-    -- Ela cuida de outros (mentor, admin), a pool é outra, e não foi um dono que escolheu? return 'precisa_de_dono';
+  if p_muda_pool and pool_de_hoje is distinct from p_pool then
+    if cuida_de_outros is null then raise exception 'gravar_cadastro: a trava 2, da pool, não respondeu.'; end if;
+    if cuida_de_outros and p_por_dono is not true then return 'precisa_de_dono'; end if;
     if p_pool is not null and not exists (select 1 from tabela_de_pools where id::text = p_pool) then return 'pool_nao_existe'; end if;
     update tabela_de_perfis set pool_id = p_pool::uuid where id = p_conta;   -- nulo = sem pool, escolhido no Hub
   end if;
@@ -248,12 +276,13 @@ end $$;
 revoke execute on function public.gravar_cadastro(uuid, boolean, text, boolean, text, boolean) from public, anon, authenticated;
 ```
 
+- **O sistema não tem pool?** Tire da função tudo o que fala dela, e a trava 2.
 - **O papel de ninguém entra nela.** Nem crie pool: a que não existe é recusada.
 - **O nick precisa de um índice único** que não diferencie maiúsculas. É a última palavra quando dois pedidos chegam juntos.
 - **Nick que é o começo do e-mail interno:** mude só o nome na tabela, e não o e-mail da conta. O pacote recusa a troca de e-mail de quem está no grupo. A tela da reserva tem de achar a conta pelo nome da tabela.
 - **O `revoke` do fim é obrigatório.** Sem ele, qualquer pessoa logada chamaria a função pela API. `usar_cadastro` confere e recusa.
 
-**2. Ligue,** no painel:
+**3. Ligue,** no painel:
 
 ```sql
 select hub_login.usar_cadastro('public.gravar_cadastro');          -- o nick e a pool
@@ -261,7 +290,7 @@ select hub_login.usar_cadastro('public.gravar_cadastro', false);   -- só o nick
 select hub_login.usar_cadastro(null);                              -- desligar: os valores ficam, e voltam a ser daqui
 ```
 
-**3. No servidor do site,** o modelo é `src/web/sistema.ts` com `src/vigia/sistema.ts` (`aplicarCadastro` e `dizerSaida`):
+**4. No servidor do site,** o modelo é `src/web/sistema.ts` com `src/vigia/sistema.ts` (`aplicarCadastro` e `dizerSaida`):
 
 | Quando | O que fazer |
 |---|---|
@@ -272,7 +301,9 @@ select hub_login.usar_cadastro(null);                              -- desligar: 
 | A pessoa entra pelo Hub | Diga a saída dela, se houver, **antes** de `avisar_ligacao`. Depois, aplique o cadastro. Erro aqui não barra a entrada |
 | O Hub pergunta (`/api/hub/pools` e `/api/hub/cadastro`) | Duas rotas de leitura, com o segredo do Hub: a lista de pools (`ref` e `nome`), e o nick e a pool das contas perguntadas, com `cadastro_da_conta`. Com `nick_novo`, diga em `aceita` se ele serve: `livre`, `nick_repetido` ou `nick_reservado` |
 | O time edita alguém | Onde `cadastro_da_conta` diz `nick_do_hub` ou `pool_do_hub`, trave o campo, na tela **e no servidor**, com "isto muda no Hub" |
-| O time exclui uma pool | Recuse se ela é o par de uma do Hub: a equipe do Hub desfaz o par antes |
+| O time exclui uma pool | Recuse se há nela alguém em quem o Hub manda na pool (`cadastro_da_conta(conta) ->> 'pool_do_hub'`). O exemplo é `excluir_pool_daqui`, na migração `20270101000001_pool_e_nick.sql` de `sistema-a` |
+
+**Excluir uma pool, com ela vazia.** O sistema não sabe quais das pools dele são par de uma do Hub. Antes, peça a um dono do Hub para desfazer o par, em Pools. Se alguém esquecer, nada se perde: o Hub mostra que o par não existe mais, e quem for posto nela lá volta como `pool_nao_existe`.
 
 **O que `aplicar_cadastro` responde,** e que o dono vê no Hub:
 
@@ -280,12 +311,15 @@ select hub_login.usar_cadastro(null);                              -- desligar: 
 |---|---|
 | `aplicado` | O nick e a pool estão como o Hub disse |
 | `nick_repetido`, `nick_reservado`, `pool_nao_existe`, `precisa_de_dono` | A função de vocês recusou. Nada mudou, nem o outro campo |
+| `sem_perfil` | A conta virou, mas não tem linha na tabela de vocês. Nada foi gravado. Crie a linha, e um dono manda de novo |
 | `pool_sem_par` | O Hub ainda não sabe qual é a pool equivalente aqui. Nada mudou |
 | `ainda_nao_virou` | Quem manda nesta conta é o sistema |
 | `antigo` | Já se aplicou algo mais novo. O Hub voltou de uma cópia? |
 | `nao_usa` | Não foi ligado |
 
-**Quem sai do grupo:** o último valor fica, e o sistema volta a mandar na hora. Na volta, nada do que o Hub guardava antes entra: vale o que estiver aqui.
+**Quem sai do grupo:** o último valor fica, e o sistema volta a mandar na hora. Na volta, nada do que o Hub guardava antes entra: vale o que estiver aqui. Na origem da cópia, o Hub para de mandar em todos, e um dono precisa confirmar a volta (item 1, acima).
+
+**Vai desinstalar o pacote?** Tire antes, do código de vocês, o que chama as funções dele, como a conferência de excluir uma pool: sem elas, daria erro.
 
 ## O vigia
 

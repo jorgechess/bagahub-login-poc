@@ -39,7 +39,7 @@ describe("o pacote é o SQL já testado", () => {
   const NOVAS = ["achar_conta", "conferir_instalacao", "configurar", "endereco_reservado", "ensaio_a_seco", "nome_da_conta", "por_trava", "tirar_trava", "travas"];
   it("função por função: o corpo, os parâmetros e o poder são os mesmos, menos nas oito da lista", async () => {
     const [de, para] = [await funcoes(prova, "public"), await funcoes(m.db, "hub_login")];
-    expect([...de.keys()].filter((n) => !para.has(n)).sort()).toEqual(["gancho_antes_de_criar", "gravar_cadastro_daqui", "nick_serve_aqui"]); // as duas últimas são o modelo: cada sistema escreve as dele
+    expect([...de.keys()].filter((n) => !para.has(n)).sort()).toEqual(["excluir_pool_daqui", "gancho_antes_de_criar", "gravar_cadastro_daqui", "nick_serve_aqui"]); // menos o gancho, são o modelo: cada sistema escreve as dele
     expect([...para.keys()].filter((n) => !de.has(n)).sort()).toEqual(NOVAS);
     expect([...de].filter(([n, f]) => para.has(n) && para.get(n)!.corpo !== f.corpo).map(([n]) => n).sort()).toEqual(MUDARAM);
     expect([...de].filter(([n, f]) => para.has(n) && para.get(n)!.resto !== f.resto).map(([n]) => n)).toEqual([]);
@@ -229,12 +229,17 @@ describe("os comandos do LEIA", SOBE_UM_BANCO, () => {
   });
   it("pool e nick: a função do modelo, como está escrita, liga, grava os dois ou nenhum, e a desinstalação sai limpa com ela lá", async () => {
     const m = await mundo("clube");
-    await m.db.exec("set role instalador; create table public.quadras (id uuid primary key default gen_random_uuid()); alter table public.quadras enable row level security; alter table public.socios add column pool_id uuid; reset role");
+    await m.db.exec("set role instalador; create table public.quadras (id uuid primary key default gen_random_uuid()); alter table public.quadras enable row level security; alter table public.socios add column pool_id uuid, add column mentor boolean not null default false; create table public.reservados (nick text primary key); alter table public.reservados enable row level security; reset role");
     const [ana] = [await m.conta("ana", { senha: K }), await m.conta("bia", { senha: K })];
     const quadra = await m.um<string>("insert into quadras default values returning id");
-    const modelo = bloco("create function public.gravar_cadastro").replaceAll("tabela_de_perfis", "public.socios").replaceAll("tabela_de_pools", "public.quadras");
-    await m.db.exec(`set role instalador; ${modelo}; reset role`);
+    const cru = bloco("create function public.gravar_cadastro").replaceAll("tabela_de_perfis", "public.socios").replaceAll("tabela_de_pools", "public.quadras");
+    // Primeiro colada como está; depois só sem as marcas, com as travas ainda nulas; e por fim adaptada, como o exemplo ao lado.
+    const semMarca = cru.replaceAll("-- FALTA ADAPTAR", "");
+    const modelo = semMarca.replace("nick_abre_algo := null;", "nick_abre_algo := exists (select 1 from public.reservados where lower(nick) = lower(p_nick));").replace("cuida_de_outros := null;", "cuida_de_outros := exists (select 1 from public.socios where id = p_conta and mentor);");
+    const por = (f: string) => m.db.exec(`set role instalador; ${f.replace("create function", "create or replace function")}; reset role`);
+    await por(modelo);
     const foto = await estrutura(m.db);
+    await por(cru);
     await m.instalar();
     await m.painel("select hub_login.configurar('c', $1, 'coluna', 'public.socios', 'id', 'nick')", [DOMINIO_DO_HUB]);
     await m.servidor("gravar_estado_do_hub", ana, P, true, null, null, "aviso", true, 1);
@@ -243,7 +248,23 @@ describe("os comandos do LEIA", SOBE_UM_BANCO, () => {
     const dela = () => m.linhas("select nick, pool_id from socios where id = $1", [ana]);
     expect(await aplicar(5, "ana_nova", quadra)).toBe("nao_usa"); // vem parado
     const [liga, soNick, desliga] = bloco("select hub_login.usar_cadastro('public.gravar_cadastro');").trim().split("\n");
+    await expect(m.painel(liga!)).rejects.toThrow(/NÃO LIGADO: a função ainda tem "FALTA ADAPTAR"/);
+    await por(semMarca);
     await m.painel(liga!);
+    await expect(aplicar(5, "ana_nova", quadra)).rejects.toThrow(/a trava 1, do nick, não respondeu/);
+    await expect(m.servidor("aplicar_cadastro", ana, P, JSON.stringify({ versao: 5, nick: { manda: false }, pool: { manda: true, situacao: "tem", ref: quadra } }))).rejects.toThrow(/a trava 2, da pool, não respondeu/);
+    expect(await dela()).toEqual([{ nick: "ana", pool_id: null }]);
+    await por(modelo);
+    await m.db.exec("insert into reservados values ('chefe'); update socios set mentor = true where nick = 'ana'");
+    expect(await aplicar(5, "Chefe", quadra)).toBe("nick_reservado");
+    expect(await m.servidor("aplicar_cadastro", ana, P, JSON.stringify({ versao: 5, nick: { manda: false }, pool: { manda: true, situacao: "tem", ref: quadra, por_dono: false } }))).toBe("precisa_de_dono");
+    const R = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"; // virou, e não tem linha na tabela do sistema
+    const semLinha = await m.um<string>("insert into auth.users (email) values ('rui@correio.test') returning id");
+    await m.db.query("delete from socios where id = $1", [semLinha]);
+    await m.servidor("gravar_estado_do_hub", semLinha, R, true, null, null, "aviso", true, 1);
+    await m.db.query("insert into hub_login.hub_convivencia (user_id, estado) values ($1, 'virou')", [semLinha]);
+    expect(await m.servidor("aplicar_cadastro", semLinha, R, JSON.stringify({ versao: 5, nick: { manda: true, valor: "rui_teste" }, pool: { manda: false } }))).toBe("sem_perfil");
+    await m.db.query("delete from auth.users where id = $1", [semLinha]);
     expect(await aplicar(5, "BIA", quadra)).toBe("nick_repetido");
     expect(await aplicar(6, "ana_nova", randomUUID())).toBe("pool_nao_existe");
     expect(await dela()).toEqual([{ nick: "ana", pool_id: null }]);
