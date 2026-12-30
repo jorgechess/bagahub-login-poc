@@ -81,7 +81,7 @@ describe("os vigias", { timeout: 40_000 }, () => {
       p.noAr = true;
       await p.db.exec("delete from hub_vigia_problema; update hub_vigia set vez = null, vez_ate = null, ultimo_sinal = null, voltas = 0, dia_certo = null, fora_em = null");
     }
-    await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from hub_vigia_dos_sistemas; delete from auth.users; delete from auth.sessions");
+    await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from hub_vigia_dos_sistemas; delete from auth.users; delete from auth.sessions");
     for (const s of ["a", "b"] as const) {
       await S[s].db.exec(`delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false, motivo = null, expira_em = null; update hub_queda set falhas = 0, primeira_falha = null, ultima_falha = null, no_ar_desde = null, por_acertar = null, armou = false, acertado = null; ${SQL_ADIANTA_A_VOLTA}`);
       expect((await cortar(s, false)).status).toBe(200);

@@ -40,7 +40,7 @@ describe("o servidor do sistema sobre o banco de verdade", { timeout: 30_000 }, 
     auth.tropeco = null;
     doHub.noAr = true;
     await sis.exec("delete from hub_auditoria; delete from auth.users; delete from auth.sessions; delete from hub_sessao");
-    await hub.exec("delete from pessoas; delete from auth.users");
+    await hub.exec("delete from pessoas; delete from nicks_usados; delete from auth.users");
     pessoa = (await hub.query<{ id: string }>("insert into auth.users (email) values ('nova_teste@contas.interno.test') returning id")).rows[0]!.id;
     await hub.query("insert into pessoas (id, nick) values ($1, 'nova_teste')", [pessoa]);
   });

@@ -6,6 +6,7 @@
 import { ehUuid, escaparIlike, nickValido } from "../lib/regras.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
 import type { PecasDaEquipe, PecasDoHub, Quem } from "./equipe.ts";
+import { rotasDoCadastro } from "./cadastro.ts";
 import { firme } from "./firme.ts";
 import type { Pessoa, Saida } from "./hub.ts";
 import { marca } from "./marca.ts";
@@ -67,6 +68,9 @@ export function rotasDosDonos(hub: PecasDoHub, equipe: PecasDaEquipe): void {
       if (quem) await fazer(c, quem, await c.corpo());
     });
 
+  // A pool e o nick de cada pessoa também são do dono, e moram em cadastro.ts.
+  rotasDoCadastro(hub, { pagina, envio, soUmDono });
+
   /** O que o banco mostra a esta sessão. Null: ela deixou de ser de um dono agora, e a resposta já foi dada. */
   async function ver(c: Ctx, id?: string): Promise<Membro[] | null> {
     const r = await firme(hub.comoAPessoa(c).rpc<Membro[]>("ver_equipe", id ? { p_pessoa: id } : {}));
@@ -127,7 +131,7 @@ export function rotasDosDonos(hub: PecasDoHub, equipe: PecasDaEquipe): void {
     responder(c.res, 200, {
       titulo: "Equipe",
       topo: { texto: "Jogadores", para: "/jogadores" },
-      corpo: h`<div class="cabeca">${solto("Equipe", null)}<div class="secao acoes">${link("Pôr alguém na equipe", `${LISTA}/por`)}</div></div>
+      corpo: h`<div class="cabeca">${solto("Equipe", null)}<div class="secao acoes">${link("Pôr alguém na equipe", `${LISTA}/por`)}${link("Pools", `${LISTA}/pools`, "linha")}</div></div>
         ${outrosDonos(todos, quem) === 0 && alertaSozinho}
         ${grupo("Esperando um dono", todos.filter((x) => x.espera), (x) => linha(x, `Ligou o código em ${quandoFoi(x.ligado_em!)}`, "Confirme com ele antes de liberar.", da("conferir", x.id), "Conferir"))}
         ${grupo("Donos", donos, membro)}${grupo("Equipe", todos.filter((x) => x.papel === "equipe"), membro)}`,

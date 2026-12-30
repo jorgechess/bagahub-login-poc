@@ -108,7 +108,7 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
   /** Ligações desfeitas pelo passo 9 (só para os testes conferirem que a ligação errada existiu). */
   const desfeitas: { conta: string; hub_sub: string; quando: string }[] = [];
 
-  const { estadoNoHub, dizerSenha, conferirSenha, situacaoDe, faxina, sincronizar, vigiar } = criarVigiaDoSistema({
+  const { estadoNoHub, dizerSenha, conferirSenha, dizerSaida, aplicarCadastro, situacaoDe, faxina, sincronizar, vigiar } = criarVigiaDoSistema({
     ...cfg,
     cortado: () => hubCortado,
     aoDesfazer: (d) => void desfeitas.push({ conta: d.conta, hub_sub: d.hub_sub, quando: new Date().toISOString() }),
@@ -201,7 +201,13 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
         return virada;
       }
     }
+    // Saiu do grupo e voltou: o Hub fica sabendo da saída ANTES da entrada nova, e o que ele disse até aqui já não vale.
+    const saida = e.ativo ? await dizerSaida(sub) : "nada";
     await hub.rpc("avisar_ligacao", { ...chave, p_sub: sub, p_conta_ref: userId, p_entrou: true });
+    // A pool e o nick que o Hub manda. Falhou: ela entra do mesmo jeito, e o aviso do Hub traz de novo.
+    const agora = saida === "nada" ? e : await estadoNoHub(sub).catch(() => null);
+    const k = agora ? await aplicarCadastro(userId, sub, agora).catch(() => ({ erro: "sem resposta" })) : {};
+    if ("erro" in k && k.erro) console.error(`[sistema ${cfg.sistema}] conta ${userId}: ${k.erro}`);
     if (!e.ativo) {
       await semLancar(auth.sairDaqui(tokens.access_token));
       return { ok: false, motivo: "sem acesso a este sistema" };
@@ -547,6 +553,37 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
     json(c.res, 200, r.corpo[0] ? { nick: r.corpo[0].nick } : {});
   });
 
+  // As pools daqui, para um dono do Hub dizer qual é a equivalente de cada uma dele. Só o identificador e o nome.
+  app.post("/api/hub/pools", async (c) => {
+    if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
+    if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
+    const r = await banco.ler<{ id: string; nome: string }>("pools_daqui", "select=id,nome&order=nome,id");
+    if (!r.ok || !Array.isArray(r.corpo)) return json(c.res, 500, { erro: "não consegui ler as pools" });
+    json(c.res, 200, { pools: r.corpo.map((p) => ({ ref: p.id, nome: p.nome })) });
+  });
+
+  // O nick e a pool das contas que o Hub PERGUNTA, e quem manda neles. Uma conta que não é daqui não aparece na resposta.
+  // `nick_novo`: o Hub vai trocar o nick e quer saber antes se ele serve (`aceita`). Nada é gravado por esta rota.
+  app.post("/api/hub/cadastro", async (c) => {
+    if (!doHub(c)) return json(c.res, 401, { erro: "não autorizado" });
+    if (hubCortado) return json(c.res, 503, { erro: "caminho cortado (teste)" });
+    const { contas, nick_novo: novo } = await c.json();
+    if (!Array.isArray(contas) || contas.length > 200 || !contas.every(ehUuid)) return json(c.res, 400, { erro: "contas inválidas" });
+    if (novo !== undefined && (typeof novo !== "string" || !nickValido(novo))) return json(c.res, 400, { erro: "nick inválido" });
+    const saida: Record<string, unknown> = {};
+    const uma = async (conta: string) => {
+      const [d, p, a] = await Promise.all([
+        banco.rpc<Record<string, unknown>>("cadastro_da_conta", { p_user: conta }),
+        banco.ler<{ nick: string; pool_id: string | null }>("perfis", `select=nick,pool_id&id=eq.${conta}`),
+        novo === undefined ? null : banco.rpc<string>("nick_serve_aqui", { p_user: conta, p_nick: novo }),
+      ]);
+      if (!d.ok || !p.ok || a?.ok === false) throw new Error(`não consegui ler o cadastro (${d.status}, ${p.status}, ${a?.status ?? "-"})`);
+      if (p.corpo[0]) saida[conta] = { ...d.corpo, nick: p.corpo[0].nick, pool: p.corpo[0].pool_id, ...(a ? { aceita: a.corpo } : {}) };
+    };
+    for (let i = 0; i < contas.length; i += 10) await Promise.all((contas as string[]).slice(i, i + 10).map(uma));
+    json(c.res, 200, { contas: saida });
+  });
+
   // -------------------------------------------------------------------------- o time, no próprio sistema
   // Cada pessoa do time entra com o login de sempre dela, neste sistema, e com o código do celular. As duas coisas moram no
   // Auth daqui, e quem diz que ela é do time é o banco daqui, pelo token da sessão: nada depende do Hub, e é com ele fora
@@ -695,6 +732,8 @@ export function criarSistema(cfg: ConfigSistema): App & { parar: () => void } {
       if (!s.ok) return { user_id: userId, erro: `não consegui conferir a senha (${s.status})` };
     }
     const r = await banco.rpc<string>("tirar_do_grupo", { p_user: userId, p_hub: respondeu });
+    // Quem manda no nick e na pool dela volta a ser este sistema, e o Hub precisa saber. Mudo: o vigia conta depois.
+    if (r.ok && sub) await dizerSaida(sub);
     return r.ok && typeof r.corpo === "string" ? { user_id: userId, resultado: r.corpo } : { user_id: userId, erro: `não gravado (${r.status})` };
   }
   async function noGrupo(): Promise<{ user_id: string; hub_sub: string | null }[] | null> {

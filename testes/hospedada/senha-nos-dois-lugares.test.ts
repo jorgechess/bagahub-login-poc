@@ -69,7 +69,7 @@ describe("a senha nova nos dois lugares", { timeout: 40_000 }, () => {
       p.tropeco = null;
       p.noAr = true;
     }
-    await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
+    await H.db.exec("delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
     for (const s of ["a", "b"] as const) await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; update hub_reserva set ligado = false; update hub_reserva set encerrada_em = null");
   });
 

@@ -175,9 +175,9 @@ export async function subirMundo(op: { nomes?: Record<Sistema, string>; portasFi
       for (const s of ["a", "b"] as const) {
         cfgHub.webDoSistema[s] = web[s];
         await h.query("update sistemas set nome = $2, ativo = true where id = $1", [s, nomes[s]]);
-        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; delete from paginas_sessoes; delete from paginas_vezes; delete from paginas_freio; update hub_reserva set ligado = false, encerrada_em = null");
+        await S[s].db.exec("delete from auth.users; delete from auth.sessions; delete from hub_sessao; delete from paginas_sessoes; delete from paginas_vezes; delete from paginas_freio; update hub_reserva set ligado = false, encerrada_em = null; delete from pools_daqui; delete from nicks_com_permissao");
       }
-      await h.exec("delete from paginas_sessoes; delete from paginas_freio; delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
+      await h.exec("delete from paginas_sessoes; delete from paginas_freio; delete from auditoria; delete from enderecos_autorizados; delete from fila_avisos; delete from acessos; delete from contas_ligadas; delete from pessoas; delete from nicks_usados; delete from origem_do_cadastro; delete from pools_nos_sistemas; delete from pools; delete from auth.oauth_authorizations; delete from auth.oauth_consents; delete from auth.users; delete from auth.sessions");
     },
     fechar(): void {
       for (const { todas } of Object.values(copias)) for (const c of todas) c.parar();

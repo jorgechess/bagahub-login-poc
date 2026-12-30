@@ -43,6 +43,10 @@ export interface PecasDoHub {
   exigirTroca: Ato;
   mudarPapel: Ato;
   tirarCodigo: Ato;
+  /** Leva aos sistemas o que acabou de mudar, sem segurar a pessoa por isso. */
+  avisarSistemas: (c: Ctx) => void;
+  /** A recusa do banco em palavras, com o nome do caso. */
+  doBanco: (r: { ok: boolean; status: number; corpo: unknown }, certo: Record<string, unknown>) => Saida;
 }
 /** O que as telas do dono (donos.ts) usam daqui. */
 export type PecasDaEquipe = ReturnType<typeof rotasDaEquipe>;
@@ -487,6 +491,11 @@ export function rotasDaEquipe(hub: PecasDoHub) {
     const ja = (await lerTudo<{ nick: string }>("pessoas", "select=nick&order=id")).find((p) => p.nick.toLowerCase() === r.nick.toLowerCase());
     if (await outroChegouAntes(c, s)) return seguirFeito(c, s.id); // o nick achado pode ser o que o outro toque cadastrou
     if (ja) return telaDeCadastro(c, 409, r, s, { nick: `O nick ${ja.nick} já está cadastrado.` });
+    const usado = await banco.rpc<boolean>("nick_ja_usado", { p_nick: r.nick });
+    if (usado.ok && usado.corpo === true) {
+      if (await outroChegouAntes(c, s)) return seguirFeito(c, s.id);
+      return telaDeCadastro(c, 409, r, s, { nick: "Esse nick já foi de outra pessoa, e não volta para ninguém. Escolha outro." });
+    }
     for (const e of r.escolhas) {
       const erro = e.modo === "tem" ? await acharConta(e, r.nick) : null;
       if (erro && (await outroChegouAntes(c, s))) return seguirFeito(c, s.id);
@@ -574,8 +583,15 @@ export function rotasDaEquipe(hub: PecasDoHub) {
       papel: (a) => (a.papel === "nenhum" ? "tirou da equipe" : `deu o papel de ${a.papel === "dono" ? "dono" : "equipe"}`),
       segunda_etapa_tirada: () => "tirou o código do celular e a saída da equipe",
       dono_pelo_painel: () => "nomeou dono",
+      pool: (a) => (a.para ? `mudou a pool para ${String(a.para)}` : "deixou sem pool"),
+      nick: (a) => `trocou o nick ${String(a.de)} por ${String(a.para)}`,
+      cadastro_de_novo: () => "mandou a pool e o nick de novo aos sistemas",
+      cadastro_copiado: (a) => `trouxe ${a.pool ? `a pool ${String(a.pool)}${a.nick ? " e o nick" : ""}` : "o nick"} do ${no(a)}`,
+      cadastro_solto: (a) => `parou de mandar na pool e no nick, ${a.porque === "grupo" ? `porque ele saiu do ${marca.nome} no ${no(a)}` : `porque a conta do ${no(a)} mudou`}`,
     };
-    return linhas.map((l) => ({ em: l.em, frase: `${l.quem === null ? "O painel do banco" : (nicks.get(l.quem) ?? "Alguém que já saiu")} ${FEZ[l.o_que]?.(l.alvo) ?? "fez uma mudança"}` }));
+    /** Estes o próprio Hub faz, sem ninguém pedir. */
+    const SOZINHO = ["cadastro_copiado", "cadastro_solto"];
+    return linhas.map((l) => ({ em: l.em, frase: `${l.quem === null ? (SOZINHO.includes(l.o_que) ? `O ${marca.nome}` : "O painel do banco") : (nicks.get(l.quem) ?? "Alguém que já saiu")} ${FEZ[l.o_que]?.(l.alvo) ?? "fez uma mudança"}` }));
   }
 
   /** O nick de uma conta, dito pelo sistema. "": ele não tem essa conta. Null: não respondeu. */
@@ -605,7 +621,8 @@ export function rotasDaEquipe(hub: PecasDoHub) {
         ${secao("Senha", [
           pessoa.trocar_senha && h`<p class="falta">Ainda não criou a senha dele.</p>`,
           ajuda(pessoa.id === quem.id ? "Troque a sua pela página da sua conta." : naoPode ? "Só um dono define uma provisória para ele." : "Para quem esqueceu a senha ou acha que outra pessoa sabe."),
-        ], pessoa.id === quem.id ? link("Ir para a minha conta", "/conta", "creme") : !naoPode && link("Definir senha provisória", `/jogador/provisoria?id=${pessoa.id}`, "creme"))}</div>
+        ], pessoa.id === quem.id ? link("Ir para a minha conta", "/conta", "creme") : !naoPode && link("Definir senha provisória", `/jogador/provisoria?id=${pessoa.id}`, "creme"))}
+        ${quem.papel === "dono" && pessoa.id !== quem.id && secao("Pool e nick", ajuda("Só um dono muda. Vale em todos os sistemas dele."), link("Abrir a pool e o nick", `/equipe-e-donos/cadastro?id=${pessoa.id}`, "creme"))}</div>
         ${secao("O que a equipe fez", feito === null ? h`<p>Não consegui ler o histórico agora.</p>` : feito.length === 0 ? h`<p>Nada ainda.</p>` : h`<ul class="lista">${feito.map((l) => h`<li class="linha feito"><span>${l.frase}</span><time datetime="${l.em}">${quandoFoi(l.em).replace(", às", ",")}</time></li>`)}</ul>`)}</div>`,
     });
   });

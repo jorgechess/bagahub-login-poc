@@ -40,6 +40,14 @@ export interface EstadoNoHub {
   senha_versao?: number | null;
   nick?: string | null;
   email_interno?: string | null;
+  /** A pool e o nick que o Hub manda. Nulo, ou ausente num Hub antigo: ele não manda em nada aqui. */
+  cadastro?: Cadastro | null;
+}
+/** Só o que o servidor precisa olhar. O resto vai inteiro para o banco, que confere o formato e decide (aplicar_cadastro). */
+export interface Cadastro {
+  versao?: number;
+  /** O que este sistema já respondeu sobre este mesmo número. */
+  dita?: string | null;
 }
 
 /** O que a sincronização devolve. `erro` = algo não foi gravado: quem chamou não pode tratar como sucesso. */
@@ -49,6 +57,8 @@ export interface Sincronia {
   erro?: string;
   /** O erro não se resolve tentando de novo igual: a conta está com outra pessoa e o Hub não provou a troca. */
   conflito?: boolean;
+  /** O que o banco fez com a pool e o nick que vieram do Hub (aplicar_cadastro). Ausente: o Hub não manda neles. */
+  cadastro?: string;
   /** Foi gravado, mas o time precisa fazer algo: o Hub mostra esta frase para ele. */
   atencao?: string;
 }
@@ -129,6 +139,53 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     const r = await banco.rpc<boolean>("senha_anunciada", { p_user: userId, p_sub: sub, p_versao: e.senha_versao, p_sessao: sessao });
     if (!r.ok) console.error(`[sistema ${cfg.sistema}] não consegui conferir a senha da conta ${userId} (${r.status})`);
     else if (r.corpo === false) await dizerSenha(sub, null);
+  }
+
+  /**
+   * Conta ao Hub que uma pessoa saiu do grupo daqui. Até ele saber, o banco não aceita a pool nem o nick que ele guardava dela.
+   * "nada": não havia o que dizer. "mudo": o Hub não respondeu, e o vigia tenta de novo.
+   */
+  async function dizerSaida(sub: string): Promise<"nada" | "dita" | "mudo"> {
+    const r = await banco.rpc<string[]>("saidas_por_dizer", { p_sub: sub }).catch(() => null);
+    return r?.ok && Array.isArray(r.corpo) && r.corpo.length > 0 ? contarSaida(sub) : "nada";
+  }
+  async function contarSaida(sub: string): Promise<"dita" | "mudo"> {
+    if (cortado()) return "mudo";
+    try {
+      const r = await hub.rpc<number | null>("cadastro_saiu", { ...chave, p_sub: sub }, 4000);
+      if (!r.ok) return "mudo";
+      // Nulo: o Hub não conhece mais a pessoa. Não há o que esperar dele.
+      return (await banco.rpc("saida_dita", { p_sub: sub, p_versao: typeof r.corpo === "number" ? r.corpo : null })).ok ? "dita" : "mudo";
+    } catch {
+      return "mudo";
+    }
+  }
+  /**
+   * Põe na conta a pool e o nick que o Hub respondeu, se ele manda neles, e conta a ele o que aconteceu. Quem decide é o banco,
+   * numa transação só. `hubMudo`: não deu para contar, e o aviso precisa voltar.
+   */
+  async function aplicarCadastro(userId: string, sub: string, e: EstadoNoHub): Promise<{ cadastro?: string; erro?: string; hubMudo?: boolean }> {
+    let c = e.cadastro;
+    if (!e.ativo || !c || typeof c !== "object") return {};
+    const aplicar = () => banco.rpc<string>("aplicar_cadastro", { p_user: userId, p_sub: sub, p_cadastro: c });
+    let r = await aplicar();
+    if (r.ok && r.corpo === "falta_dizer_saida") {
+      // Ela saiu e voltou. Diz a saída e pergunta de novo: o que veio antes já não vale.
+      const agora = (await contarSaida(sub)) === "dita" ? await estadoNoHub(sub) : null;
+      if (!agora) return { hubMudo: true };
+      if (!agora.ativo || !agora.cadastro) return {};
+      c = agora.cadastro;
+      r = await aplicar();
+    }
+    // Um sistema sem essa função no banco não usa a pool nem o nick do Hub.
+    const situacao = r.status === 404 ? "nao_usa" : r.ok ? r.corpo : null;
+    if (typeof situacao !== "string") return { erro: `a pool e o nick não foram gravados (${r.status})` };
+    if (situacao === "nao_manda") return {};
+    if (c.dita !== situacao && typeof c.versao === "number") {
+      const d = cortado() ? null : await hub.rpc<boolean>("dizer_cadastro", { ...chave, p_sub: sub, p_versao: c.versao, p_situacao: situacao }, 4000).catch(() => null);
+      if (!d?.ok) return { cadastro: situacao, hubMudo: true };
+    }
+    return { cadastro: situacao };
   }
 
   /**
@@ -234,7 +291,10 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
       return { hubRespondeu: true, conflito: true, erro: "a conta está com outra pessoa do Hub neste sistema; nada gravado" };
     }
     if (g.corpo === "gravado") await conferirSenha(userId, sub, e);
-    return { hubRespondeu: true, resultado: g.corpo, ...(e.ativo ? {} : await atencaoDaConta(userId)) };
+    const k = g.corpo === "gravado" ? await aplicarCadastro(userId, sub, e) : {};
+    if (k.hubMudo) return { hubRespondeu: false };
+    if (k.erro) return { hubRespondeu: true, erro: k.erro };
+    return { hubRespondeu: true, resultado: g.corpo, ...(k.cadastro ? { cadastro: k.cadastro } : {}), ...(e.ativo ? {} : await atencaoDaConta(userId)) };
   }
 
   /** O Hub retirou a pessoa: sobra algo que só o time pode fazer neste sistema? */
@@ -370,6 +430,9 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
         }
       }
       if (h.tipo === "respondeu") {
+        // Quem saiu do grupo e o Hub ainda não sabe. Num banco sem essa migração a função não existe, e não há o que dizer.
+        const saidas = await banco.rpc<string[]>("saidas_por_dizer", {}).catch(() => null);
+        for (const sub of saidas?.ok && Array.isArray(saidas.corpo) ? saidas.corpo : []) if (Date.now() > fim || (await contarSaida(sub)) === "mudo") break;
         const idade = h.idadeDoVigiaDoHub;
         // Quem acaba de acordar de uma parada não julga o outro: ele pode estar acordando também. Na próxima volta, sim.
         const euParei = h.minhaIdade === null || h.minhaIdade > SEM_SINAL_S;
@@ -414,5 +477,5 @@ export function criarVigiaDoSistema(cfg: ConfigDoVigiaDoSistema) {
     return { trabalhou: true, terminou: t.ok && t.corpo === true, hub: h.tipo === "respondeu", ...aviso };
   }
 
-  return { estadoNoHub, dizerSenha, conferirSenha, situacaoDe, faxina, sincronizar, vigiar };
+  return { estadoNoHub, dizerSenha, conferirSenha, dizerSaida, aplicarCadastro, situacaoDe, faxina, sincronizar, vigiar };
 }

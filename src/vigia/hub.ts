@@ -52,7 +52,10 @@ const FRASES: Record<string, (alvo: string, n: number) => string> = {
   senha_parada: (s, n) => `A senha nova de ${n} ${n === 1 ? "pessoa não chega" : "pessoas não chegam"} ao sistema ${s} há mais de 5 minutos. Lá, a senha de antes ainda pode abrir a reserva. Veja quem é na lista de senhas da equipe.`,
   sistema_a_frente: (s) => `O sistema ${s} tem, de uma pessoa, uma senha mais nova que a do Hub. O Hub foi restaurado de uma cópia? Peça a ela para trocar a senha. Veja quem é na lista de senhas da equipe.`,
   trocada_por_fora: () => "A senha de uma pessoa foi mudada no Hub por fora da página, e os sistemas não sabem. Se ninguém do time fez isso, trate como invasão. Mande a pessoa trocar a senha; veja quem é na lista de senhas da equipe.",
-  protecao_do_hub: () => "Uma proteção do banco do Hub não está de pé (a que guarda a senha, o e-mail ou o papel de cada um). Confira quem mexeu no banco.",
+  cadastro_parado: (s, n) => `A pool ou o nick de ${n} ${n === 1 ? "pessoa mudou" : "pessoas mudou"} no Hub há mais de 5 minutos, e o sistema ${s} ainda não respondeu. Lá vale o de antes. Um dono vê quem é na página de cada uma.`,
+  cadastro_recusado: (s, n) => `O sistema ${s} recusou a pool ou o nick de ${n} ${n === 1 ? "pessoa" : "pessoas"}, e lá vale o de antes. Um dono vê o motivo na página de cada uma.`,
+  cadastro_a_frente: (s, n) => `O sistema ${s} já aplicou, em ${n} ${n === 1 ? "pessoa" : "pessoas"}, uma pool ou um nick mais novo que o do Hub. O Hub foi restaurado de uma cópia? Um dono confere e manda de novo.`,
+  protecao_do_hub: () => "Uma proteção do banco do Hub não está de pé (a que guarda a senha, o e-mail, o papel, a pool ou o nick de cada um). Confira quem mexeu no banco.",
 };
 
 export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
@@ -176,6 +179,35 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
   }
 
   /**
+   * Quem acabou de virar no sistema-origem: traz de lá a pool, e passa a mandar no nick se ele já é o mesmo. Uma vez por
+   * pessoa, e só onde o Hub ainda não manda: quem segura é o banco. O Hub pergunta; nenhum sistema empurra valor. Sistema
+   * mudo: fica para a próxima volta.
+   */
+  async function copiarDasViradas(): Promise<void> {
+    const r = await banco.rpc<{ pessoa_id: string; sistema_id: Sistema; conta_ref: string }[]>("copias_da_virada", {}).catch(() => null);
+    const lista = r?.ok && Array.isArray(r.corpo) ? r.corpo : [];
+    const s = lista[0]?.sistema_id;
+    if (!s || !sistemas.includes(s) || cortado(s)) return;
+    try {
+      const v = await fetch(`${cfg.webDoSistema[s]}/api/hub/cadastro`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${cfg.hubParaSistema[s]}` },
+        body: JSON.stringify({ contas: lista.map((l) => l.conta_ref) }),
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      const contas = v.ok ? ((await v.json()) as { contas?: Record<string, { virou?: unknown; nick?: unknown; pool?: unknown }> }).contas : undefined;
+      for (const l of lista) {
+        const x = contas?.[l.conta_ref];
+        if (x?.virou !== true) continue;
+        await banco.rpc("copiar_na_virada", { p_pessoa: l.pessoa_id, p_conta: l.conta_ref, p_ref: typeof x.pool === "string" ? x.pool : null, p_nick: typeof x.nick === "string" ? x.nick : null });
+      }
+    } catch {
+      /* o sistema não respondeu */
+    }
+  }
+
+  /**
    * Uma volta do vigia do Hub. Lança se nem conseguiu falar com o próprio banco. `trabalhou: false` = outra volta estava em
    * curso, e esta não fez nada.
    */
@@ -189,6 +221,7 @@ export function criarVigiaDoHub(cfg: ConfigDoVigiaDoHub) {
     const minha = await banco.rpc<number | null>("vigia_idade_s", {});
     const euParei = !minha.ok || minha.corpo === null || minha.corpo > SEM_SINAL_S;
 
+    await copiarDasViradas(); // antes da entrega: o que ela muda já sai nesta volta
     await entregarAvisos(Date.now() + duracaoMs);
     // Sessões vencidas das páginas. Num Hub sem essa migração a função não existe, e não há o que limpar.
     await banco.rpc("paginas_limpar", {}).catch(() => null);

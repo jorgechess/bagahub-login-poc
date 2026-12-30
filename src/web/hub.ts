@@ -106,6 +106,14 @@ const O_QUE_FOI_FEITO: Record<string, (alvo: Record<string, unknown>) => string>
   papel: (a) => (a.papel === "nenhum" ? "tirou do time" : `deu o papel "${String(a.papel)}" a`),
   segunda_etapa_tirada: () => "tirou a segunda etapa (e o papel) de",
   dono_pelo_painel: () => "nomeou dono, pelo painel do banco,",
+  pool: (a) => `mudou a pool (${a.mandava ? `de "${String(a.de ?? "sem pool")}" ` : ""}para "${String(a.para ?? "sem pool")}") de`,
+  nick: (a) => `trocou o nick "${String(a.de)}" por "${String(a.para)}":`,
+  cadastro_de_novo: () => "mandou de novo aos sistemas a pool e o nick de",
+  cadastro_copiado: (a) => `trouxe do sistema ${[a.pool ? `a pool "${String(a.pool)}"` : "", a.nick ? "o nick" : ""].filter(Boolean).join(" e ")} de`,
+  cadastro_solto: () => "deixou de mandar na pool e no nick de",
+  pool_criada: (a) => `criou a pool "${String(a.pool)}"`,
+  pool_mudou: (a) => `mudou a pool "${String(a.antes)}" para "${String(a.pool)}"${a.ativa ? "" : ", fechada"}`,
+  pool_ligada: (a) => `${a.para === null ? "desfez" : "definiu"} o par da pool "${String(a.pool)}"`,
 };
 const quando = (iso: string) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" });
 
@@ -755,6 +763,9 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
 
     const jaExiste = await banco.ler("pessoas", `select=id&nick=ilike.${encodeURIComponent(escaparIlike(nick))}`);
     if (jaExiste.corpo.length > 0) return { status: 409, corpo: { erro: "nick já cadastrado no Hub" } };
+    // Quem barra é o banco (guardar_nick); perguntar antes evita criar a conta no Auth para desfazê-la.
+    const usado = await banco.rpc<boolean>("nick_ja_usado", { p_nick: nick });
+    if (usado.ok && usado.corpo === true) return { status: 409, corpo: { erro: "esse nick já foi de outra pessoa no Hub" } };
 
     await banco.gravar("enderecos_autorizados", { email, criado_por: quem.id }, "email");
     const corpo: Record<string, unknown> = { email, email_confirm: cfg.modoTeste && f.sem_confirmar === true ? false : true };
@@ -969,7 +980,7 @@ export function criarHub(cfg: ConfigHub): App & { parar: () => void } {
       return null;
     }
   }
-  const pecas = { app, banco, comoAPessoa, web: () => cfg.web, pessoaDaSessao, papelEmVigor, cadastro, etapaPara, trocarAntesDe, aviso, perguntar, cadastrarPessoa, ligarConta, apagarLigacao, darAcesso, retirarAcesso, exigirTroca, mudarPapel, tirarCodigo };
+  const pecas = { app, banco, comoAPessoa, web: () => cfg.web, pessoaDaSessao, papelEmVigor, cadastro, etapaPara, trocarAntesDe, aviso, perguntar, cadastrarPessoa, ligarConta, apagarLigacao, darAcesso, retirarAcesso, exigirTroca, mudarPapel, tirarCodigo, avisarSistemas, doBanco };
   rotasDosDonos(pecas, rotasDaEquipe(pecas));
 
   // ------------------------------------------------------------------------------------- entrega de avisos
