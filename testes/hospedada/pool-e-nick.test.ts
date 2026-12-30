@@ -365,6 +365,65 @@ describe("a pool e o nick, em duas cópias", { timeout: 60_000 }, () => {
     expect(await sql("select count(*)::int from auditoria where o_que = 'cadastro_copiado' and quem = $1", [dono.p.id])).toBe(3);
   });
 
+  describe("trazer grava só o que o dono viu", () => {
+    /** Ana e Bia já viraram, as duas na Norte, e a página está aberta. */
+    async function aberta() {
+      await poolNoHub("Azul", { a: "Norte de lá" });
+      await poolNoHub("Verde", { a: "Sul de lá" });
+      const [ana, bia] = [await quemJoga("ana_teste"), await quemJoga("bia_teste")];
+      for (const p of [ana, bia]) await vira(p, "a");
+      await m.H.db.exec("delete from cadastros_a_copiar");
+      const v = await abrir(`${D}/trazer`);
+      expect(lido(v).match(/Pool: Norte de lá, que aqui é Azul\./g)).toHaveLength(2);
+      return { ana, bia, v, conta: await contaEm("a", ana) };
+    }
+    const NADA = { pool: null, pm: false, nm: false };
+    it.each<[string, (conta: string, ana: PessoaDaTela) => Promise<unknown>]>([
+      ["a pool na origem", (conta) => m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [conta, la.a.Sul])],
+      ["a pool na origem, para uma sem par", async (conta) => m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [conta, await m.um(m.S.a.db, "insert into pools_daqui (nome) values ('Nova') returning id")])],
+      ["o nick na origem", (conta) => m.S.a.db.query("update perfis set nick = 'ana_de_la' where id = $1", [conta])],
+      ["o nick no Hub", (_conta, ana) => m.H.db.query("update pessoas set nick = 'ana_nova' where id = $1", [ana.id])],
+      ["ela saiu do grupo na origem", (conta) => m.um(m.S.a.db, "select public.tirar_do_grupo($1, 'ativa')", [conta])],
+    ])("mudou entre a página e o clique: %s. Dela nada se grava, e a outra segue", async (_nome, mudar) => {
+      const { ana, bia, v, conta } = await aberta();
+      await mudar(conta, ana);
+      const r = await seguir(v, `${D}/trazer`);
+      expect([r.status, titulo(r)]).toEqual([409, "Algo mudou enquanto você olhava"]);
+      expect(lido(r)).toMatch(/1 veio\. Nada foi gravado de: ana_(teste|nova)\./);
+      expect([await noHub(ana), await noHub(bia)]).toMatchObject([NADA, { pool: "Azul", pm: true, nm: true }]);
+      expect(await sql("select count(*)::int from auditoria where o_que = 'cadastro_copiado'")).toBe(1);
+    });
+    it("o par mudou entre a página e o clique: nada se grava, e quem abre de novo vê a certa e confirma", async () => {
+      const { ana, bia, v } = await aberta();
+      await m.H.db.query("update pools_nos_sistemas set ref = case ref when $1 then 'x' else $1 end", [la.a.Norte]);
+      await m.H.db.query("update pools_nos_sistemas set ref = $1 where ref = 'x'", [la.a.Sul]);
+      expect(lido(await seguir(v, `${D}/trazer`))).toContain("Nenhum veio. Nada foi gravado de: ana_teste, bia_teste.");
+      expect([await noHub(ana), await noHub(bia)]).toMatchObject([NADA, NADA]);
+      const outra = await abrir(`${D}/trazer`);
+      expect(lido(outra)).toContain("Pool: Norte de lá, que aqui é Verde.");
+      await seguir(outra, `${D}/trazer`);
+      expect((await noHub(ana)).pool).toBe("Verde");
+    });
+    it("formulário adulterado: não grava pool nem nick que a origem não diz", async () => {
+      const { ana, bia, v, conta } = await aberta();
+      const nome = `t_${ana.id}`;
+      const verde = await sql<number>("select id from pools where nome = 'Verde'");
+      // O que a página diria se ela estivesse na Sul: um valor bem formado, e de outra hora.
+      await m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [conta, la.a.Sul]);
+      const daSul = campos(await abrir(`${D}/trazer`))[nome]!;
+      await m.S.a.db.query("update perfis set pool_id = $2 where id = $1", [conta, la.a.Norte]);
+      for (const valor of [daSul, campos(v)[`t_${bia.id}`]!, "sim", "x", la.a.Sul!, String(verde)]) {
+        const r = await enviar(`${D}/trazer`, { [nome]: valor, pool: String(verde), ref: la.a.Sul!, nick: "chefe_teste", p_ref: la.a.Sul! });
+        expect(r.status, valor).toBe(409);
+        expect(await noHub(ana), valor).toMatchObject({ nick: "ana_teste", ...NADA });
+      }
+      // Com o valor certo, campos a mais não mudam o que se grava: é o que a origem diz.
+      await enviar(`${D}/trazer`, { [nome]: campos(v)[nome]!, pool: String(verde), ref: la.a.Sul!, nick: "chefe_teste" });
+      expect(await noHub(ana)).toEqual({ nick: "ana_teste", pool: "Azul", pm: true, nm: true });
+      expect(await noHub(bia)).toMatchObject(NADA); // não estava marcada
+    });
+  });
+
   describe("sair do grupo e voltar", () => {
     async function dentro(): Promise<{ ana: PessoaDaTela; conta: string }> {
       await poolNoHub("Azul", { a: "Norte de lá", b: "Norte de lá" });

@@ -4,6 +4,7 @@
 // A tela nunca é a trava: quem confere se a sessão é de um dono, se a pessoa não é ele mesmo, se o nick está livre e se nada mudou
 // desde que a página abriu é o banco (migração 20270101000001_pool_e_nick.sql). O que só este servidor faz é PERGUNTAR aos
 // sistemas antes de trocar um nick; a última palavra continua sendo do índice único de cada um.
+import { createHash } from "node:crypto";
 import type { Sistema } from "../config.ts";
 import { ehUuid, nickValido } from "../lib/regras.ts";
 import { paraRegistro } from "../lib/limpeza.ts";
@@ -466,7 +467,10 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
       const pool = l.pool_manda ? null : !nomeDeLa ? `Sem pool no ${n}. Escolha uma na página dele, se for o caso.` : par ? `Pool: ${nomeDeLa}, que aqui é ${par.nome}.` : `Pool: ${nomeDeLa}, que ainda não tem par aqui.`;
       const nick = l.nick_manda ? null : !x?.nick ? `Sem nick no ${n}.` : mesmoNick ? "Nick: o mesmo." : `Nick diferente: ${l.nick} aqui, ${x.nick} no ${n}. Escolha qual fica, na página dele.`;
       const traz = !fora && ((!l.pool_manda && par !== undefined) || (!l.nick_manda && mesmoNick));
-      return { ...l, traz, textos: fora ? [fora] : [pool, nick].filter((t): t is string => t !== null), ref: x?.pool ?? null, nickLa: x?.nick ?? null };
+      // O que decide o que se grava: a pool daqui, a de lá, o nick dos dois lados, e em que o Hub já manda. Vai no formulário em
+      // resumo, porque cabem centenas de pessoas num envio só.
+      const visto = createHash("sha256").update(JSON.stringify([l.pessoa_id, l.conta_ref, l.pool_manda, par?.id ?? null, x?.pool ?? null, l.nick_manda, l.nick, x?.nick ?? null])).digest("base64url");
+      return { ...l, traz, visto, textos: fora ? [fora] : [pool, nick].filter((t): t is string => t !== null), ref: x?.pool ?? null, nickLa: x?.nick ?? null };
     });
     return { s, n, linhas };
   }
@@ -480,18 +484,26 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
     responder(c.res, 200, {
       titulo: `Trazer do ${n}`,
       topo: POOLS,
-      corpo: h`${vao.length > 0 ? placa(`Trazer do ${n}`, guia(`A pool e o nick deles passam a ser os daqui, e valem em todos os sistemas deles. Nada muda no ${n} agora.`), formulario(`${RAIZ}/trazer`, [vao.map((l) => h`<div class="campo">${opcao({ tipo: "checkbox", nome: `t_${l.pessoa_id}`, valor: "sim", texto: l.nick, marcada: true })}${textos(l)}</div>`), botao("Trazer os marcados"), link("Cancelar", POOLS.para, "linha")])) : solto(`Trazer do ${n}`, guia("Falta decidir algo em cada um antes."))}
+      corpo: h`${vao.length > 0 ? placa(`Trazer do ${n}`, guia(`A pool e o nick deles passam a ser os daqui, e valem em todos os sistemas deles. Nada muda no ${n} agora.`), formulario(`${RAIZ}/trazer`, [vao.map((l) => h`<div class="campo">${opcao({ tipo: "checkbox", nome: `t_${l.pessoa_id}`, valor: l.visto, texto: l.nick, marcada: true })}${textos(l)}</div>`), botao("Trazer os marcados"), link("Cancelar", POOLS.para, "linha")])) : solto(`Trazer do ${n}`, guia("Falta decidir algo em cada um antes."))}
         ${ficam.length > 0 && secao("Falta decidir", h`<ul class="lista">${ficam.map((l) => h`<li><a class="linha" href="${daPessoa(l.pessoa_id)}"><span class="linha-topo"><span class="nick">${l.nick}</span><span class="ver">Abrir</span></span>${l.textos.map((t) => h`<span class="falta">${t}</span>`)}</a></li>`)}</ul>`)}`,
     });
   });
-  // O que se grava é o que o sistema diz agora, e não o que estava na página: o banco confere a conta e só mexe onde o Hub ainda não manda.
+  // Só se grava o que o dono viu E o sistema ainda diz. O sistema é lido de novo, e o valor gravado vem dele; o que veio do formulário
+  // só serve para comparar. Diferente: aquela pessoa fica de fora, e as outras seguem. O banco confere a conta, e só mexe onde o Hub
+  // ainda não manda.
   envio("/trazer", async (c, quem, f) => {
     const x = await porTrazer(c, quem);
     if (!x) return;
     let trouxe = 0;
     const falhou: string[] = [];
+    const mudou: string[] = [];
     for (const l of x.linhas) {
-      if (!l.traz || f[`t_${l.pessoa_id}`] !== "sim") continue;
+      const marcada = f[`t_${l.pessoa_id}`];
+      if (!marcada) continue;
+      if (!l.traz || marcada !== l.visto) {
+        mudou.push(l.nick);
+        continue;
+      }
       const r = await fazer(c, "trazer_cadastro", { p_pessoa: l.pessoa_id, p_conta: l.conta_ref, p_ref: l.ref, p_nick: l.nickLa });
       if (r.status === 403) return soUmDono(c);
       if (r.status === 200) trouxe++;
@@ -500,7 +512,10 @@ export function rotasDoCadastro(hub: PecasDoHub, { pagina, envio, soUmDono }: Pe
         console.error(`[hub] a pool e o nick não vieram (${r.status}): ${paraRegistro(r.corpo)}`);
       }
     }
-    if (falhou.length > 0) return aviso(c, 500, "Alguns não vieram", `${trouxe === 0 ? "Nenhum veio" : `${trouxe === 1 ? "1 veio" : `${trouxe} vieram`}`}. Tente de novo com: ${falhou.join(", ")}.`, link("Ver quem falta", `${RAIZ}/trazer`), POOLS);
+    const vieram = trouxe === 0 ? "Nenhum veio." : trouxe === 1 ? "1 veio." : `${trouxe} vieram.`;
+    const tentar = falhou.length > 0 ? ` Tente de novo com: ${falhou.join(", ")}.` : "";
+    if (mudou.length > 0) return aviso(c, 409, "Algo mudou enquanto você olhava", `${vieram} Nada foi gravado de: ${mudou.join(", ")}. Abra de novo e confira a pool e o nick.${tentar}`, link("Abrir de novo", `${RAIZ}/trazer`), POOLS);
+    if (falhou.length > 0) return aviso(c, 500, "Alguns não vieram", `${vieram}${tentar}`, link("Ver quem falta", `${RAIZ}/trazer`), POOLS);
     aviso(c, 200, trouxe === 0 ? "Ninguém estava marcado" : "Pronto", trouxe === 0 ? "Nada mudou." : `${trouxe === 1 ? "1 pessoa passou" : `${trouxe} pessoas passaram`} a ter a pool e o nick daqui.`, link("Ver as pools", POOLS.para), POOLS);
   });
 }
