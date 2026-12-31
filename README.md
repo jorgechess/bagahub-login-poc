@@ -321,7 +321,7 @@ Os tempos são contas sobre o intervalo de cada tarefa, conferidas em memória e
 |---|---|---|
 | 6.vigia.agenda | Para os relógios dos servidores da prova e deixa só a tarefa agendada do banco | Sem a tarefa, ninguém trabalha por 35 segundos |
 | 6.vigia.dupla | Cinco execuções ao mesmo tempo, quatro vezes | Em pelo menos uma rodada, uma delas trabalha |
-| 6.vigia.sistema | Tira a tarefa de um sistema, espera o aviso, vê que não se repete, e religa | O sistema que não parou não aparece em aviso nenhum |
+| 6.vigia.sistema | Espera o Hub encerrar o que a parada do 6.vigia.agenda abriu, tira a tarefa de um sistema, espera o aviso, vê que não se repete, e religa | O sistema que não parou não aparece em aviso nenhum |
 | 6.vigia.hub | Tira a tarefa do Hub com uma retirada que falhou na primeira entrega | A pessoa lia antes; o aviso sai quando a tarefa volta |
 | 6.vigia.protecao | Desliga os gatilhos de um sistema | Não tem: o fechamento da entrada é medido no 3.fecha |
 | 6.vigia.senha | Corta o caminho e troca a senha (o teste envelhece o envio em 5 minutos) | A senha chega quando o caminho volta |

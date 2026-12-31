@@ -15,7 +15,7 @@ import { criarFalso } from "../../src/falso/servidor.ts";
 import { criarVigiaDoHub } from "../../src/vigia/hub.ts";
 import { criarHub } from "../../src/web/hub.ts";
 import { criarSistema } from "../../src/web/sistema.ts";
-import { SQL_ADIANTA_A_VOLTA } from "../../src/prova/modo.ts";
+import { SQL_ADIANTA_A_VOLTA, SQL_VIGIAS_ACUSADOS } from "../../src/prova/modo.ts";
 import { bancoComConvivencia, bancoDoHub, passar } from "../sql/apoio.ts";
 import { SupabaseLocal, abrir, ponte } from "./servidores.ts";
 
@@ -453,6 +453,33 @@ describe("os vigias", { timeout: 40_000 }, () => {
       expect(await ateAvisar(/VOLTOU AO NORMAL. O aviso era: O vigia do sistema A/, ["a", "hub", "b"])).toBeLessThanOrEqual(120);
       expect(mensagens(await todos(), /VOLTOU AO NORMAL. O aviso era: O vigia do sistema B/)).toBe(0);
     });
+    // Os três param juntos, como no 6.vigia.agenda da prova. O Hub conhece o sinal do B com uma volta de atraso, e por isso o
+    // limite de 2 minutos cai no meio: o segundo da parada decide se ele acusa o B.
+    for (const [parados, acusa] of [[85, false], [95, true]] as const) {
+      it(`os três param por ${parados} segundos: o Hub ${acusa ? "acusa o B, e o aviso de volta só sai minutos depois; o caso da prova espera por ele" : "não acusa ninguém"}`, async () => {
+        const acusados = () => um<number>(H.db, SQL_VIGIAS_ACUSADOS);
+        await tempo(30);
+        await volta("a", "b", "hub");
+        await tempo(parados);
+        await volta("hub", "a", "b"); // o Hub mede antes de ouvir os sistemas
+        expect(mensagens(await novos(), /PROBLEMA: O vigia do sistema B/)).toBe(acusa ? 1 : 0);
+        expect(await acusados()).toBe(acusa ? 2 : 0);
+        let esperou = 0;
+        while ((await acusados()) > 0 && esperou < 240) {
+          await tempo(30);
+          await volta("hub", "a", "b");
+          esperou += 30;
+        }
+        expect(await acusados()).toBe(0);
+        expect(esperou > 75).toBe(acusa); // na prova, o caso começava uns 75 segundos depois da primeira volta: o aviso caía dentro dele
+        expect(mensagens(await novos(), /VOLTOU AO NORMAL[^\n]*O vigia do sistema B/)).toBe(acusa ? 1 : 0);
+        // Daqui em diante, só o A para: do B, nem uma palavra.
+        const antes = (await todos()).length;
+        expect(await ateAvisar(/PROBLEMA: O vigia do sistema A/, ["hub", "b"])).toBeLessThanOrEqual(180);
+        expect(await ateAvisar(/VOLTOU AO NORMAL[^\n]*O vigia do sistema A/, ["a", "hub", "b"])).toBeLessThanOrEqual(150);
+        expect(mensagens((await todos()).slice(antes), /O vigia do sistema B/)).toBe(0);
+      });
+    }
     it("um vigia que começa e quebra no meio conta como parado: a tarefa bater não basta", async () => {
       S.a.tropeco = (c) => (c.includes("vigia_terminar") ? new Response("{}", { status: 500 }) : null);
       expect(await ateAvisar(/O vigia do sistema A está há mais de 2 minutos/, ["a", "hub", "b"])).toBeLessThanOrEqual(180);

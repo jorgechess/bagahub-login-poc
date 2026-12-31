@@ -48,6 +48,9 @@ export const SQL_ANULA_FALHAR_FECHADO = `
 export const SQL_ADIANTA_A_VOLTA = `
   update public.hub_protecao set assinatura = public.assinatura_das_protecoes(), valendo_desde = '-infinity';`;
 
+/** No banco do Hub: de quantos sistemas ele ainda tem em aberto "o vigia parou". Só chega a zero depois de o aviso de volta sair. */
+export const SQL_VIGIAS_ACUSADOS = "select count(*)::int from public.hub_vigia_problema where dono = 'dentro' and chave like 'vigia\\_sistema:%'";
+
 /**
  * Comando como dono do banco, dentro do contêiner. O papel comum da prova (postgres) não é dono das tabelas do
  * Auth e não desliga gatilho nelas. É o mesmo no Supabase: desligar não é coisa que se faça sem querer.

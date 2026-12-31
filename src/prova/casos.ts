@@ -14,7 +14,7 @@ import { enderecoInterno, segredoAleatorio } from "../lib/regras.ts";
 import { vereditoTempo, type CasoPrevisto, type EstadoCaso } from "../lib/veredito.ts";
 import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { causaDaAgenda, lerAgenda } from "./conferir-agenda.ts";
-import { modoMedido, type Modo } from "./modo.ts";
+import { SQL_VIGIAS_ACUSADOS, modoMedido, type Modo } from "./modo.ts";
 import { Mundo, codigoDaPagina, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
 import { Navegador, quemEsta } from "./navegador.ts";
 
@@ -2307,6 +2307,16 @@ export const GRUPOS: Grupo[] = [
         });
 
         await isolar(["6.vigia.sistema"], async () => {
+          // O 6.vigia.agenda parou os três por uns 100 segundos, e o Hub ouve o sinal de cada sistema com uma volta de atraso:
+          // conforme o segundo da parada, ele acusa um sistema (com razão), e o "voltou ao normal" sai minutos depois. Esse aviso
+          // é da parada de antes. O caso só começa com ela encerrada; daí em diante, qualquer palavra sobre o B é falha.
+          const acusados = () => Number(m.sql("hub", SQL_VIGIAS_ACUSADOS)[0]![0]);
+          const acusadosAntes = acusados();
+          const encerrouEmS = await m.esperar(() => acusados() === 0, 240, 5);
+          if (encerrouEmS === null) {
+            reg("6.vigia.sistema", { estado: "erro", evidencia: { acusadosAntes, encerrouEmS }, motivo: "o Hub ainda acusava um vigia 4 minutos depois de todos voltarem: o caso não mediria a parada que ele mesmo faz" });
+            return;
+          }
           const t0 = Date.now();
           m.desagendarVigia(s);
           const avisouEmS = await ouvir(/PROBLEMA: O vigia do sistema A/, t0, 200);
@@ -2315,8 +2325,10 @@ export const GRUPOS: Grupo[] = [
           const t1 = Date.now();
           m.agendarVigia(s);
           const voltouEmS = await ouvir(/VOLTOU AO NORMAL[^\n]*O vigia do sistema A/, t1, 200);
-          const falouDoB = await disseram(/O vigia do sistema B/, t0); // controle: o que não parou
-          const evidencia = { avisouEmS, vezes, voltouEmS, avisosSobreOQueNaoParou: falouDoB };
+          // Controle: o que não parou. O texto vai para a evidência (as frases são fixas, sem dado de ninguém).
+          const sobreOB = (await m.avisosDoTime()).filter((x) => Date.parse(x.em) >= t0 && /O vigia do sistema B/.test(x.texto)).map((x) => ({ em: x.em, texto: x.texto }));
+          const falouDoB = sobreOB.length;
+          const evidencia = { paradaDeAntes: { acusadosAntes, encerrouEmS }, avisouEmS, vezes, voltouEmS, avisosSobreOQueNaoParou: falouDoB, ...(falouDoB > 0 ? { oQueDisseram: sobreOB } : {}) };
           reg("6.vigia.sistema", veredito(avisouEmS !== null && avisouEmS <= 185 && vezes === 1 && voltouEmS !== null && falouDoB === 0, evidencia, "o aviso não veio em 3 minutos, se repetiu, não avisou a volta, ou falou de um vigia que não parou"));
         });
 
