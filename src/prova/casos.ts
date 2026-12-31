@@ -16,7 +16,7 @@ import { novaLembranca, olharDeFora } from "../vigia/fora.ts";
 import { causaDaAgenda, lerAgenda } from "./conferir-agenda.ts";
 import { SQL_VIGIAS_ACUSADOS, modoMedido, type Modo } from "./modo.ts";
 import { Mundo, codigoDaPagina, codigoTotp, dormir, motivoDaPagina, recusaDoGancho, sessaoDoToken, type PessoaTeste, type TentativaDireta } from "./mundo.ts";
-import { Navegador, quemEsta } from "./navegador.ts";
+import { Navegador, camposDaPagina, quemEsta } from "./navegador.ts";
 
 export interface Parcial {
   estado: EstadoCaso;
@@ -2310,11 +2310,11 @@ export const GRUPOS: Grupo[] = [
           // O 6.vigia.agenda parou os três por uns 100 segundos, e o Hub ouve o sinal de cada sistema com uma volta de atraso:
           // conforme o segundo da parada, ele acusa um sistema (com razão), e o "voltou ao normal" sai minutos depois. Esse aviso
           // é da parada de antes. O caso só começa com ela encerrada; daí em diante, qualquer palavra sobre o B é falha.
-          const acusados = () => Number(m.sql("hub", SQL_VIGIAS_ACUSADOS)[0]![0]);
+          const acusados = () => m.sql("hub", SQL_VIGIAS_ACUSADOS).map((l) => l[0]!);
           const acusadosAntes = acusados();
-          const encerrouEmS = await m.esperar(() => acusados() === 0, 240, 5);
+          const encerrouEmS = await m.esperar(() => acusados().length === 0, 240, 5);
           if (encerrouEmS === null) {
-            reg("6.vigia.sistema", { estado: "erro", evidencia: { acusadosAntes, encerrouEmS }, motivo: "o Hub ainda acusava um vigia 4 minutos depois de todos voltarem: o caso não mediria a parada que ele mesmo faz" });
+            reg("6.vigia.sistema", { estado: "erro", evidencia: { acusadosAntes, encerrouEmS, aindaAcusados: acusados() }, motivo: "o Hub ainda acusava um vigia 4 minutos depois de todos voltarem: o caso não mediria a parada que ele mesmo faz" });
             return;
           }
           const t0 = Date.now();
@@ -2448,6 +2448,181 @@ export const GRUPOS: Grupo[] = [
           m.desagendarVigia(x);
           await m.pararRelogios(x, false);
         }
+      }
+    },
+  },
+
+  // ----------------------------------------------------------------------------------------- a pool e o nick
+  {
+    // Por último, e a origem é desfeita no fim: com ela definida, o Hub passa a copiar sozinho a pool de quem entra pela
+    // primeira vez, e os outros casos mediriam isso junto. As duas pessoas são só daqui. Tudo no Sistema A, pelas telas do dono.
+    // Os `await` antes de m.sql são para o ensaio em memória (testes/hospedada/prova-pool-e-nick.test.ts), que roda este grupo.
+    nome: "3 · a pool e o nick",
+    precisaProvedor: true,
+    previstos: [
+      c("3.cadastro.troca", 3, false, "Um dono, com o código do celular, troca a pool e o nick de alguém no Hub: o sistema aplica os dois"),
+      c("3.cadastro.corte", 3, false, "Caminho cortado: no sistema vale o de antes, o time é avisado, e a pool nova chega sozinha quando ele volta"),
+      c("3.cadastro.recusa", 3, false, "O sistema recusa: nem a pool nem o nick mudam nele, e o time vê o motivo"),
+      c("3.cadastro.antes", 3, false, "Quem ainda não entrou pelo Hub: ele não manda, e a pool e o nick do sistema ficam como estavam"),
+      c("3.cadastro.proprio", 3, false, "O dono não muda a própria pool nem o próprio nick pela tela"),
+    ],
+    async rodar(m, registrar) {
+      const s = "a" as const;
+      const D = "/equipe-e-donos";
+      const { anotar: reg, isolar } = comIsolamento(registrar, () => m.cortarAvisos(s, false));
+      const valor = async (papel: "hub" | "a", consulta: string) => (await m.sql(papel, consulta))[0]?.[0] ?? "";
+      const noSistema = async (p: PessoaTeste) => {
+        const l = (await m.sql(s, `select p.nick, coalesce(o.nome, '') from public.perfis p left join public.pools_daqui o on o.id = p.pool_id where p.id = ${Mundo.uuid(p.conta[s]!.id)}`))[0]!;
+        return { nick: l[0]!, pool: l[1]! };
+      };
+      const guardado = async (id: string) => {
+        const l = (await m.sql("hub", `select p.nick, coalesce(o.nome, ''), p.pool_manda_desde is not null, p.nick_manda_desde is not null, p.cadastro_versao from public.pessoas p left join public.pools o on o.id = p.pool_id where p.id = ${Mundo.uuid(id)}`))[0]!;
+        return { nick: l[0]!, pool: l[1]!, mandaNaPool: l[2] === "t", mandaNoNick: l[3] === "t", versao: l[4]! };
+      };
+      /** O que o sistema respondeu sobre o cadastro de AGORA. Vazio = ainda nada. */
+      const resposta = (p: PessoaTeste) => valor("hub", `select n.situacao from public.cadastros_nos_sistemas n join public.pessoas p on p.id = n.pessoa_id and p.cadastro_versao = n.versao where p.id = ${Mundo.uuid(p.hubId)} and n.sistema_id = '${s}'`);
+      const iguais = (x: { nick: string; pool: string }, y: { nick: string; pool: string }) => x.nick === y.nick && x.pool === y.pool;
+      const ouvir = (frase: RegExp, desde: number) => m.esperar(async () => (await m.avisosDoTime()).some((x) => Date.parse(x.em) >= desde && frase.test(x.texto)), 90, 3);
+      // Pelas telas do dono, com o que cada página põe no formulário.
+      const tela = (p: PessoaTeste, qual = "") => m.noHub(m.equipe, `${D}/cadastro${qual}?id=${p.hubId}`);
+      const mudarPool = async (p: PessoaTeste, pool: string) => {
+        const pergunta = await m.noHub(m.equipe, `${D}/cadastro/pool`, { ...camposDaPagina((await tela(p, "/pool")).texto), pool });
+        return m.noHub(m.equipe, `${D}/cadastro/pool`, camposDaPagina(pergunta.texto));
+      };
+      const trocarNick = async (p: PessoaTeste, nick: string) => m.noHub(m.equipe, `${D}/cadastro/nick`, { ...camposDaPagina((await tela(p, "/nick")).texto), nick });
+      const poolDeLa = (nome: string) => valor(s, `insert into public.pools_daqui (nome) values (${Mundo.lit(nome)}) returning id`);
+      /** Cria uma pool no Hub e diz qual é a dela no sistema. Devolve o número dela no Hub. */
+      const poolDoHub = async (nome: string, nomeDeLa: string, ref: string) => {
+        const id = new URL((await m.noHub(m.equipe, `${D}/pools`, { nome })).url).searchParams.get("id");
+        if (!id) throw new Error(`a pool ${nome} não foi criada no Hub`);
+        const par = await m.noHub(m.equipe, `${D}/pool/par`, { id, sistema: s, ref, vista: "", certo: "sim" });
+        if (par.status !== 200 || !par.texto.includes(`É a pool <strong>${nomeDeLa}</strong>`)) throw new Error(`o par da pool ${nome} não foi definido (${par.status})`);
+        return id;
+      };
+
+      await m.renovarSessoesDoTime();
+      const p = await m.semearPessoa("pietra_teste", { a: "existente" });
+      const q = await m.semearPessoa("norma_teste", { a: "existente" }, { naoVirou: true });
+      await m.garantirLigacao(p, s); // ela entra pelo Hub ANTES da origem: assim nenhuma cópia começa no meio dos casos
+      const leste = await poolDeLa("Leste");
+      await m.sql(s, `update public.perfis set pool_id = ${Mundo.uuid(leste)} where id in (${Mundo.uuid(p.conta.a!.id)}, ${Mundo.uuid(q.conta.a!.id)})`);
+      const azul = await poolDoHub("Azul", "Norte", await poolDeLa("Norte"));
+      const verde = await poolDoHub("Verde", "Sul", await poolDeLa("Sul"));
+      // O time só é avisado de uma mudança parada há 5 minutos, contados também do acesso e da entrada dela: os dois envelhecem aqui.
+      await m.sql("hub", `update public.acessos set concedido_em = now() - interval '10 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)}; update public.contas_ligadas set ligado_em = now() - interval '10 minutes' where pessoa_id = ${Mundo.uuid(p.hubId)} and ligado_em is not null`);
+      await m.sql("hub", `select public.definir_origem_do_cadastro('${s}')`);
+      try {
+        await isolar(["3.cadastro.troca"], async () => {
+          const antes = { noSistema: await noSistema(p), noHub: await guardado(p.hubId) };
+          const [velho, novo] = [p.nick, "pietra_nova"];
+          const soSenha = new Navegador();
+          await m.entrarNoHub(soSenha, m.dono.nick, m.dono.senha);
+          const envio = { id: p.hubId, versao: antes.noHub.versao };
+          const semCodigo = { pool: (await m.noHub(soSenha, `${D}/cadastro/pool`, { ...envio, pool: verde, certo: "sim" })).status, nick: (await m.noHub(soSenha, `${D}/cadastro/nick`, { ...envio, nick: novo })).status, nadaMudou: (await guardado(p.hubId)).versao === antes.noHub.versao };
+
+          await mudarPool(p, verde);
+          const poolEmS = await m.esperar(async () => (await noSistema(p)).pool === "Sul", 30, 1);
+          await trocarNick(p, novo);
+          const nickEmS = await m.esperar(async () => (await noSistema(p)).nick === novo, 30, 1);
+          const depois = { noSistema: await noSistema(p), noHub: await guardado(p.hubId) };
+          if (depois.noHub.nick === novo) p.nick = novo;
+          const respondeuEmS = await m.esperar(async () => (await resposta(p)) === "aplicado", 15, 1);
+          const paginaDizIgual = (await tela(p)).texto.includes("Igual ao daqui.");
+          const login = { nickVelho: (await m.entrarNoHub(new Navegador(), velho, p.senha)).status, nickNovo: (await m.entrarNoHub(new Navegador(), novo, p.senha)).status };
+          const evidencia = { antes, donoSoComASenha: semCodigo, poolChegouEmS: poolEmS, nickChegouEmS: nickEmS, depois, respondeuEmS, paginaDizIgual, login };
+          if (antes.noSistema.pool !== "Leste" || antes.noHub.mandaNaPool || antes.noHub.mandaNoNick) reg("3.cadastro.troca", { estado: "erro", evidencia, motivo: "o preparo falhou: antes da troca, o Hub já mandava, ou o sistema não tinha a pool de partida" });
+          else reg("3.cadastro.troca", veredito(semCodigo.pool === 403 && semCodigo.nick === 403 && semCodigo.nadaMudou && iguais(depois.noSistema, { nick: novo, pool: "Sul" }) && iguais(depois.noHub, { nick: novo, pool: "Verde" }) && respondeuEmS !== null && paginaDizIgual && login.nickVelho === 401 && login.nickNovo === 200, evidencia, "o dono mudou algo só com a senha, a pool ou o nick não chegou ao sistema, ou o nick novo não entra no Hub"));
+        });
+
+        await isolar(["3.cadastro.corte"], async () => {
+          const antes = await noSistema(p);
+          const nickDoHub = (await guardado(p.hubId)).nick;
+          const t0 = Date.now();
+          await m.cortarAvisos(s, true);
+          let noCorte;
+          try {
+            await mudarPool(p, azul);
+            // Só vale depois de a entrega ter falhado mesmo: ela corre solta.
+            const falhouEmS = await m.esperar(async () => Number(await valor("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(p.hubId)} and tipo = 'mudanca' and entregue_em is null and tentativas > 0`)) > 0, 20, 1);
+            // O nick muda como ela entra: sem o sistema dizer que aceita, a tela segura a troca inteira.
+            const nick = await trocarNick(p, "pietra_corte");
+            await m.sql("hub", `update public.pessoas set cadastro_mudou_em = now() - interval '6 minutes' where id = ${Mundo.uuid(p.hubId)}`);
+            const avisouEmS = await ouvir(/PROBLEMA: A pool ou o nick de \d+ pessoas? mudou no Hub há mais de 5 minutos, e o sistema A ainda não respondeu/, t0);
+            noCorte = { entregaFalhouEmS: falhouEmS, noHub: await guardado(p.hubId), noSistema: await noSistema(p), trocaDeNick: { status: nick.status, dizPorQue: nick.texto.includes("não respondeu, e sem ele não dá para trocar") }, adiantouORelogio: "5 minutos", avisouEmS };
+          } finally {
+            await m.cortarAvisos(s, false);
+          }
+          const chegouEmS = await m.esperar(async () => (await noSistema(p)).pool === "Norte", 90, 2);
+          const evidencia = { antes, noCorte, chegouQuandoOCaminhoVoltouEmS: chegouEmS, depois: await noSistema(p) };
+          if (antes.pool === "Norte" || noCorte.noHub.pool !== "Azul" || noCorte.entregaFalhouEmS === null) reg("3.cadastro.corte", { estado: "erro", evidencia, motivo: "o preparo falhou: a pool não mudou no Hub, ou o corte não segurou a entrega" });
+          else reg("3.cadastro.corte", veredito(iguais(noCorte.noSistema, antes) && noCorte.trocaDeNick.status === 409 && noCorte.trocaDeNick.dizPorQue && noCorte.noHub.nick === nickDoHub && noCorte.avisouEmS !== null && chegouEmS !== null, evidencia, "o sistema não ficou com o de antes, o nick mudou sem ele responder, o time não foi avisado, ou a pool não chegou sozinha em 90 s"));
+        });
+
+        await isolar(["3.cadastro.recusa"], async () => {
+          if ((await m.esperar(async () => (await resposta(p)) === "aplicado", 30, 1)) === null) throw new Error("o sistema ainda não tinha aplicado a mudança anterior: não daria para saber o que esta mudou");
+          const antes = await noSistema(p);
+          const t0 = Date.now();
+          // Na pergunta: o nick é de outra conta de lá (a do time do sistema). Nem o Hub muda.
+          const versao = (await guardado(p.hubId)).versao;
+          const tomado = await trocarNick(p, "time_teste");
+          const naPergunta = { status: tomado.status, dizPorQue: tomado.texto.includes("outra conta de lá já tem esse nick"), hubNaoMudou: (await guardado(p.hubId)).versao === versao };
+          // Na gravação: o time do sistema excluiu a pool que é par da nova. O nick serve, e a função do sistema o grava ANTES de
+          // chegar à pool: é isso que o banco tem de desfazer.
+          const oeste = await poolDeLa("Oeste");
+          const cinza = await poolDoHub("Cinza", "Oeste", oeste);
+          const excluiu = await valor(s, `select public.excluir_pool_daqui(${Mundo.uuid(oeste)})`);
+          const respondeu = async () => ((await m.esperar(async () => (await resposta(p)) !== "", 30, 1)) === null ? "" : resposta(p));
+          await mudarPool(p, cinza);
+          const soAPool = { resposta: await respondeu(), noSistema: await noSistema(p) };
+          const nick = "pietra_outra";
+          await trocarNick(p, nick);
+          const asDuas = { resposta: await respondeu(), noSistema: await noSistema(p), noHub: await guardado(p.hubId) };
+          if (asDuas.noHub.nick === nick) p.nick = nick;
+          const donoVeOMotivo = (await tela(p)).texto.includes("não tem mais a pool que está como par desta");
+          const avisouEmS = await ouvir(/PROBLEMA: O sistema A recusou a pool ou o nick de \d+ pessoas?/, t0);
+          // Controle: corrigida a pool, os dois entram. A recusa era por ela, e o caminho estava aberto.
+          await mudarPool(p, verde);
+          const corrigidoEmS = await m.esperar(async () => iguais(await noSistema(p), { nick, pool: "Sul" }), 30, 1);
+          const evidencia = { antes, naPergunta, poolExcluidaLa: excluiu, soAPool, asDuas, donoVeOMotivo, avisouEmS, controleCorrigidoEmS: corrigidoEmS };
+          const nadaMudou = iguais(soAPool.noSistema, antes) && iguais(asDuas.noSistema, antes);
+          if (!nadaMudou) reg("3.cadastro.recusa", { estado: "falhou", evidencia, motivo: "a pool ou o nick mudou no sistema que recusou" });
+          else if (excluiu !== "excluida" || soAPool.resposta === "" || asDuas.resposta === "" || !iguais(asDuas.noHub, { nick, pool: "Cinza" }) || corrigidoEmS === null) reg("3.cadastro.recusa", { estado: "erro", evidencia, motivo: "um controle falhou: a troca não aconteceu no Hub, o sistema não respondeu, ou os dois não entraram depois de corrigida a pool" });
+          else reg("3.cadastro.recusa", veredito(naPergunta.status === 409 && naPergunta.dizPorQue && naPergunta.hubNaoMudou && soAPool.resposta === "pool_nao_existe" && asDuas.resposta === "pool_nao_existe" && donoVeOMotivo && avisouEmS !== null, evidencia, "o sistema não disse por que recusou, o Hub trocou um nick já tomado lá, ou o time não viu o motivo"));
+        });
+
+        await isolar(["3.cadastro.antes"], async () => {
+          const antes = { noSistema: await noSistema(q), noHub: await guardado(q.hubId) };
+          const controle = (await tela(p, "/pool")).status; // a mesma página, de quem já entrou
+          const pagina = (await tela(q, "/pool")).status;
+          const envio = (await m.noHub(m.equipe, `${D}/cadastro/pool`, { id: q.hubId, versao: antes.noHub.versao, pool: verde, certo: "sim" })).status;
+          // O nick dela no Hub muda, porque é o login de lá. O sistema é avisado, pergunta, e ouve que o Hub não manda nisto.
+          const ultimo = Number(await valor("hub", `select coalesce(max(id), 0) from public.fila_avisos where pessoa_id = ${Mundo.uuid(q.hubId)}`));
+          await trocarNick(q, "norma_nova");
+          const ouviuEmS = await m.esperar(async () => Number(await valor("hub", `select count(*) from public.fila_avisos where pessoa_id = ${Mundo.uuid(q.hubId)} and id > ${ultimo} and entregue_em is not null`)) > 0, 30, 1);
+          const depois = { noSistema: await noSistema(q), noHub: await guardado(q.hubId) };
+          if (depois.noHub.nick === "norma_nova") q.nick = "norma_nova";
+          // Definir a origem e trocar a pool de uma pessoa não faz o Hub mandar em mais ninguém.
+          const outras = Number(await valor("hub", `select count(*) from public.pessoas where (pool_manda_desde is not null or nick_manda_desde is not null) and id <> ${Mundo.uuid(p.hubId)}`));
+          const evidencia = { antes, controlePaginaDeQuemJaEntrou: controle, mudarAPool: { pagina, envio }, oSistemaOuviuEmS: ouviuEmS, depois, outrasEmQueOHubManda: outras };
+          if (controle !== 200 || depois.noHub.nick !== "norma_nova" || ouviuEmS === null) reg("3.cadastro.antes", { estado: "erro", evidencia, motivo: "um controle falhou: a página não abre nem para quem já entrou, ou o aviso da mudança não chegou ao sistema" });
+          else reg("3.cadastro.antes", veredito(pagina === 409 && envio === 409 && iguais(depois.noSistema, { nick: "norma_teste", pool: "Leste" }) && !depois.noHub.mandaNaPool && !depois.noHub.mandaNoNick && outras === 0, evidencia, "a pool ou o nick de quem ainda não entrou pelo Hub mudou no sistema, ou o Hub passou a mandar em alguém sem um dono escolher"));
+        });
+
+        await isolar(["3.cadastro.proprio"], async () => {
+          const eu = m.dono.hubId;
+          const antes = await guardado(eu);
+          const controle = (await tela(p, "/nick")).status;
+          const paginas = [];
+          for (const qual of ["/pool", "/nick"]) paginas.push((await tela(m.dono, qual)).texto.includes("Este é você"));
+          const envio = { id: eu, versao: antes.versao };
+          const envios = { pool: (await m.noHub(m.equipe, `${D}/cadastro/pool`, { ...envio, pool: verde, certo: "sim" })).status, nick: (await m.noHub(m.equipe, `${D}/cadastro/nick`, { ...envio, nick: "dono_novo" })).status, deNovo: (await m.noHub(m.equipe, `${D}/cadastro/de-novo`, { id: eu })).status };
+          const depois = await guardado(eu);
+          const evidencia = { controlePaginaDeOutraPessoa: controle, asPaginasDizemQueEEle: paginas, envios, antes, depois };
+          if (controle !== 200) reg("3.cadastro.proprio", { estado: "erro", evidencia, motivo: "o controle falhou: a página não abre nem para outra pessoa" });
+          else reg("3.cadastro.proprio", veredito(paginas.every(Boolean) && Object.values(envios).every((x) => x === 409) && depois.versao === antes.versao && depois.nick === antes.nick, evidencia, "o dono mudou a própria pool ou o próprio nick pela tela"));
+        });
+      } finally {
+        await m.sql("hub", "select public.definir_origem_do_cadastro(null)");
       }
     },
   },

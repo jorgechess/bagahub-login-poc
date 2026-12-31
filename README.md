@@ -107,7 +107,7 @@ npm run busca     # procura segredo e chave nos arquivos
 
 O modo `sem-gatilho` não é uma chave do sistema: nem a migração nem os servidores sabem que ele existe. Quem muda o banco é a própria prova (`src/prova/modo.ts`), por dentro do contêiner local, e ela se recusa fora do GitHub Actions ou num banco que não seja local.
 
-**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos da convivência e da senha devem somar de 1 a 3 minutos no modo padrão; os dos vigias, de 15 a 20; e a segunda leva (senha, segunda etapa e recusa do Hub), de 6 a 8, quase tudo espera de verdade. Com a subida do ambiente, de 45 a 60 minutos. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 75.
+**Tempo.** A última execução completa teve cerca de 17 minutos só de casos, fora a subida do ambiente. Os casos da convivência e da senha devem somar de 1 a 3 minutos no modo padrão; os dos vigias, de 15 a 20; e a segunda leva (senha, segunda etapa e recusa do Hub), de 6 a 8, quase tudo espera de verdade. Com a subida do ambiente, de 45 a 60 minutos; a última execução com tudo isso levou 49. Os casos da pool e do nick, que vieram depois, devem somar de 2 a 3. O modo `sem-gatilho` deve levar de 15 a 25: cada identidade errada desfeita suspende a conta por 90 segundos. São estimativas; o limite do trabalho é de 75.
 
 ## Como ler o resultado
 
@@ -129,7 +129,7 @@ Um resultado por pergunta: **sim**, **não**, **parcial**, **provisório** ou **
 | 0 | Três Supabase sobem juntos no mesmo executor, e o sistema aceita o Hub como provedor? | 0.1, 0.2a | |
 | 1 | Entrou no Hub uma vez: o segundo sistema abre sem senha? | 1 | 1h |
 | 2 | A senha embaralhada (bcrypt) de um sistema entra no Hub sem a pessoa trocar? | 2 | |
-| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.senha.provisoria, 3.senha.restaurada, 3.senha.criada, 3.senha.igual, 3.equipe.etapa, 3.equipe.senha, 3.equipe.celular, 3.equipe.sistema, 3.equipe.limite; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
+| 3 | As contas se ligam sem duplicar e sem ligar a pessoa errada? | 3a, 3b, 3c, 3c2, 3f, 3i | 3d, 3e, 3g, 3h, 3c2.direto, 3c2.codigo, 3b.excecao, 3b.sessao, 3.avisos, 3.troca, 3i.criacao, 3.credencial, 3.renovacao, 3.fecha, 3.convive.fora, 3.convive.virada, 3.convive.saida, 3.convive.bloqueio, 3.convive.nova, 3.convive.social, 3.senha.nova, 3.senha.direta, 3.senha.atraso, 3.senha.provisoria, 3.senha.restaurada, 3.senha.criada, 3.senha.igual, 3.equipe.etapa, 3.equipe.senha, 3.equipe.celular, 3.equipe.sistema, 3.equipe.limite, 3.cadastro.troca, 3.cadastro.corte, 3.cadastro.recusa, 3.cadastro.antes, 3.cadastro.proprio; no modo sem-gatilho, 3.tras.entrada, 3.tras.faxina, 3.tras.codigo, 3.tras.suspensao |
 | 4 | Quem não é cadastrado, ou não tem acesso, fica de fora, inclusive aprovando direto pela API? | 4a, 4b, 4f, 4g | 4c, 4d, 4e, 4h, 4i |
 | 5 | Tirar o acesso derruba página e API em até 5 minutos? E devolver funciona? | 5, 5d, 5e | |
 | 6 | Com o Hub fora, a reserva deixa entrar sem furar a retirada? | 6a, 6b, 6b.antes, 6c, 6f, 6g | 6d, 6e, 6.vigia.agenda, 6.vigia.dupla, 6.vigia.sistema, 6.vigia.hub, 6.vigia.protecao, 6.vigia.senha, 6.vigia.recusa, 6.vigia.fora |
@@ -261,6 +261,16 @@ O Hub guarda uma pool por pessoa, e ela vale em todos os sistemas. O nick é o m
 - **Sozinha, a cópia acontece uma vez por pessoa, na primeira virada.** O banco marca quem o Hub já mandou ou já copiou, e a marca não se apaga: nem ao sair do grupo, nem ao desfazer a ligação. Senão, quem controla o sistema-origem, ou alguém da equipe que não é dono, trocaria em todos os sistemas a pool que um dono escolheu.
 - **Saiu do grupo no sistema-origem, ou a ligação com ele foi desfeita:** o Hub deixa de mandar, e cada sistema fica com o valor que tem. Na volta, na origem vale o que estiver lá, e nada vai sozinho aos outros: a pessoa aparece em "Trazer", e um dono confirma. Se o Hub não ouviu a saída, o sistema não aceita nada dele até contá-la.
 - **Retirar e devolver** não mexem em pool nem em nick. O que mudou enquanto a pessoa estava fora chega na devolução.
+
+| Caso (modo com-gatilho) | O que faz | Controle |
+|---|---|---|
+| 3.cadastro.troca | Um dono troca a pool e o nick de alguém, pelas telas. O sistema aplica os dois, e ela passa a entrar no Hub só com o nick novo | O dono só com a senha tenta o mesmo antes, e nada muda |
+| 3.cadastro.corte | Corta o caminho e muda a pool: no sistema vale a de antes, e o time é avisado (o teste envelhece a mudança em 5 minutos). Religa, e ela chega sozinha. O nick não se troca com o sistema mudo: a tela segura | A entrega falhou mesmo durante o corte |
+| 3.cadastro.recusa | Um nick já tomado no sistema: nem o Hub muda. Depois, uma pool que o sistema excluiu, junto de um nick que serve: ele recusa, e nenhum dos dois muda lá. O dono vê o motivo na página, e o time é avisado | Corrigida a pool, os dois entram |
+| 3.cadastro.antes | Quem ainda não entrou pelo Hub: a pool não se muda, e o nick novo vale só no Hub. O sistema ouve o aviso e não toca em nada | A mesma página abre para quem já entrou, e o aviso foi entregue |
+| 3.cadastro.proprio | O dono tenta mudar a própria pool, o próprio nick e mandar de novo | As mesmas páginas abrem para outra pessoa |
+
+**Os cinco ainda não rodaram contra o Supabase local.** O grupo inteiro roda em memória em `testes/hospedada/prova-pool-e-nick.test.ts`. É o último da prova: ele define a origem, e a desfaz no fim. A cópia inicial, "Trazer" e a saída do grupo continuam vistas só em memória.
 
 ### O time, com segunda etapa
 

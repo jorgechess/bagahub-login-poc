@@ -308,7 +308,12 @@ export class Mundo {
     return nav.ir(`${urlWeb("hub")}/login`, { metodo: "POST", formulario: { nick, senha, next } });
   }
 
-  escolherNoFalso = (nav: Navegador, quem: string) => nav.ir(`http://${HOST_INTERNO}:${PORTAS.falso}/escolher?quem=${quem}`);
+  /** Uma página do Hub, no navegador de alguém. Com `formulario`, um envio. */
+  noHub(nav: Navegador, caminho: string, formulario?: Record<string, string>): Promise<Visita> {
+    return nav.ir(`${urlWeb("hub")}${caminho}`, formulario ? { metodo: "POST", formulario } : {});
+  }
+
+  escolherNoFalso =(nav: Navegador, quem: string) => nav.ir(`http://${HOST_INTERNO}:${PORTAS.falso}/escolher?quem=${quem}`);
 
   /** O teste faz o papel do sistema: pede um código ao Hub pela página de consentimento. */
   async codigoPelaPagina(nav: Navegador, s: Sistema): Promise<{ codigo: string | null; verificador: string; visita: Visita }> {

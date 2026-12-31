@@ -28,6 +28,17 @@ export function seguimentoDaPagina(html: string): string | null {
   return m ? m[1]!.replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n))) : null;
 }
 
+/** O que o formulário da página enviaria, sem ninguém mexer. */
+export function camposDaPagina(html: string): Record<string, string> {
+  const saida: Record<string, string> = {};
+  for (const [i] of html.matchAll(/<input [^>]*>/g)) {
+    const de = (a: string) => (new RegExp(` ${a}="([^"]*)"`).exec(i)?.[1] ?? "").replace(/&#(\d+);/g, (_t, n: string) => String.fromCharCode(Number(n)));
+    if (["checkbox", "radio"].includes(de("type")) && !/ checked/.test(i)) continue;
+    if (de("name")) saida[de("name")] = de("value");
+  }
+  return saida;
+}
+
 /** O nick da conta aberta, na página da conta do Hub. Null se a página não é ela. */
 export const quemEsta = (html: string) => /<h1 [^>]*id="quem">([^<]+)</.exec(html)?.[1] ?? null;
 

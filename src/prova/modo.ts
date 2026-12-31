@@ -48,8 +48,8 @@ export const SQL_ANULA_FALHAR_FECHADO = `
 export const SQL_ADIANTA_A_VOLTA = `
   update public.hub_protecao set assinatura = public.assinatura_das_protecoes(), valendo_desde = '-infinity';`;
 
-/** No banco do Hub: de quantos sistemas ele ainda tem em aberto "o vigia parou". Só chega a zero depois de o aviso de volta sair. */
-export const SQL_VIGIAS_ACUSADOS = "select count(*)::int from public.hub_vigia_problema where dono = 'dentro' and chave like 'vigia\\_sistema:%'";
+/** No banco do Hub: de quais sistemas ele ainda tem em aberto "o vigia parou". A lista só fica vazia depois de o aviso de volta sair. */
+export const SQL_VIGIAS_ACUSADOS = "select split_part(chave, ':', 2) as sistema from public.hub_vigia_problema where dono = 'dentro' and chave like 'vigia\\_sistema:%' order by 1";
 
 /**
  * Comando como dono do banco, dentro do contêiner. O papel comum da prova (postgres) não é dono das tabelas do

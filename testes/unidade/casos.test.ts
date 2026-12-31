@@ -269,7 +269,7 @@ describe("os casos da senha e da segunda etapa que só o Auth prova", () => {
   });
   it("todo caso previsto está explicado no README", () => {
     const readme = ler("README.md");
-    for (const p of previstos.filter((x) => /^(3\.(senha|equipe|convive)|6\.vigia)\./.test(x.id))) expect(readme.includes(`| ${p.id} |`), p.id).toBe(true);
+    for (const p of previstos.filter((x) => /^(3\.(senha|equipe|convive|cadastro)|6\.vigia)\./.test(x.id))) expect(readme.includes(`| ${p.id} |`), p.id).toBe(true);
   });
 });
 

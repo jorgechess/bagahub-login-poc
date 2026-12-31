@@ -457,13 +457,14 @@ describe("os vigias", { timeout: 40_000 }, () => {
     // limite de 2 minutos cai no meio: o segundo da parada decide se ele acusa o B.
     for (const [parados, acusa] of [[85, false], [95, true]] as const) {
       it(`os três param por ${parados} segundos: o Hub ${acusa ? "acusa o B, e o aviso de volta só sai minutos depois; o caso da prova espera por ele" : "não acusa ninguém"}`, async () => {
-        const acusados = () => um<number>(H.db, SQL_VIGIAS_ACUSADOS);
+        const quais = async () => (await H.db.query<{ sistema: string }>(SQL_VIGIAS_ACUSADOS)).rows.map((l) => l.sistema);
+        const acusados = async () => (await quais()).length;
         await tempo(30);
         await volta("a", "b", "hub");
         await tempo(parados);
         await volta("hub", "a", "b"); // o Hub mede antes de ouvir os sistemas
         expect(mensagens(await novos(), /PROBLEMA: O vigia do sistema B/)).toBe(acusa ? 1 : 0);
-        expect(await acusados()).toBe(acusa ? 2 : 0);
+        expect(await quais()).toEqual(acusa ? ["a", "b"] : []);
         let esperou = 0;
         while ((await acusados()) > 0 && esperou < 240) {
           await tempo(30);

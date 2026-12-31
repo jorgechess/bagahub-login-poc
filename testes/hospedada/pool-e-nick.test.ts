@@ -2,7 +2,7 @@
 // um sobre o banco de verdade dele. Só o Auth é de mentira (servidores.ts). Duas cópias de cada servidor.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Sistema } from "../../src/config.ts";
-import { Navegador, type Visita } from "../../src/prova/navegador.ts";
+import { Navegador, camposDaPagina, type Visita } from "../../src/prova/navegador.ts";
 import { criarVigiaDoHub } from "../../src/vigia/hub.ts";
 import { criarVigiaDoSistema } from "../../src/vigia/sistema.ts";
 import { CADASTRO, subirMundo, type MundoDasTelas, type PessoaDaTela } from "./mundo-das-telas.ts";
@@ -13,15 +13,7 @@ const solta = (t: string) => t.replace(/&#(\d+);/g, (_t, n: string) => String.fr
 const lido = (v: Visita) => solta((/<main>([\s\S]*)<\/main>/.exec(v.texto)?.[1] ?? "").replace(/<\/(p|dd|dt|h1|h2|h3|li|a|span|strong|button|label)>/g, " ").replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").replace(/ ([.,?:])/g, "$1").trim();
 const titulo = (v: Visita) => solta(/<h1[^>]*>([^<]*)<\/h1>/.exec(v.texto)?.[1] ?? "");
 /** O que o formulário da página enviaria, sem ninguém mexer. */
-function campos(v: Visita): Record<string, string> {
-  const saida: Record<string, string> = {};
-  for (const [i] of v.texto.matchAll(/<input [^>]*>/g)) {
-    const de = (a: string) => solta(new RegExp(` ${a}="([^"]*)"`).exec(i)?.[1] ?? "");
-    if (["checkbox", "radio"].includes(de("type")) && !/ checked/.test(i)) continue;
-    if (de("name")) saida[de("name")] = de("value");
-  }
-  return saida;
-}
+const campos = (v: Visita) => camposDaPagina(v.texto);
 /** O valor da opção com este texto. */
 const opcaoDe = (v: Visita, texto: string) => new RegExp(`value="([^"]*)"[^>]*>${texto}</label>`).exec(v.texto)?.[1];
 
