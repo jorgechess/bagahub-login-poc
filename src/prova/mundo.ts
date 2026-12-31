@@ -313,7 +313,7 @@ export class Mundo {
     return nav.ir(`${urlWeb("hub")}${caminho}`, formulario ? { metodo: "POST", formulario } : {});
   }
 
-  escolherNoFalso =(nav: Navegador, quem: string) => nav.ir(`http://${HOST_INTERNO}:${PORTAS.falso}/escolher?quem=${quem}`);
+  escolherNoFalso = (nav: Navegador, quem: string) => nav.ir(`http://${HOST_INTERNO}:${PORTAS.falso}/escolher?quem=${quem}`);
 
   /** O teste faz o papel do sistema: pede um código ao Hub pela página de consentimento. */
   async codigoPelaPagina(nav: Navegador, s: Sistema): Promise<{ codigo: string | null; verificador: string; visita: Visita }> {

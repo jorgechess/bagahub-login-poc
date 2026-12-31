@@ -2615,11 +2615,15 @@ export const GRUPOS: Grupo[] = [
           const paginas = [];
           for (const qual of ["/pool", "/nick"]) paginas.push((await tela(m.dono, qual)).texto.includes("Este é você"));
           const envio = { id: eu, versao: antes.versao };
-          const envios = { pool: (await m.noHub(m.equipe, `${D}/cadastro/pool`, { ...envio, pool: verde, certo: "sim" })).status, nick: (await m.noHub(m.equipe, `${D}/cadastro/nick`, { ...envio, nick: "dono_novo" })).status, deNovo: (await m.noHub(m.equipe, `${D}/cadastro/de-novo`, { id: eu })).status };
+          // Só o 409 não basta: o dono de teste não tem conta em sistema, e a pool seria recusada por outro motivo.
+          // Cada envio precisa ser recusado por ser ele mesmo, com a frase da trava.
+          const visitas = { pool: await m.noHub(m.equipe, `${D}/cadastro/pool`, { ...envio, pool: verde, certo: "sim" }), nick: await m.noHub(m.equipe, `${D}/cadastro/nick`, { ...envio, nick: "dono_novo" }), deNovo: await m.noHub(m.equipe, `${D}/cadastro/de-novo`, { id: eu }) };
+          const envios = { pool: visitas.pool.status, nick: visitas.nick.status, deNovo: visitas.deNovo.status };
+          const recusadoPorSerEle = { pool: visitas.pool.texto.includes("Este é você"), nick: visitas.nick.texto.includes("Este é você"), deNovo: visitas.deNovo.texto.includes("Este é você") };
           const depois = await guardado(eu);
-          const evidencia = { controlePaginaDeOutraPessoa: controle, asPaginasDizemQueEEle: paginas, envios, antes, depois };
+          const evidencia = { controlePaginaDeOutraPessoa: controle, asPaginasDizemQueEEle: paginas, envios, recusadoPorSerEle, antes, depois };
           if (controle !== 200) reg("3.cadastro.proprio", { estado: "erro", evidencia, motivo: "o controle falhou: a página não abre nem para outra pessoa" });
-          else reg("3.cadastro.proprio", veredito(paginas.every(Boolean) && Object.values(envios).every((x) => x === 409) && depois.versao === antes.versao && depois.nick === antes.nick, evidencia, "o dono mudou a própria pool ou o próprio nick pela tela"));
+          else reg("3.cadastro.proprio", veredito(paginas.every(Boolean) && Object.values(envios).every((x) => x === 409) && Object.values(recusadoPorSerEle).every(Boolean) && depois.versao === antes.versao && depois.nick === antes.nick, evidencia, "o dono mudou a própria pool ou o próprio nick pela tela, ou foi recusado por outro motivo"));
         });
       } finally {
         await m.sql("hub", "select public.definir_origem_do_cadastro(null)");
