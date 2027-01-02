@@ -30,7 +30,7 @@ export interface Area {
   ler: () => string;
   escrever: (texto: string) => void;
 }
-interface Mesa {
+export interface Mesa {
   dizer: (texto: string) => void;
   /** Mostra o pedido, espera a tecla Enter e devolve o que foi escrito. */
   esperar: (pedido: string) => Promise<string>;
@@ -42,6 +42,12 @@ interface Mesa {
   guardar: (...segredos: string[]) => void;
 }
 
+/** O que um comando deste tipo pede e faz. O resto (leitor do teclado, área de transferência, limpeza, paradas) é igual para todos. */
+export interface Trabalho {
+  nomes: readonly string[];
+  fazer: (valores: Record<string, string>, mesa: Mesa, proibidos: string[] | null) => Promise<void>;
+}
+
 /** Projetos de verdade, em que este comando nunca pode mexer: um código por linha. Fora do git, porque o repositório é público. */
 export const ARQUIVO_DE_PROIBIDOS = join(RAIZ, ".projetos-proibidos.txt");
 
@@ -51,31 +57,76 @@ export const PRIMEIRA_PESSOA = "dono.ensaio";
 export const NUMERO_DA_PRIMEIRA = "0e5a1000-0000-4000-8000-000000000001";
 
 /** Parada prevista. O texto vai para a tela, e dela para a equipe: nunca leva segredo nem o que estava copiado. */
-class Parada extends Error {
+export class Parada extends Error {
   constructor(texto: string) {
     super(`PAREI: ${texto}`);
   }
 }
-const DE_NOVO = "Pode colar o mesmo comando de novo. Se parar no mesmo ponto, mande esta linha para a equipe: ela não tem segredo.";
-const NADA_MUDOU = "Nada foi mudado.";
+export const DE_NOVO = "Pode colar o mesmo comando de novo. Se parar no mesmo ponto, mande esta linha para a equipe: ela não tem segredo.";
+export const NADA_MUDOU = "Nada foi mudado.";
 
 /** Texto no formato de um .env, que a Vercel aceita colar de uma vez. Aspas simples: um dos valores é JSON. */
-const paraColar = (v: Record<string, string>) => Object.entries(v).map(([nome, valor]) => `${nome}='${valor}'`).join("\n");
+export const paraColar = (v: Record<string, string>) => Object.entries(v).map(([nome, valor]) => `${nome}='${valor}'`).join("\n");
 
-const BANCO = /^https:\/\/([a-z0-9]{20})\.supabase\.co\/?$/;
+export const BANCO = /^https:\/\/([a-z0-9]{20})\.supabase\.co\/?$/;
 const PAGINA = /^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?\.vercel\.app\/?$/;
+
+export const proibido = (codigo: string, proibidos: string[] | null) => proibidos?.some((p) => p.toLowerCase().includes(codigo)) === true;
 
 /** Confere os quatro endereços antes de existir qualquer chave. A mensagem diz qual está errado, sem repeti-lo. */
 function conferirEnderecos(e: Enderecos, proibidos: string[] | null): void {
   for (const nome of ["hub", "sistema"] as const) {
     const codigo = BANCO.exec(e[nome])?.[1];
     if (!codigo) throw new Parada(`--${nome} não é o endereço de um projeto do Supabase. Copie de novo o comando que a equipe mandou. ${NADA_MUDOU}`);
-    if (proibidos?.some((p) => p.toLowerCase().includes(codigo))) throw new Parada(`--${nome} é um projeto de verdade, da lista de proibidos. Avise a equipe. ${NADA_MUDOU}`);
+    if (proibido(codigo, proibidos)) throw new Parada(`--${nome} é um projeto de verdade, da lista de proibidos. Avise a equipe. ${NADA_MUDOU}`);
   }
   for (const nome of ["hub-pagina", "sistema-pagina"] as const)
     if (!PAGINA.test(e[nome])) throw new Parada(`--${nome} não é um endereço terminado em .vercel.app. Copie de novo o comando que a equipe mandou. ${NADA_MUDOU}`);
   const origem = (n: keyof Enderecos) => new URL(e[n]).origin;
   if (origem("hub") === origem("sistema") || origem("hub-pagina") === origem("sistema-pagina")) throw new Parada(`o Hub e o sistema estão com o mesmo endereço. Avise a equipe. ${NADA_MUDOU}`);
+}
+
+/** Sem resposta (internet, demora) vira uma frase; o erro original pode citar o pedido, e não é mostrado. */
+export async function rede<T>(nomeDoProjeto: string, pedido: Promise<T>): Promise<T> {
+  try {
+    return await pedido;
+  } catch {
+    throw new Parada(`não consegui falar com o projeto ${nomeDoProjeto}: a internet caiu ou ele demorou a responder. Confira a internet. ${DE_NOVO}`);
+  }
+}
+/** Pede a chave secreta de um projeto até vir a certa. `conferir` usa a chave e diz, em `recusa`, por que o projeto não serve. */
+export async function chaveDe(mesa: Mesa, nomeDoProjeto: string, conferir: (chave: string) => Promise<Resposta & { recusa: string | null }>): Promise<string> {
+  let pedido = `Abra o projeto ${nomeDoProjeto} no Supabase, em Settings > API Keys, copie a chave secreta (começa por sb_secret_)`;
+  for (;;) {
+    await mesa.esperar(`${pedido} e aperte Enter aqui.`);
+    const chave = mesa.colado().trim();
+    if (/^sb_secret_\S{10,}$/.test(chave)) {
+      mesa.guardar(chave);
+      const r = await rede(nomeDoProjeto, conferir(chave));
+      if (r.recusa) throw new Parada(`${r.recusa} ${NADA_MUDOU}`);
+      if (r.ok) return chave;
+      pedido = `Essa chave não abriu o projeto ${nomeDoProjeto} (resposta ${r.status}). Confira se é a dele, copie de novo`;
+    } else if (FORMATO_ANTIGO.test(chave)) {
+      mesa.dizer("Essa é a chave do formato antigo. Já a apaguei daqui. Copie a que começa por sb_secret_.");
+      pedido = `Copie a chave secreta do projeto ${nomeDoProjeto}`;
+    } else pedido = `O que está copiado não é uma chave secreta. Copie a do projeto ${nomeDoProjeto}`;
+  }
+}
+const falhou = (oQue: string, status: number) => new Parada(`${oQue} (resposta ${status}). ${DE_NOVO}`);
+/**
+ * A primeira pessoa do Hub, com a senha provisória que volta. A senha de uma conta que já existe não se troca por aqui (a guarda
+ * do Hub recusa): a conta de uma tentativa anterior sai, e com ela a linha em pessoas. `feito`: o que já está pronto, se parar.
+ */
+export async function criarPrimeira(hub: string, secreta: string, pessoa: { id: string; nick: string }, feito: string): Promise<string> {
+  const [auth, dados] = [new Auth(hub, secreta), new Dados(hub, secreta)];
+  const senha = sortearSenha(pessoa.nick);
+  const antiga = await rede("do Hub", auth.apagarUsuario(pessoa.id));
+  if (!antiga.ok && antiga.status !== 404) throw falhou(`${feito}, mas a primeira pessoa de uma tentativa anterior não saiu`, antiga.status);
+  const u = await rede("do Hub", auth.criarUsuario({ id: pessoa.id, email: enderecoInterno(pessoa.nick), email_confirm: true, password: senha }));
+  if (!u.ok) throw falhou(`${feito}, mas a primeira pessoa não foi criada`, u.status);
+  const g = await rede("do Hub", dados.inserir("pessoas", { ...pessoa, papel_hub: "nenhum", trocar_senha: true }));
+  if (!g.ok) throw falhou(`${feito}, mas a primeira pessoa não foi gravada`, g.status);
+  return senha;
 }
 
 async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): Promise<void> {
@@ -89,49 +140,24 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
     if (resposta !== "") throw new Parada(`você não confirmou os endereços. ${NADA_MUDOU}`);
   }
 
-  /** Sem resposta (internet, demora) vira uma frase; o erro original pode citar o pedido, e não é mostrado. */
-  async function rede<T>(nomeDoProjeto: string, pedido: Promise<T>): Promise<T> {
-    try {
-      return await pedido;
-    } catch {
-      throw new Parada(`não consegui falar com o projeto ${nomeDoProjeto}: a internet caiu ou ele demorou a responder. Confira a internet. ${DE_NOVO}`);
-    }
-  }
   const noHub = <T>(pedido: Promise<T>) => rede("do Hub", pedido);
   const noSistema = <T>(pedido: Promise<T>) => rede("do sistema", pedido);
 
-  async function chaveDe(nomeDoProjeto: string, vazio: (chave: string) => Promise<Resposta<unknown[]> & { vazio: boolean }>): Promise<string> {
-    let pedido = `Abra o projeto ${nomeDoProjeto} no Supabase, em Settings > API Keys, copie a chave secreta (começa por sb_secret_)`;
-    for (;;) {
-      await mesa.esperar(`${pedido} e aperte Enter aqui.`);
-      const chave = mesa.colado().trim();
-      if (/^sb_secret_\S{10,}$/.test(chave)) {
-        mesa.guardar(chave);
-        const r = await rede(nomeDoProjeto, vazio(chave));
-        if (r.ok && !r.vazio) throw new Parada(`o projeto ${nomeDoProjeto} já tem gente cadastrada. Este comando é só para projeto de ensaio, vazio. ${NADA_MUDOU}`);
-        if (r.ok) return chave;
-        pedido = `Essa chave não abriu o projeto ${nomeDoProjeto} (resposta ${r.status}). Confira se é a dele, copie de novo`;
-      } else if (FORMATO_ANTIGO.test(chave)) {
-        mesa.dizer("Essa é a chave do formato antigo. Já a apaguei daqui. Copie a que começa por sb_secret_.");
-        pedido = `Copie a chave secreta do projeto ${nomeDoProjeto}`;
-      } else pedido = `O que está copiado não é uma chave secreta. Copie a do projeto ${nomeDoProjeto}`;
-    }
-  }
-  const secretaDoHub = await chaveDe("do Hub", async (chave) => {
+  const temGente = (nome: string) => `o projeto ${nome} já tem gente cadastrada. Este comando é só para projeto de ensaio, vazio.`;
+  const secretaDoHub = await chaveDe(mesa, "do Hub", async (chave) => {
     const r = await new Dados(origem("hub"), chave).ler<{ id: string; trocar_senha: boolean }>("pessoas", "select=id,trocar_senha&limit=2");
     // A pessoa que este mesmo comando criou, e que ainda não entrou, não impede de repetir.
-    return { ...r, vazio: r.ok && r.corpo.every((p) => p.id === NUMERO_DA_PRIMEIRA && p.trocar_senha) };
+    return { ...r, recusa: r.ok && !r.corpo.every((p) => p.id === NUMERO_DA_PRIMEIRA && p.trocar_senha) ? temGente("do Hub") : null };
   });
-  const secretaDoSistema = await chaveDe("do sistema", async (chave) => {
+  const secretaDoSistema = await chaveDe(mesa, "do sistema", async (chave) => {
     const r = await new Dados(origem("sistema"), chave).ler("perfis", "select=id&limit=1");
-    return { ...r, vazio: r.ok && r.corpo.length === 0 };
+    return { ...r, recusa: r.ok && r.corpo.length > 0 ? temGente("do sistema") : null };
   });
 
   const [chaveDoSistema, segredoDoHub, sessaoDoHub, sessaoDoSistema] = [segredoAleatorio(), segredoAleatorio(), segredoAleatorio(32), segredoAleatorio(32)];
   mesa.guardar(chaveDoSistema, segredoDoHub, sessaoDoHub, sessaoDoSistema);
   const [authDoHub, dadosDoHub] = [new Auth(origem("hub"), secretaDoHub), new Dados(origem("hub"), secretaDoHub)];
   const volta = `${origem("sistema")}/auth/v1/callback`;
-  const falhou = (oQue: string, status: number) => new Parada(`${oQue} (resposta ${status}). ${DE_NOVO}`);
   const c = await noHub(authDoHub.criarClienteOAuth({ client_name: "Sistema A (ensaio)", redirect_uris: [volta], client_type: "confidential", token_endpoint_auth_method: "client_secret_basic", grant_types: ["authorization_code", "refresh_token"] }));
   if (!c.ok || !c.corpo.client_id || !c.corpo.client_secret) throw falhou("o Hub não criou o cliente do sistema; o servidor OAuth está ligado?", c.status);
   const s = await noHub(dadosDoHub.gravar("sistemas", { id: "a", nome: "Sistema A", client_id: c.corpo.client_id, url_aviso: `${origem("sistema-pagina")}/api/hub/aviso`, chave_hash: hashDaChave(chaveDoSistema) }, "id"));
@@ -152,18 +178,13 @@ async function preparar(e: Enderecos, mesa: Mesa, proibidos: string[] | null): P
     await mesa.esperar(`O texto ${onde} está copiado. Na Vercel, abra esse projeto, Environment Variables. Se houver variáveis de uma tentativa anterior, apague-as. Cole no campo do nome, marque só Production e salve. Depois aperte Enter aqui.`);
     mesa.limpar();
   }
-  // Por último: depois que a pessoa entrar e criar a própria senha, este comando não roda de novo. A senha de uma conta que já
-  // existe não se troca por aqui (a guarda do Hub recusa): a conta de uma tentativa anterior sai, e com ela a linha em pessoas.
-  const senha = sortearSenha(PRIMEIRA_PESSOA);
-  const antiga = await noHub(authDoHub.apagarUsuario(NUMERO_DA_PRIMEIRA));
-  if (!antiga.ok && antiga.status !== 404) throw falhou("os textos estão colados, mas a primeira pessoa de uma tentativa anterior não saiu", antiga.status);
-  const u = await noHub(authDoHub.criarUsuario({ id: NUMERO_DA_PRIMEIRA, email: enderecoInterno(PRIMEIRA_PESSOA), email_confirm: true, password: senha }));
-  if (!u.ok) throw falhou("os textos estão colados, mas a primeira pessoa não foi criada", u.status);
-  const g = await noHub(dadosDoHub.inserir("pessoas", { id: NUMERO_DA_PRIMEIRA, nick: PRIMEIRA_PESSOA, papel_hub: "nenhum", trocar_senha: true }));
-  if (!g.ok) throw falhou("os textos estão colados, mas a primeira pessoa não foi gravada", g.status);
+  // Por último: depois que a pessoa entrar e criar a própria senha, este comando não roda de novo.
+  const senha = await criarPrimeira(origem("hub"), secretaDoHub, { id: NUMERO_DA_PRIMEIRA, nick: PRIMEIRA_PESSOA }, "os textos estão colados");
   mesa.dizer(`A primeira pessoa do ensaio, inventada: nick ${PRIMEIRA_PESSOA}, senha provisória ${senha}. Anote: você entra com ela no celular, e a página pede uma senha nova.`);
   mesa.dizer("Pronto. Nos dois projetos da Vercel: Deployments, os três pontos do mais novo, Redeploy.");
 }
+
+const ENSAIO: Trabalho = { nomes: NOMES, fazer: (valores, mesa, proibidos) => preparar(valores as unknown as Enderecos, mesa, proibidos) };
 
 /** A chave antiga do Supabase (anon ou service_role): um JWT, em três partes. */
 const FORMATO_ANTIGO = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/;
@@ -200,6 +221,7 @@ export async function rodar(
   entrada: NodeJS.ReadableStream,
   saida: NodeJS.WritableStream,
   sinais: { on: (sinal: string, f: () => void) => unknown },
+  trabalho: Trabalho = ENSAIO,
 ): Promise<0 | 1> {
   const linha = createInterface({ input: entrada, output: saida });
   const dizer = (t: string) => void saida.write(`\n${t}\n`);
@@ -244,14 +266,14 @@ export async function rodar(
   async function tudo(): Promise<void> {
     let valores: Partial<Record<string, string>>;
     try {
-      valores = parseArgs({ args: argumentos, options: Object.fromEntries(NOMES.map((n) => [n, { type: "string" as const }])) }).values as typeof valores;
+      valores = parseArgs({ args: argumentos, options: Object.fromEntries(trabalho.nomes.map((n) => [n, { type: "string" as const }])) }).values as typeof valores;
     } catch {
       throw new Parada(`o comando veio com um pedaço a mais ou cortado. Copie de novo o que a equipe mandou. ${NADA_MUDOU}`);
     }
-    const faltam = NOMES.filter((n) => !valores[n]);
+    const faltam = trabalho.nomes.filter((n) => !valores[n]);
     if (faltam.length > 0) throw new Parada(`falta no comando: ${faltam.map((n) => `--${n}`).join(", ")}. Copie de novo o que a equipe mandou. ${NADA_MUDOU}`);
     const proibidos = existsSync(arquivoDeProibidos) ? lerTermos(readFileSync(arquivoDeProibidos, "utf8")) : [];
-    await preparar(valores as unknown as Enderecos, mesa, proibidos.length > 0 ? proibidos : null);
+    await trabalho.fazer(valores as Record<string, string>, mesa, proibidos.length > 0 ? proibidos : null);
   }
 
   let erro: unknown = null;

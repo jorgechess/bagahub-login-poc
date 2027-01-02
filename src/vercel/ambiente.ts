@@ -74,7 +74,7 @@ export function montarDoAmbiente(ler: Ler): App {
   return montar();
 }
 
-/** {"a":{"web":"https://...","segredo":"...","api":"https://<projeto>.supabase.co"}}: o do vigia do Hub, mais "api". */
+/** {} = o Hub sozinho, sem sistema ligado: tem de ser dito, e não esquecido. {"a":{"web":"https://...","segredo":"...","api":"https://<projeto>.supabase.co"}}: o do vigia do Hub, mais "api". */
 function lerSistemas(v: string) {
   let lido: Record<string, { web?: string; segredo?: string; api?: string } | null>;
   try {
@@ -82,8 +82,9 @@ function lerSistemas(v: string) {
   } catch {
     throw new Error("HUB_SISTEMAS não é JSON");
   }
-  const letras = Object.keys(lido ?? {});
-  if (letras.length === 0 || letras.some((s) => s !== "a" && s !== "b")) throw new Error("HUB_SISTEMAS precisa ter a letra de cada sistema (a, b)");
+  if (typeof lido !== "object" || lido === null || Array.isArray(lido)) throw new Error("HUB_SISTEMAS precisa ser {} ou ter a letra de cada sistema (a, b)");
+  const letras = Object.keys(lido);
+  if (letras.some((s) => s !== "a" && s !== "b")) throw new Error("HUB_SISTEMAS precisa ter a letra de cada sistema (a, b)");
   const de = <T>(campo: (s: NonNullable<(typeof lido)[string]>, letra: string) => T) => Object.fromEntries(letras.map((s) => [s, campo(lido[s] ?? {}, s)])) as Partial<Record<Sistema, T>>;
   return {
     webDoSistema: de((s, l) => (exigirHttps(`HUB_SISTEMAS.${l}.web`, s.web), new URL(s.web!).origin)),

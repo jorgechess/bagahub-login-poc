@@ -175,7 +175,7 @@ export class SupabaseLocal {
     if (rota === "/admin/users" && metodo === "POST") {
       // Sem senha no pedido, o Auth sorteia uma. Nasce com a identidade "email" e com o app_metadata do pedido.
       const hash = corpo.password_hash ?? bcrypt.hashSync(String(corpo.password || randomUUID()), 4);
-      const id = (await this.um<string>("insert into auth.users (email, email_confirmed_at, encrypted_password, raw_app_meta_data) values ($1, now(), $2, $3) returning id", [corpo.email, hash, JSON.stringify({ provider: "email", ...(corpo.app_metadata as Obj | undefined) })]))!;
+      const id = (await this.um<string>("insert into auth.users (id, email, email_confirmed_at, encrypted_password, raw_app_meta_data) values (coalesce($4::uuid, gen_random_uuid()), $1, now(), $2, $3) returning id", [corpo.email, hash, JSON.stringify({ provider: "email", ...(corpo.app_metadata as Obj | undefined) }), corpo.id ?? null]))!;
       await this.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'email', $2)", [id, id]);
       return resposta(200, { id, email: corpo.email });
     }
@@ -208,6 +208,7 @@ export class SupabaseLocal {
       if (r.ok) await this.db.query("delete from auth.flow_state where auth_code = $1", [corpo.auth_code]);
       return r;
     }
+    if (rota === "/settings") return resposta(200, { disable_signup: !this.comoNoAr, external: { email: true } });
     if (rota === "/health") return resposta(200, { version: "imitado" });
     if (rota.startsWith("/admin/custom-providers")) {
       if (metodo === "DELETE") await this.db.query("delete from auth.custom_oauth_providers where identifier = $1", [rota.split("/")[3]]);

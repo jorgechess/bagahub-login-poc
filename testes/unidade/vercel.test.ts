@@ -31,10 +31,13 @@ describe("o ambiente da Vercel", () => {
     }
     expect(() => de({ PAPEL: "hub" })).toThrow(/falta MARCA; falta ENDERECO; falta SUPABASE_URL; falta SUPABASE_PUBLICA; falta SUPABASE_SECRETA; falta SESSAO_CHAVE; falta HUB_SISTEMAS/); // todos de uma vez
   });
+  it("sem sistema nenhum, o Hub sobe: {} é dito de propósito, e a variável continua obrigatória", () => {
+    expect(() => de({ ...HUB, HUB_SISTEMAS: "{}" })).not.toThrow();
+  });
   it("valor que não serve também para, sem aparecer na mensagem", () => {
     const ruins: [Record<string, string>, string, string][] = [
       [HUB, "ENDERECO", "http://valor-secreto.test"], [HUB, "SUPABASE_URL", "valor-secreto"], [HUB, "SESSAO_CHAVE", "valor-secreto"], [HUB, "SUPABASE_SECRETA", "secreto"],
-      [HUB, "HUB_SISTEMAS", "{valor-secreto"], [HUB, "HUB_SISTEMAS", '{"z":{}}'], [HUB, "HUB_SISTEMAS", '{"a":{"web":"http://valor-secreto.test"}}'], [HUB, "HUB_SISTEMAS", "null"],
+      [HUB, "HUB_SISTEMAS", "{valor-secreto"], [HUB, "HUB_SISTEMAS", '{"z":{}}'], [HUB, "HUB_SISTEMAS", '{"a":{"web":"http://valor-secreto.test"}}'], [HUB, "HUB_SISTEMAS", "null"], [HUB, "HUB_SISTEMAS", "[]"],
       [HUB, "PAPEL", "valor-secreto"], [SISTEMA, "HUB_API", "http://valor-secreto.test"], [SISTEMA, "HUB_SEGREDO", "secreto"],
     ];
     for (const [base, nome, valor] of ruins) {

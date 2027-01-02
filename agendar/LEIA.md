@@ -7,6 +7,7 @@
 **Primeiro o Hub inteiro, depois os sistemas.** O vigia de um sistema fala com uma função que nasce na migração do Hub. Sem ela, ele avisa o time a cada dia que o Hub o recusa. Não liga a reserva: recusa não é queda.
 
 1. As migrações, na ordem do nome, até `20270101000001_pool_e_nick.sql` (no Hub há mais que nos sistemas): as do Hub antes das de qualquer sistema. **Logo depois das do Hub,** no painel do banco dele, diga de que sistema a pool e o nick são copiados: `select public.definir_origem_do_cadastro('<letra do sistema>');`. Sem isso, nenhuma cópia acontece, e quem virar antes fica para um dono trazer à mão.
+   **`supabase db push` não serve num projeto em que as migrações entraram pelo painel ou por um conector.** O banco anota o carimbo do dia em que rodou, e não o do nome do arquivo: a ferramenta acharia que nenhuma rodou e tentaria todas de novo. Foi assim que o Hub definitivo nasceu. Nele, migração nova entra pelo mesmo caminho, uma a uma, e a prova de que é a certa é o md5 do arquivo: as que já rodaram não se editam.
 2. Os segredos da função, no painel do Supabase (nunca num arquivo):
 
    | Onde | Segredo | O que é |
@@ -88,6 +89,7 @@ Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova,
    Num ensaio, com projetos vazios, `npm run preparar-ensaio` sorteia os segredos, cadastra um lado no outro e entrega os dois textos prontos para colar. As variáveis abaixo são as mesmas. No Windows, chame `npm.cmd`.
    Antes, ponha os códigos dos seus projetos de verdade em `.projetos-proibidos.txt`, na raiz (fora do git, um por linha): o comando os recusa. Sem o arquivo ele avisa, e segue só com o seu "sim".
    Se ele parar, rode de novo: refaz o que ficou pela metade, até a primeira pessoa entrar e criar a própria senha.
+   **No Hub de verdade, sozinho,** é `npm run preparar-hub -- --hub <endereço do Supabase> --hub-publica <chave pública> --hub-pagina <endereço da página> --nick <nick da primeira pessoa> --marca <pasta da marca>`. Um texto só, com `HUB_SISTEMAS` em `{}`. Ele para se faltar a lista de proibidos, se o cadastro público estiver aberto, se já houver sistema cadastrado ou se alguém já tiver criado a própria senha. Ligar um sistema depois é cadastrá-lo e trocar `HUB_SISTEMAS`: não se roda este comando de novo.
 2. **As variáveis, só no ambiente de produção** e do tipo Secret. Sem uma delas a função não sobe, e o registro diz o nome da que falta, sem o valor.
 
    | Onde | Variável | O que é |
@@ -97,7 +99,7 @@ Um projeto da Vercel por servidor: um para o Hub, um para cada sistema da prova,
    | todos | `SUPABASE_URL`, `SUPABASE_PUBLICA`, `SUPABASE_SECRETA` | o endereço e as duas chaves do banco **deste** lado |
    | todos | `SESSAO_CHAVE` | 32 bytes sorteados, uma por projeto: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Trocar desconecta todo mundo daquele lado, e não perde nada |
    | todos | `MARCA` | o que `npm run marca -- <pasta da marca>` escreve, ou `exemplo` num ensaio |
-   | Hub | `HUB_SISTEMAS` | `{"a":{"web":"<endereço do sistema>","segredo":"<o que o Hub apresenta a ele>","api":"<endereço do Supabase dele>"}}` |
+   | Hub | `HUB_SISTEMAS` | `{"a":{"web":"<endereço do sistema>","segredo":"<o que o Hub apresenta a ele>","api":"<endereço do Supabase dele>"}}`. Sem sistema nenhum, `{}` |
    | sistema | `SISTEMA_NOME`, `HUB_API`, `HUB_ANON`, `HUB_CHAVE`, `HUB_SEGREDO` | o nome dele, o endereço e a chave pública do Hub, a chave dele no Hub e o segredo que o Hub lhe apresenta |
 
 3. **Publicar em produção.** Prévia não funciona, de propósito: sem as variáveis, ela não sobe, e assim não mexe no banco de verdade.
