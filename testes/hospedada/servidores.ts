@@ -179,6 +179,11 @@ export class SupabaseLocal {
       await this.db.query("insert into auth.identities (user_id, provider, provider_id) values ($1, 'email', $2)", [id, id]);
       return resposta(200, { id, email: corpo.email });
     }
+    const fatores = /^\/admin\/users\/([^/]+)\/factors$/.exec(rota);
+    if (fatores) {
+      if (!(await this.um("select 1 from auth.users where id = $1", [fatores[1]]))) return resposta(404, { error_code: "user_not_found" });
+      return resposta(200, (await this.db.query("select id, status from auth.mfa_factors where user_id = $1", [fatores[1]])).rows);
+    }
     const admin = /^\/admin\/users\/([^/]+)(?:\/factors\/([^/]+))?$/.exec(rota);
     if (admin) {
       if (admin[2]) await this.db.query("delete from auth.mfa_factors where id = $1 and user_id = $2", [admin[2], admin[1]]);

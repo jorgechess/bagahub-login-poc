@@ -118,6 +118,7 @@ export class Auth {
   // Administrador (só com a chave de serviço).
   apagarFator = (usuario: string, id: string) =>
     chamar<unknown>(`${this.base}/auth/v1/admin/users/${encodeURIComponent(usuario)}/factors/${encodeURIComponent(id)}`, { method: "DELETE", headers: this.cab() });
+  fatoresDe = (usuario: string) => chamar<unknown[] | null>(`${this.base}/auth/v1/admin/users/${encodeURIComponent(usuario)}/factors`, { headers: this.cab() });
   criarUsuario = (corpo: Record<string, unknown>) => this.post<Usuario & { msg?: string; message?: string }>("/admin/users", corpo);
   mudarUsuario = (id: string, corpo: Record<string, unknown>) => chamar<unknown>(`${this.base}/auth/v1/admin/users/${id}`, { method: "PUT", headers: this.cab(), body: JSON.stringify(corpo) });
   apagarUsuario = (id: string) => chamar<unknown>(`${this.base}/auth/v1/admin/users/${id}`, { method: "DELETE", headers: this.cab() });
